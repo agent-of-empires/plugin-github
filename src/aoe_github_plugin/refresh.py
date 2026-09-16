@@ -189,6 +189,9 @@ class SnapshotSettings:
     ignored_commenters: frozenset[str] = frozenset()
     approved_overrides_stale_block: bool = False
     ignore_bot_approval_recommendations: bool = False
+    # Owner -> `gh` account login, as ordered pairs so the frozen dataclass
+    # stays hashable (#91). Empty means one token per host.
+    owner_accounts: tuple[tuple[str, str], ...] = ()
 
 
 DEFAULT_SNAPSHOT_SETTINGS = SnapshotSettings()

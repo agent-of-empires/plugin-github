@@ -329,6 +329,40 @@ description = "Draw each session-row PR chip as a single-character state mark wi
 type = "boolean"
 default = false
 
+# Per-owner GitHub accounts (#91). A token belongs to exactly one GitHub
+# account, so a user whose work repos live under one login and personal repos
+# under another cannot cover both with a single token -- whichever account is
+# active wins and the other owner's repos answer 404, indistinguishable from
+# "no PR". Map an owner to a `gh` account and its repos are fetched with
+# `gh auth token --user <account>`; owners with no row keep the global token, so
+# an empty list is exactly the previous behaviour. Rows apply to github.com only.
+# An account that cannot produce a token shows an error on its owner's repos
+# instead of falling back to the global token, which would 404 silently again.
+# `id` is the host's item id key and must not be declared as a field: the host
+# rejects a field that collides with it, and the web settings UI generates it.
+[[settings]]
+key = "owner_accounts"
+label = "Per-owner GitHub accounts"
+description = "Fetch a github.com repository owner's PRs with a specific `gh` account instead of the default token. Needed when work and personal repos live under different GitHub accounts; requires `gh auth login` for each account."
+type = "object_list"
+item_id_key = "id"
+max_items = 20
+advanced = true
+
+[[settings.fields]]
+key = "owner"
+label = "Repository owner"
+description = "GitHub user or organization, e.g. `acme-corp`. Matched case-insensitively."
+type = "string"
+required = true
+
+[[settings.fields]]
+key = "gh_account"
+label = "gh account"
+description = "The `gh` CLI account to authenticate as, as shown by `gh auth status`."
+type = "string"
+required = true
+
 [[settings]]
 key = "ignore_submodules"
 label = "Ignore Git submodules"

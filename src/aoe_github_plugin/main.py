@@ -103,6 +103,13 @@ INCLUDE_SNOOZED_SETTING_KEY = "include_snoozed_sessions"
 # web chip shows the mark beside its icon. Resolved in run().
 DENSE_GLYPHS_SETTING_KEY = "dense_row_badge_glyphs"
 IGNORE_SUBMODULES_SETTING_KEY = "ignore_submodules"
+# Per-owner `gh` accounts (#91). One token cannot span two GitHub accounts, so a
+# user whose work and personal repos live under different logins needs a token
+# per owner. Rows are `{owner, gh_account}`; an owner with no row keeps the
+# global token.
+OWNER_ACCOUNTS_SETTING_KEY = "owner_accounts"
+OWNER_ACCOUNTS_OWNER_FIELD = "owner"
+OWNER_ACCOUNTS_LOGIN_FIELD = "gh_account"
 # Toggle for the CI rollup semantics. Defaults off so existing row attention
 # keeps treating every failing check as actionable unless the user opts in.
 REQUIRED_CHECKS_SETTING_KEY = "ci_required_checks_only"
@@ -282,6 +289,8 @@ class Runtime:
         self._approved_overrides_stale_block = False
         self._ignore_bot_approval_recommendations = False
         self._ignored_commenters = graphql.parse_ignored_commenters(DEFAULT_IGNORED_COMMENTERS)
+
+        self._owner_accounts: tuple[tuple[str, str], ...] = ()
         self._next_network: float | None = None
         # Own deadline: session refreshes re-arm the network tick and must not postpone discovery.
         self._next_suggestions: float | None = None
@@ -527,6 +536,8 @@ class Runtime:
             self._ignored_commenters = self.resolve_ignored_commenters()
             self._approved_overrides_stale_block = self.resolve_approved_overrides_stale_block()
             self._ignore_bot_approval_recommendations = self.resolve_ignore_bot_approval_recommendations()
+
+            self._owner_accounts = self.resolve_owner_accounts()
             snapshot = refresh.build_snapshot(
                 sessions,
                 env=self.env,
@@ -538,6 +549,7 @@ class Runtime:
                     ignored_commenters=self._ignored_commenters,
                     approved_overrides_stale_block=self._approved_overrides_stale_block,
                     ignore_bot_approval_recommendations=self._ignore_bot_approval_recommendations,
+                    owner_accounts=self._owner_accounts,
                 ),
             )
             current_ids = self._push_snapshot(snapshot)
@@ -662,6 +674,36 @@ class Runtime:
         if isinstance(result, dict) and isinstance(result.get("value"), str):
             return graphql.parse_ignored_commenters(result["value"])
         return self._ignored_commenters
+
+    def resolve_owner_accounts(self) -> tuple[tuple[str, str], ...]:
+        """Read the ``owner_accounts`` object-list into ordered pairs.
+
+        Rows missing either field, or carrying non-strings, are skipped rather
+        than failing the refresh: a half-filled row in the settings UI must not
+        cost the user every badge. The first row for an owner wins, so a
+        duplicate cannot silently shadow the one above it.
+        """
+        if self.stopped:
+            return self._owner_accounts
+        result = self.call_host(CONFIG_GET, {"key": OWNER_ACCOUNTS_SETTING_KEY})
+        rows = result.get("value") if isinstance(result, dict) else None
+        if not isinstance(rows, list):
+            return ()
+        pairs: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            owner = row.get(OWNER_ACCOUNTS_OWNER_FIELD)
+            login = row.get(OWNER_ACCOUNTS_LOGIN_FIELD)
+            if not isinstance(owner, str) or not isinstance(login, str):
+                continue
+            owner, login = owner.strip(), login.strip()
+            if not owner or not login or owner.lower() in seen:
+                continue
+            seen.add(owner.lower())
+            pairs.append((owner, login))
+        return tuple(pairs)
 
     def _setting_bool(self, key: str, *, default: bool, timeout: float = HOST_RPC_TIMEOUT) -> bool:
         if self.stopped:

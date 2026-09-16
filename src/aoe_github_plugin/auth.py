@@ -3,6 +3,12 @@
 Tokens are resolved per host on each refresh. Enterprise environment tokens
 require a matching GH_HOST; gh's stored-token fallback cannot inherit token
 variables, or gh itself would broadcast them to multiple enterprise servers.
+
+``resolve_token_for_account`` is the per-owner variant (#91): it asks ``gh`` for
+ONE named account's token (``gh auth token --user <login>``) and deliberately
+skips the environment variables, because ``GITHUB_TOKEN`` carries no account
+identity -- honouring it would hand back whichever identity the env happens to
+hold while the caller asked for a specific one.
 """
 
 from __future__ import annotations
@@ -41,8 +47,9 @@ class TokenEnvironment:
         """Offline host names; None means failure, [] means empty config."""
         return []
 
-    def gh_auth_token(self, hostname: str = "github.com") -> tuple[bool, str, str]:
-        """Return ``(success, stdout, stderr)``, or raise ``OSError``."""
+    def gh_auth_token(self, hostname: str = "github.com", user: str | None = None) -> tuple[bool, str, str]:
+        """Return ``(success, stdout, stderr)``, or raise ``OSError``. ``user``
+        names one ``gh`` account instead of the host's active one."""
         raise NotImplementedError
 
 
@@ -85,13 +92,13 @@ class SystemEnvironment(TokenEnvironment):
         except (OSError, UnicodeError, yaml.YAMLError):
             return None
 
-    def gh_auth_token(self, hostname: str = "github.com") -> tuple[bool, str, str]:
+    def gh_auth_token(self, hostname: str = "github.com", user: str | None = None) -> tuple[bool, str, str]:
         # TimeoutExpired is NOT an OSError, so resolve_token's `except OSError`
         # would not catch it; map it to a failure tuple here so the caller
         # falls back the same way it does for any other gh failure.
         try:
             proc = subprocess.run(
-                ["gh", "auth", "token", "--hostname", hostname],
+                ["gh", "auth", "token", "--hostname", hostname, *(("--user", user) if user else ())],
                 env={k: v for k, v in os.environ.items() if k not in TOKEN_VARIABLES},
                 capture_output=True,
                 text=True,
@@ -143,6 +150,34 @@ def resolve_token(env: TokenEnvironment, host: GitHubHost | None = None) -> tupl
     # Non-zero exit with the canonical "no oauth token" message (or no stderr)
     # means the user simply is not signed in. Any other stderr is a real gh
     # failure and must not be mislabeled as "not authenticated".
+    err = stderr.strip()
+    if not err or "no oauth token" in err.lower():
+        raise GhNotAuthenticatedError(host)
+    raise GhCommandFailedError("gh auth token failed (check CLI authentication or keyring)", host)
+
+
+def resolve_token_for_account(env: TokenEnvironment, host: GitHubHost, login: str) -> tuple[str, str]:
+    """Resolve the token for ONE named ``gh`` account on ``host``.
+
+    Returns ``(token, source)`` with ``source`` of ``"gh-cli:<login>"``. Unlike
+    ``resolve_token`` this never reads the token variables: they are
+    account-agnostic, so using them would silently authenticate as the wrong
+    identity -- exactly the confusion per-owner accounts exist to remove.
+    """
+    if not env.gh_available():
+        raise NoTokenNoGhError(host)
+
+    try:
+        success, stdout, stderr = env.gh_auth_token(host.name, user=login)
+    except OSError as exc:
+        raise GhCommandFailedError("could not execute gh auth token", host) from exc
+
+    if success:
+        token = stdout.strip()
+        if not token:
+            raise GhReturnedEmptyTokenError(host)
+        return token, f"gh-cli:{login}"
+
     err = stderr.strip()
     if not err or "no oauth token" in err.lower():
         raise GhNotAuthenticatedError(host)
