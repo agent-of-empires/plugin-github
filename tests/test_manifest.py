@@ -99,6 +99,35 @@ def test_client_action_points_at_declared_per_session_slot():
         assert (action["slot"], action["id"]) in declared, "action references an undeclared ui slot"
 
 
+_BARE_VERB_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789-_")
+
+
+def _bare_verb(name: str) -> bool:
+    # The host's cli_verb_ok, which every group and grouped command id must pass.
+    return 1 <= len(name) <= 64 and name[0] != "-" and set(name) <= _BARE_VERB_CHARS
+
+
+def test_commands_nest_under_a_declared_group():
+    # api_version 27: a command's `group` must name a declared [[command_groups]]
+    # entry, and both ids must be one bare lowercase verb the CLI can graft.
+    m = _manifest()
+    declared = [g["id"] for g in m.get("command_groups", [])]
+    assert declared, "the CLI nesting depends on a declared command group"
+    for group in declared:
+        assert _bare_verb(group), f"group id {group!r} is not a bare CLI verb"
+        assert group != "help", "group id 'help' collides with clap's own subcommand"
+    assert len(set(declared)) == len(declared), "command_groups must not repeat an id"
+    groups = set(declared)
+    for c in m.get("commands", []):
+        group = c.get("group")
+        if group is None:
+            continue
+        assert group in groups, f"command {c['id']!r} names undeclared group {group!r}"
+        assert _bare_verb(c["id"]), f"nested command id {c['id']!r} is not a bare CLI verb"
+        assert c["id"] != "help", "a grouped command cannot be 'help', the group's own subcommand"
+    assert m["api_version"] >= 27, "command groups need api_version >= 27"
+
+
 def test_client_action_requires_browser_open_capability_and_api_6():
     m = _manifest()
     if any(c.get("action") for c in m.get("commands", [])):

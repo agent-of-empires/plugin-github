@@ -50,6 +50,10 @@ anything is written.
 | UI      | a `row-badge` (`github_pr_badge`), a `row-column` status cell (`github_pr_status`), a `sort-key` (`github_pr_attention`), six `filter-facet`s (`github_ci`, `github_review`, `github_pr`, `github_comments`, `github_conflicts`, `github_queue`), and a `pane` tool-window (`github_pane`) |
 | Worker  | `aoe-github-worker`, ndjson JSON-RPC over stdio                    |
 
+The CLI nests those commands under the manifest's `github` group (SDK API 27):
+`aoe github status`, `aoe github refresh`, `aoe github open`, and
+`aoe github open_pr`.
+
 ### GitHub suggestions
 
 On an Agent of Empires host with SDK API 33 or later, this plugin publishes
