@@ -792,7 +792,7 @@ class Runtime:
                 orgs_raw=settings["suggestion_organizations"],
                 env=self.env,
             )
-        except Exception as exc:  # noqa: BLE001 - a broken check run must still tell the user
+        except Exception as exc:  # a broken check run must still tell the user
             logging.getLogger(__name__).warning("setup checks failed", exc_info=True)
             detail = str(exc) or type(exc).__name__
             report = [checks.check("checks_error", "Setup checks could not run", "fail", detail, "See the worker log.")]

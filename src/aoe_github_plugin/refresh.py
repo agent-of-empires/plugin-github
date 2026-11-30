@@ -512,7 +512,8 @@ def _cache_stack(key: StackCacheKey, pulls: list[dict[str, Any]], fetched_at: fl
         }
         if pulls:
             for pull in pulls:
-                _stack_cache[(*key[:3], pull["number"])] = entry
+                pull_key = (*key[:3], pull["number"])
+                _stack_cache[pull_key] = entry
         else:
             _stack_cache[key] = entry
 
