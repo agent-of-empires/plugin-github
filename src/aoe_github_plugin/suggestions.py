@@ -10,6 +10,7 @@ the ``author:@me`` PR search serves ``changes_requested``,
 from __future__ import annotations
 
 import re
+import json
 import time
 import hashlib
 import logging
@@ -53,6 +54,9 @@ IGNORE_RE = re.compile(r"^[a-z0-9][a-z0-9-]*(/[a-z0-9._-]+)?$")
 API_REPOS_PREFIX = "https://api.github.com/repos/"
 # Mention previews cost one REST call each; bound the fan-out per refresh.
 MAX_MENTION_PREVIEWS = 20
+# State revalidation batches this many candidate lookups into one aliased query, which bounds
+# one query's point cost while keeping a normal refresh to a single round trip.
+MAX_STATE_ALIASES = 50
 # GitHub's hard maximum for /notifications (per_page=100 still returns 50).
 NOTIFICATIONS_PER_PAGE = 50
 # A leading "feat(scope): " / "fix: " says how the change was classified, not what it is.
@@ -188,6 +192,10 @@ query($query: String!, $after: String) {{
 }}
 """
 _VIEWER_QUERY = f"query {{ {_RATE} viewer {{ login }} }}"
+# Both halves of the union expose ``state``; a merged pull request reports ``MERGED``.
+# GraphQL requires one leaf type per response name across fragments, and ``IssueState`` and
+# ``PullRequestState`` are different types, so each half answers under its own alias.
+_STATE_FIELDS = "... on Issue { issueState: state } ... on PullRequest { pullState: state }"
 _PULL_REQUEST_REVIEWS_QUERY = f"""
 query($id: ID!, $after: String) {{
   {_RATE}
@@ -314,12 +322,33 @@ def _head_commit(pr: dict[str, Any]) -> dict[str, Any]:
     return commit if isinstance(commit, dict) else {}
 
 
-def _data(envelope: dict[str, Any]) -> dict[str, Any]:
-    """Unwrap a GraphQL envelope, record its rate-limit spend, reject partials."""
+# Errors about one target rather than the batch: the item no longer resolves, or this token
+# may not read it. Anything else, a transient internal failure included, fails the batch.
+_UNAVAILABLE_TARGET_ERRORS = frozenset({"NOT_FOUND", "FORBIDDEN"})
+
+
+def _data(envelope: dict[str, Any], *, null_targets: frozenset[str] = frozenset()) -> dict[str, Any]:
+    """Unwrap a GraphQL envelope, record its rate-limit spend, reject partials.
+
+    ``null_targets`` names aliases whose own error is that alias's answer: GitHub reports a
+    deleted or inaccessible target as a null field plus a path-specific error such as
+    ``NOT_FOUND``, next to valid sibling results. Any other error still fails the batch.
+    """
     if refresh.arm_if_graphql_rate_limited(envelope):
         raise RateLimitedError
-    if envelope.get("errors"):
-        raise RuntimeError("GitHub returned an incomplete search")
+    errors = envelope.get("errors")
+    if errors:
+        for error in errors if isinstance(errors, list) else [errors]:
+            path = error.get("path") if isinstance(error, dict) else None
+            kind = error.get("type") if isinstance(error, dict) else None
+            if (
+                not null_targets
+                or not isinstance(path, list)
+                or not path
+                or path[0] not in null_targets
+                or kind not in _UNAVAILABLE_TARGET_ERRORS
+            ):
+                raise RuntimeError("GitHub returned an incomplete search")
     data = envelope.get("data")
     if not isinstance(data, dict):
         raise TypeError("GitHub returned an invalid search")
@@ -540,6 +569,73 @@ def _identity(node: dict[str, Any]) -> tuple[str, int] | None:
     ):
         return None
     return repo, number
+
+
+def _state_target(item: dict[str, Any]) -> tuple[str, int] | None:
+    """``(owner/repo, number)`` for an item, read from its ref before ``short_ref`` trims it."""
+    ref = item.get("source_ref")
+    if not isinstance(ref, str) or "#" not in ref:
+        return None
+    repo, _, number = ref.rpartition("#")
+    return (repo, int(number)) if repo and number.isdigit() else None
+
+
+def _state_query(targets: list[tuple[str, int]]) -> str:
+    """One query revalidating a batch of candidates, one alias per ``(owner/repo, number)``.
+
+    Repo parts are JSON-encoded and numbers are ints, so no GitHub-controlled string can
+    add a field or a selection; ``issueOrPullRequest`` covers a pull request or an issue
+    through the same field.
+    """
+    aliases = []
+    for index, (repo, number) in enumerate(targets):
+        owner, name = repo.split("/", 1)
+        aliases.append(
+            f"  s{index}: repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{\n"
+            f"    issueOrPullRequest(number: {number}) {{ {_STATE_FIELDS} }}\n"
+            f"  }}"
+        )
+    return "query {\n  " + _RATE + "\n" + "\n".join(aliases) + "\n}"
+
+
+def _open_states(client: GitHubClient, targets: list[tuple[str, int]]) -> dict[tuple[str, int], str]:
+    """Each candidate's current state, one aliased query per ``MAX_STATE_ALIASES`` targets.
+
+    A target whose repository or item is no longer readable has no state: the alias is null.
+    """
+    states: dict[tuple[str, int], str] = {}
+    for start in range(0, len(targets), MAX_STATE_ALIASES):
+        chunk = targets[start : start + MAX_STATE_ALIASES]
+        aliases = frozenset(f"s{index}" for index in range(len(chunk)))
+        data = _data(client.post_graphql(_state_query(chunk), {}), null_targets=aliases)
+        for index, target in enumerate(chunk):
+            repository = data.get(f"s{index}")
+            node = repository.get("issueOrPullRequest") if isinstance(repository, dict) else None
+            state = (node.get("issueState") or node.get("pullState")) if isinstance(node, dict) else None
+            if isinstance(state, str):
+                states[target] = state
+    return states
+
+
+def _drop_not_open(client: GitHubClient, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep only the items GitHub still reports as open.
+
+    Every criterion's search is scoped ``is:open``, but that only holds for the moment that
+    search ran: a cached or rate-limited refresh can republish an item that has merged or
+    closed since, so each item is revalidated before it is published. The lookups ride the
+    existing GraphQL budget (``_data`` records the spend and trips the shared gate), and an
+    item whose state cannot be read is no longer actionable either.
+    """
+    targets = list(dict.fromkeys(target for target in map(_state_target, items) if target is not None))
+    if not targets:
+        return items
+    states = _open_states(client, targets)
+    kept: list[dict[str, Any]] = []
+    for item in items:
+        target = _state_target(item)
+        if target is None or states.get(target) == "OPEN":
+            kept.append(item)
+    return kept
 
 
 def _pr_variables(pr: dict[str, Any]) -> dict[str, str]:
@@ -949,12 +1045,49 @@ def _discover(  # noqa: PLR0913 - keyword-only scope plumbing
 
 
 def check_backoff(enabled: set[str]) -> None:
-    """Raise while the budget an enabled criterion draws on is rate limited."""
+    """Raise while the budget an enabled criterion draws on is rate limited.
+
+    Every criterion revalidates its candidates over GraphQL, mentions included, so the
+    GraphQL gate covers all of them; mentions still read notifications over REST too.
+    """
     now = time.monotonic()
-    if (enabled - {"mentioned"} and now < refresh.backoff_until("graphql")) or (
+    if (enabled and now < refresh.backoff_until("graphql")) or (
         "mentioned" in enabled and now < refresh.backoff_until("rest")
     ):
         raise RuntimeError("GitHub rate limited; retrying after the budget resets")
+
+
+def _rank(  # noqa: PLR0913 - keyword-only scope plumbing
+    items: list[dict[str, Any]],
+    *,
+    repos: set[str],
+    orgs: set[str],
+    issue_repos: set[str],
+    issue_orgs: set[str],
+    ignored: set[str],
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Scope-filter, rank by criterion then recency, dedupe by source and cut to ``limit``.
+
+    ``new_issues`` is filtered by its own scope (the general pair when it has none);
+    an empty scope means unrestricted, which is also the project-repositories path.
+    """
+    items = [
+        item
+        for item in items
+        if _in_scope(
+            item["variables"]["repo"],
+            issue_repos if item["criterion"] == "new_issues" else repos,
+            issue_orgs if item["criterion"] == "new_issues" else orgs,
+            ignored,
+        )
+    ]
+    items.sort(key=lambda item: item["variables"]["timestamp"], reverse=True)
+    items.sort(key=lambda item: CRITERIA.index(item["criterion"]))
+    unique: dict[str, dict[str, Any]] = {}
+    for item in items:
+        unique.setdefault(item["source_url"], item)
+    return list(unique.values())[:limit]
 
 
 def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
@@ -977,8 +1110,9 @@ def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
     the general ``repos_raw``/``orgs_raw`` pair. ``project_repos`` holds the
     ``owner/repo`` of the registered projects (from the host's project list);
     ``new_issues`` searches them when neither allowlist is configured.
-    Any rate-limit hit arms the shared backoff gate so the next refresh is skipped
-    until the budget refills.
+    Each item's state is revalidated before it is published, so nothing already merged
+    or closed reaches the host. Any rate-limit hit arms the shared backoff gate so the
+    next refresh is skipped until the budget refills.
     """
     enabled = set(enabled) & set(CRITERIA)
     if not enabled:
@@ -1009,29 +1143,24 @@ def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
                 new_repos=new_repos,
                 new_orgs=new_orgs,
             )
+            # Ranked and cut first, so the revalidation spend is bounded by the published set.
+            kept = _drop_not_open(
+                client,
+                _rank(
+                    items,
+                    repos=repos,
+                    orgs=orgs,
+                    issue_repos=issue_repos,
+                    issue_orgs=issue_orgs,
+                    ignored=ignored,
+                    limit=limit,
+                ),
+            )
     except RateLimitedError as exc:
         # A GraphQL rate-limit envelope already armed the gate with its exact reset; never shorten it.
         if time.monotonic() >= refresh.backoff_until("graphql"):
             refresh.arm_backoff("graphql")
         raise RuntimeError(str(exc)) from exc
-    # ``new_issues`` is filtered by its own scope (the general pair when it has none);
-    # an empty scope means unrestricted, which is also the project-repositories path.
-    items = [
-        item
-        for item in items
-        if _in_scope(
-            item["variables"]["repo"],
-            issue_repos if item["criterion"] == "new_issues" else repos,
-            issue_orgs if item["criterion"] == "new_issues" else orgs,
-            ignored,
-        )
-    ]
-    items.sort(key=lambda item: item["variables"]["timestamp"], reverse=True)
-    items.sort(key=lambda item: CRITERIA.index(item["criterion"]))
-    unique: dict[str, dict[str, Any]] = {}
-    for item in items:
-        unique.setdefault(item["source_url"], item)
-    kept = list(unique.values())[:limit]
     for item in kept:
         item["source_ref"] = short_ref(item["source_ref"], *ref_parts)
     return kept
