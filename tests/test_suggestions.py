@@ -934,14 +934,17 @@ def test_a_forbidden_target_drops_only_its_own_item(monkeypatch):
     assert suggestions.fetch_suggestions(enabled={"review_requested"}, repos_raw="", orgs_raw="") == []
 
 
-def test_a_pull_request_state_arrives_under_its_own_alias(monkeypatch):
+@pytest.mark.parametrize(("state", "kept"), [("OPEN", ["acme/widgets#42"]), ("MERGED", [])])
+def test_a_pull_request_state_arrives_under_its_own_alias(monkeypatch, state, kept):
+    # Only ``pullState`` answers here, so a regression that stops reading the pull-request
+    # alias leaves every state unknown: ``OPEN`` must keep the pull request, not drop it.
     class PullState(FakeClient):
         def post_graphql(self, query, variables):
             if "issueOrPullRequest" in query:
                 return {
                     "data": {
                         "rateLimit": {"cost": 1, "remaining": 4000},
-                        "s0": {"issueOrPullRequest": {"pullState": "MERGED"}},
+                        "s0": {"issueOrPullRequest": {"pullState": state}},
                     }
                 }
             return super().post_graphql(query, variables)
@@ -949,7 +952,8 @@ def test_a_pull_request_state_arrives_under_its_own_alias(monkeypatch):
     client = PullState({"review-requested:@me": [_pr()]})
     monkeypatch.setattr(suggestions, "GitHubClient", lambda _token: _Ctx(client))
     monkeypatch.setattr(suggestions, "resolve_token", lambda _env: ("t", "env"))
-    assert suggestions.fetch_suggestions(enabled={"review_requested"}, repos_raw="", orgs_raw="") == []
+    items = suggestions.fetch_suggestions(enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert [item["source_ref"] for item in items] == kept
 
 
 def test_the_state_query_keeps_the_two_state_types_apart():
