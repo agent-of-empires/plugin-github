@@ -193,7 +193,9 @@ query($query: String!, $after: String) {{
 """
 _VIEWER_QUERY = f"query {{ {_RATE} viewer {{ login }} }}"
 # Both halves of the union expose ``state``; a merged pull request reports ``MERGED``.
-_STATE_FIELDS = "... on Issue { state } ... on PullRequest { state }"
+# GraphQL requires one leaf type per response name across fragments, and ``IssueState`` and
+# ``PullRequestState`` are different types, so each half answers under its own alias.
+_STATE_FIELDS = "... on Issue { issueState: state } ... on PullRequest { pullState: state }"
 _PULL_REQUEST_REVIEWS_QUERY = f"""
 query($id: ID!, $after: String) {{
   {_RATE}
@@ -320,12 +322,21 @@ def _head_commit(pr: dict[str, Any]) -> dict[str, Any]:
     return commit if isinstance(commit, dict) else {}
 
 
-def _data(envelope: dict[str, Any]) -> dict[str, Any]:
-    """Unwrap a GraphQL envelope, record its rate-limit spend, reject partials."""
+def _data(envelope: dict[str, Any], *, null_targets: frozenset[str] = frozenset()) -> dict[str, Any]:
+    """Unwrap a GraphQL envelope, record its rate-limit spend, reject partials.
+
+    ``null_targets`` names aliases whose own error is that alias's answer: GitHub reports a
+    deleted or inaccessible target as a null field plus a path-specific error such as
+    ``NOT_FOUND``, next to valid sibling results. Any other error still fails the batch.
+    """
     if refresh.arm_if_graphql_rate_limited(envelope):
         raise RateLimitedError
-    if envelope.get("errors"):
-        raise RuntimeError("GitHub returned an incomplete search")
+    errors = envelope.get("errors")
+    if errors:
+        for error in errors if isinstance(errors, list) else [errors]:
+            path = error.get("path") if isinstance(error, dict) else None
+            if not null_targets or not isinstance(path, list) or not path or path[0] not in null_targets:
+                raise RuntimeError("GitHub returned an incomplete search")
     data = envelope.get("data")
     if not isinstance(data, dict):
         raise TypeError("GitHub returned an invalid search")
@@ -583,11 +594,12 @@ def _open_states(client: GitHubClient, targets: list[tuple[str, int]]) -> dict[t
     states: dict[tuple[str, int], str] = {}
     for start in range(0, len(targets), MAX_STATE_ALIASES):
         chunk = targets[start : start + MAX_STATE_ALIASES]
-        data = _data(client.post_graphql(_state_query(chunk), {}))
+        aliases = frozenset(f"s{index}" for index in range(len(chunk)))
+        data = _data(client.post_graphql(_state_query(chunk), {}), null_targets=aliases)
         for index, target in enumerate(chunk):
             repository = data.get(f"s{index}")
             node = repository.get("issueOrPullRequest") if isinstance(repository, dict) else None
-            state = node.get("state") if isinstance(node, dict) else None
+            state = (node.get("issueState") or node.get("pullState")) if isinstance(node, dict) else None
             if isinstance(state, str):
                 states[target] = state
     return states
@@ -1021,9 +1033,13 @@ def _discover(  # noqa: PLR0913 - keyword-only scope plumbing
 
 
 def check_backoff(enabled: set[str]) -> None:
-    """Raise while the budget an enabled criterion draws on is rate limited."""
+    """Raise while the budget an enabled criterion draws on is rate limited.
+
+    Every criterion revalidates its candidates over GraphQL, mentions included, so the
+    GraphQL gate covers all of them; mentions still read notifications over REST too.
+    """
     now = time.monotonic()
-    if (enabled - {"mentioned"} and now < refresh.backoff_until("graphql")) or (
+    if (enabled and now < refresh.backoff_until("graphql")) or (
         "mentioned" in enabled and now < refresh.backoff_until("rest")
     ):
         raise RuntimeError("GitHub rate limited; retrying after the budget resets")

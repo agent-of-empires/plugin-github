@@ -25,13 +25,20 @@ STATE_ALIAS_RE = re.compile(
 
 
 def _state_answers(query, states):
-    """One ``(repository, item)`` node per alias in a state query; absent means open."""
-    answers = {}
+    """One ``(repository, item)`` node per alias in a state query; absent means open.
+
+    A ``DROPPED`` entry answers the way GitHub does for a deleted target: a null node and a
+    path-specific error next to valid siblings.
+    """
+    answers, errors = {}, []
     for index, (owner, name, number) in enumerate(STATE_ALIAS_RE.findall(query)):
         target = f"{owner}/{name}#{number}"
         state = states.get(target, "OPEN")
-        answers[f"s{index}"] = {"issueOrPullRequest": None if state is None else {"state": state}}
-    return answers
+        if state == "DROPPED":
+            errors.append({"type": "NOT_FOUND", "path": [f"s{index}", "issueOrPullRequest"]})
+            state = None
+        answers[f"s{index}"] = {"issueOrPullRequest": None if state is None else {"issueState": state}}
+    return answers, errors
 
 
 class FakeClient:
@@ -80,11 +87,17 @@ class FakeClient:
             return self.review_pages.pop(0)
         if "issueOrPullRequest" in query:
             self.queries.append("states")
+            # GraphQL rejects one response name for two leaf types, so a bare ``state``
+            # selection across both fragments has to fail here the way it does on GitHub.
+            if "{ state }" in query:
+                return {"errors": [{"message": "Fields 'state' conflict: the halves have different types"}]}
+            answers, errors = _state_answers(query, self.states)
             return {
                 "data": {
                     "rateLimit": {"cost": 1, "remaining": 4000},
-                    **_state_answers(query, self.states),
-                }
+                    **answers,
+                },
+                **({"errors": errors} if errors else {}),
             }
         search = variables["query"]
         self.queries.append(search)
@@ -864,6 +877,61 @@ def test_an_item_whose_state_cannot_be_read_is_dropped(monkeypatch):
     assert _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="") == []
 
 
+def test_a_deleted_target_drops_only_its_own_item(monkeypatch):
+    client = FakeClient(
+        {
+            "assignee:@me": [
+                _issue(number=7),
+                _issue(number=8, url="https://github.com/acme/widgets/issues/8"),
+            ]
+        },
+        states={"acme/widgets#7": "DROPPED"},
+    )
+    items = _fetch_items(monkeypatch, client, enabled={"assigned_issues"}, repos_raw="", orgs_raw="")
+    assert [item["source_ref"] for item in items] == ["acme/widgets#8"]
+
+
+def test_a_state_error_outside_an_alias_still_fails_the_refresh(monkeypatch):
+    class BrokenState(FakeClient):
+        def post_graphql(self, query, variables):
+            if "issueOrPullRequest" in query:
+                return {
+                    "data": {"rateLimit": {"cost": 1, "remaining": 4000}, "s0": None},
+                    "errors": [{"message": "Something else broke"}],
+                }
+            return super().post_graphql(query, variables)
+
+    client = BrokenState({"review-requested:@me": [_pr()]})
+    monkeypatch.setattr(suggestions, "GitHubClient", lambda _token: _Ctx(client))
+    monkeypatch.setattr(suggestions, "resolve_token", lambda _env: ("t", "env"))
+    with pytest.raises(RuntimeError, match="incomplete search"):
+        suggestions.fetch_suggestions(enabled={"review_requested"}, repos_raw="", orgs_raw="")
+
+
+def test_a_pull_request_state_arrives_under_its_own_alias(monkeypatch):
+    class PullState(FakeClient):
+        def post_graphql(self, query, variables):
+            if "issueOrPullRequest" in query:
+                return {
+                    "data": {
+                        "rateLimit": {"cost": 1, "remaining": 4000},
+                        "s0": {"issueOrPullRequest": {"pullState": "MERGED"}},
+                    }
+                }
+            return super().post_graphql(query, variables)
+
+    client = PullState({"review-requested:@me": [_pr()]})
+    monkeypatch.setattr(suggestions, "GitHubClient", lambda _token: _Ctx(client))
+    monkeypatch.setattr(suggestions, "resolve_token", lambda _env: ("t", "env"))
+    assert suggestions.fetch_suggestions(enabled={"review_requested"}, repos_raw="", orgs_raw="") == []
+
+
+def test_the_state_query_keeps_the_two_state_types_apart():
+    query = suggestions._state_query([("acme/widgets", 42)])
+    assert "... on Issue { issueState: state }" in query
+    assert "... on PullRequest { pullState: state }" in query
+
+
 def test_a_rate_limited_state_lookup_arms_the_shared_gate(monkeypatch):
     armed = []
     monkeypatch.setattr(refresh, "arm_backoff", lambda api, _reset_at=None: armed.append(api))
@@ -1146,7 +1214,7 @@ def test_worker_round_trip_queries_only_enabled_sources(monkeypatch, tmp_path):
         assert request.url.path == "/graphql"
         variables = json.loads(request.content)["variables"]
         if "query" not in variables:
-            return httpx.Response(200, json={"data": {"s0": {"issueOrPullRequest": {"state": "OPEN"}}}})
+            return httpx.Response(200, json={"data": {"s0": {"issueOrPullRequest": {"issueState": "OPEN"}}}})
         queries.append(variables["query"])
         return httpx.Response(200, json={"data": {"search": {"nodes": [_issue()], "pageInfo": PAGE_DONE}}})
 
@@ -1232,6 +1300,14 @@ def test_mentions_rate_limit_arms_the_rest_gate_only(monkeypatch):
     with pytest.raises(RuntimeError, match="rate limit"):
         _discover(Limited(), {"mentioned"})
     assert armed == ["rest"]
+
+
+def test_an_armed_graphql_gate_stops_a_mentions_only_refresh(monkeypatch):
+    # Mentions revalidate their candidates over GraphQL too, so the gate that covers the
+    # searches has to cover them.
+    monkeypatch.setattr(refresh, "backoff_until", lambda api: time.monotonic() + 60 if api == "graphql" else 0.0)
+    with pytest.raises(RuntimeError, match="rate limited"):
+        suggestions.check_backoff({"mentioned"})
 
 
 def _failing_authored_pr(**overrides):
