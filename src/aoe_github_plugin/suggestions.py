@@ -603,6 +603,12 @@ def _item(  # noqa: PLR0913 - one call site per criterion, keyword-only
             "prompt": f"{UNTRUSTED} {clamp(prompt, PROMPT_BYTES - len(UNTRUSTED) - 1)}",
         },
     }
+    # The item's author, taken from the same login the prompt variables carry (a deleted
+    # account yields none). A source without one, such as a mention notification, omits
+    # the field rather than publishing an empty string.
+    author = variables.get("author", "")
+    if author:
+        item["author"] = clamp(author, STRING_BYTES)
     return item
 
 

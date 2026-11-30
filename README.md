@@ -114,6 +114,10 @@ Each item's `source_ref` is a short reference such as `acme/widgets#123`, which
 AoE shows on suggestion rows when its "Show source reference" setting is on.
 `suggestion_ref_org`, `suggestion_ref_repo` and `suggestion_ref_number` choose
 its parts (`widgets#123` without the owner); with all three off it stays whole.
+Each item also carries `author`, the plain GitHub login of the pull request's or
+issue's author (the same login its `author` variable holds), so AoE can show who
+the item belongs to; a source with no author, such as a mention notification,
+omits the field instead of sending an empty string.
 A long allowlist is split across several searches, each within GitHub's 256-character query limit.
 
 Discovery runs at startup, on the host's `suggestions.refresh`, and on the

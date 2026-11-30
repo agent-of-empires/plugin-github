@@ -608,6 +608,40 @@ def test_assigned_issues_do_not_need_admin_permission():
     assert [item["source_ref"] for item in items] == ["acme/upstream#7"]
 
 
+# --- the item's author ---------------------------------------------------------------
+
+
+def test_a_search_derived_pr_item_carries_its_author_login():
+    [item] = _discover(FakeClient({" review-requested:@me": [_pr(author={"login": "athal7"})]}), {"review_requested"})
+    assert item["author"] == "athal7"
+    assert item["author"] == item["variables"]["author"]
+
+
+def test_a_detail_derived_pr_item_carries_its_author_login():
+    pr = _pr(author={"login": "athal7"}, reviews={"nodes": [_review("me", "COMMENTED", "old")], "pageInfo": PAGE_DONE})
+    [item] = _discover(FakeClient({"reviewed-by:@me": [pr]}), {"re_review"})
+    assert item["author"] == "athal7"
+    assert item["author"] == item["variables"]["author"]
+
+
+def test_an_issue_item_carries_its_author_login():
+    [item] = _discover(FakeClient({"assignee:@me": [_issue(author={"login": "athal7"})]}), {"assigned_issues"})
+    assert item["author"] == "athal7"
+    assert item["author"] == item["variables"]["author"]
+
+
+def test_a_source_without_an_author_omits_the_field_rather_than_sending_empty():
+    # A mention notification names no author, so the field is absent, not an empty string.
+    comment_url = "https://api.github.com/repos/acme/widgets/issues/comments/9"
+    client = FakeClient(notifications=[_notification()], comments={comment_url: {"body": "look", "html_url": "u"}})
+    [mentioned] = _discover(client, {"mentioned"})
+    assert "author" not in mentioned
+    # A deleted GitHub account comes back as a null author: same omission.
+    [assigned] = _discover(FakeClient({"assignee:@me": [_issue(author=None)]}), {"assigned_issues"})
+    assert assigned["variables"]["author"] == ""
+    assert "author" not in assigned
+
+
 def test_new_issues_use_explicit_scope_instead_of_project_repos():
     client = FakeClient({"created:>=": [_issue()]})
     suggestions._discover(client, enabled={"new_issues"}, repos={"acme/widgets"}, orgs={"other"}, project_repos={"x/y"})
