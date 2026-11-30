@@ -1,3 +1,4 @@
+import re
 import json
 import time
 import queue
@@ -18,6 +19,19 @@ from aoe_github_plugin.errors import InsufficientScopeError
 
 ALL = set(suggestions.CRITERIA)
 PAGE_DONE = {"hasNextPage": False, "endCursor": None}
+STATE_ALIAS_RE = re.compile(
+    r's\d+: repository\(owner: "([^"]+)", name: "([^"]+)"\) \{\s*issueOrPullRequest\(number: (\d+)\)'
+)
+
+
+def _state_answers(query, states):
+    """One ``(repository, item)`` node per alias in a state query; absent means open."""
+    answers = {}
+    for index, (owner, name, number) in enumerate(STATE_ALIAS_RE.findall(query)):
+        target = f"{owner}/{name}#{number}"
+        state = states.get(target, "OPEN")
+        answers[f"s{index}"] = {"issueOrPullRequest": None if state is None else {"state": state}}
+    return answers
 
 
 class FakeClient:
@@ -34,8 +48,11 @@ class FakeClient:
         review_pages=None,
         thread_pages=None,
         context_pages=None,
+        states=None,
     ):
         self.searches = searches or {}
+        # "owner/repo#12" -> "OPEN"/"CLOSED"/"MERGED", or None for an item GitHub no longer returns.
+        self.states = states or {}
         self.login = login
         self.notifications = notifications if notifications is not None else []
         self.comments = comments or {}
@@ -61,6 +78,14 @@ class FakeClient:
         if "node(id:" in query:
             self.queries.append("reviews")
             return self.review_pages.pop(0)
+        if "issueOrPullRequest" in query:
+            self.queries.append("states")
+            return {
+                "data": {
+                    "rateLimit": {"cost": 1, "remaining": 4000},
+                    **_state_answers(query, self.states),
+                }
+            }
         search = variables["query"]
         self.queries.append(search)
         for needle, pages in self.searches.items():
@@ -807,6 +832,56 @@ def test_fetch_applies_limit(monkeypatch):
     assert len(items) == 2
 
 
+# --- state revalidation -------------------------------------------------------------
+
+
+def test_a_merged_pull_request_is_dropped_before_it_is_published(monkeypatch):
+    client = FakeClient({"review-requested:@me": [_pr()]}, states={"acme/widgets#42": "MERGED"})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert items == []
+    assert "states" in client.queries
+
+
+def test_a_closed_issue_is_dropped_and_an_open_one_is_kept(monkeypatch):
+    client = FakeClient(
+        {"assignee:@me": [_issue(number=7), _issue(number=8, url="https://github.com/acme/widgets/issues/8")]},
+        states={"acme/widgets#7": "CLOSED"},
+    )
+    items = _fetch_items(monkeypatch, client, enabled={"assigned_issues"}, repos_raw="", orgs_raw="")
+    assert [item["source_ref"] for item in items] == ["acme/widgets#8"]
+
+
+def test_state_lookups_are_one_batched_query_per_refresh(monkeypatch):
+    issues = [_issue(number=n, url=f"https://github.com/acme/widgets/issues/{n}") for n in (7, 8, 9)]
+    client = FakeClient({"assignee:@me": issues})
+    items = _fetch_items(monkeypatch, client, enabled={"assigned_issues"}, repos_raw="", orgs_raw="")
+    assert [item["source_ref"] for item in items] == ["acme/widgets#7", "acme/widgets#8", "acme/widgets#9"]
+    assert client.queries.count("states") == 1
+
+
+def test_an_item_whose_state_cannot_be_read_is_dropped(monkeypatch):
+    client = FakeClient({"review-requested:@me": [_pr()]}, states={"acme/widgets#42": None})
+    assert _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="") == []
+
+
+def test_a_rate_limited_state_lookup_arms_the_shared_gate(monkeypatch):
+    armed = []
+    monkeypatch.setattr(refresh, "arm_backoff", lambda api, _reset_at=None: armed.append(api))
+
+    class Limited(FakeClient):
+        def post_graphql(self, query, variables):
+            if "issueOrPullRequest" in query:
+                raise RateLimitedError
+            return super().post_graphql(query, variables)
+
+    client = Limited({"review-requested:@me": [_pr()]})
+    monkeypatch.setattr(suggestions, "GitHubClient", lambda _token: _Ctx(client))
+    monkeypatch.setattr(suggestions, "resolve_token", lambda _env: ("t", "env"))
+    with pytest.raises(RuntimeError, match="rate limit"):
+        suggestions.fetch_suggestions(enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert armed == ["graphql"]
+
+
 class _Ctx:
     def __init__(self, client):
         self.client = client
@@ -1069,7 +1144,10 @@ def test_worker_round_trip_queries_only_enabled_sources(monkeypatch, tmp_path):
 
     def graphql(request):
         assert request.url.path == "/graphql"
-        queries.append(json.loads(request.content)["variables"]["query"])
+        variables = json.loads(request.content)["variables"]
+        if "query" not in variables:
+            return httpx.Response(200, json={"data": {"s0": {"issueOrPullRequest": {"state": "OPEN"}}}})
+        queries.append(variables["query"])
         return httpx.Response(200, json={"data": {"search": {"nodes": [_issue()], "pageInfo": PAGE_DONE}}})
 
     monkeypatch.setattr(
