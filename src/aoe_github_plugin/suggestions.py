@@ -322,6 +322,11 @@ def _head_commit(pr: dict[str, Any]) -> dict[str, Any]:
     return commit if isinstance(commit, dict) else {}
 
 
+# Errors about one target rather than the batch: the item no longer resolves, or this token
+# may not read it. Anything else, a transient internal failure included, fails the batch.
+_UNAVAILABLE_TARGET_ERRORS = frozenset({"NOT_FOUND", "FORBIDDEN"})
+
+
 def _data(envelope: dict[str, Any], *, null_targets: frozenset[str] = frozenset()) -> dict[str, Any]:
     """Unwrap a GraphQL envelope, record its rate-limit spend, reject partials.
 
@@ -335,7 +340,14 @@ def _data(envelope: dict[str, Any], *, null_targets: frozenset[str] = frozenset(
     if errors:
         for error in errors if isinstance(errors, list) else [errors]:
             path = error.get("path") if isinstance(error, dict) else None
-            if not null_targets or not isinstance(path, list) or not path or path[0] not in null_targets:
+            kind = error.get("type") if isinstance(error, dict) else None
+            if (
+                not null_targets
+                or not isinstance(path, list)
+                or not path
+                or path[0] not in null_targets
+                or kind not in _UNAVAILABLE_TARGET_ERRORS
+            ):
                 raise RuntimeError("GitHub returned an incomplete search")
     data = envelope.get("data")
     if not isinstance(data, dict):

@@ -891,13 +891,23 @@ def test_a_deleted_target_drops_only_its_own_item(monkeypatch):
     assert [item["source_ref"] for item in items] == ["acme/widgets#8"]
 
 
-def test_a_state_error_outside_an_alias_still_fails_the_refresh(monkeypatch):
+@pytest.mark.parametrize(
+    "error",
+    [
+        # No path: about the batch.
+        {"message": "Something else broke"},
+        # Path-specific but transient: the target is still open, so dropping it would
+        # publish an incomplete snapshot.
+        {"type": "INTERNAL", "path": ["s0", "issueOrPullRequest"]},
+    ],
+)
+def test_a_state_error_that_is_not_about_an_unavailable_target_fails_the_refresh(monkeypatch, error):
     class BrokenState(FakeClient):
         def post_graphql(self, query, variables):
             if "issueOrPullRequest" in query:
                 return {
                     "data": {"rateLimit": {"cost": 1, "remaining": 4000}, "s0": None},
-                    "errors": [{"message": "Something else broke"}],
+                    "errors": [error],
                 }
             return super().post_graphql(query, variables)
 
@@ -906,6 +916,22 @@ def test_a_state_error_outside_an_alias_still_fails_the_refresh(monkeypatch):
     monkeypatch.setattr(suggestions, "resolve_token", lambda _env: ("t", "env"))
     with pytest.raises(RuntimeError, match="incomplete search"):
         suggestions.fetch_suggestions(enabled={"review_requested"}, repos_raw="", orgs_raw="")
+
+
+def test_a_forbidden_target_drops_only_its_own_item(monkeypatch):
+    class Forbidden(FakeClient):
+        def post_graphql(self, query, variables):
+            if "issueOrPullRequest" in query:
+                return {
+                    "data": {"rateLimit": {"cost": 1, "remaining": 4000}, "s0": None},
+                    "errors": [{"type": "FORBIDDEN", "path": ["s0", "issueOrPullRequest"]}],
+                }
+            return super().post_graphql(query, variables)
+
+    client = Forbidden({"review-requested:@me": [_pr()]})
+    monkeypatch.setattr(suggestions, "GitHubClient", lambda _token: _Ctx(client))
+    monkeypatch.setattr(suggestions, "resolve_token", lambda _env: ("t", "env"))
+    assert suggestions.fetch_suggestions(enabled={"review_requested"}, repos_raw="", orgs_raw="") == []
 
 
 def test_a_pull_request_state_arrives_under_its_own_alias(monkeypatch):
