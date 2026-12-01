@@ -1643,11 +1643,11 @@ def _fetch_chunk(
         _set_backoff("graphql", host=host)
         _chunk_fallback(chunk, pending, out)
         return
-    except GitHubError:
+    except GitHubError as exc:
         # A non-rate failure arms the per-key cooldown, not the global gate: the
         # budget is fine, this query is not, so retrying it every tick would be
         # the #69 burn loop in a new shape.
-        _arm_retry_cooldown(chunk, pending, time.monotonic(), reason="full query GitHubError")
+        _arm_retry_cooldown(chunk, pending, time.monotonic(), reason=f"full query GitHubError: {str(exc)[:300]}")
         _chunk_fallback(chunk, pending, out)
         return
 
@@ -1758,10 +1758,10 @@ def _fetch_digest_chunk(
         _set_backoff("graphql", host=host)
         _chunk_fallback(chunk, pending, out)
         return
-    except GitHubError:
+    except GitHubError as exc:
         # Non-rate failure: cool the chunk down so it does not re-digest every
         # tick (#71). The rich cache still serves meanwhile.
-        _arm_retry_cooldown(chunk, pending, time.monotonic(), reason="digest query GitHubError")
+        _arm_retry_cooldown(chunk, pending, time.monotonic(), reason=f"digest query GitHubError: {str(exc)[:300]}")
         _chunk_fallback(chunk, pending, out)
         return
 
