@@ -2858,10 +2858,29 @@ def test_fallback_pulls_withholds_rich_when_probe_set_diverges():
     assert refresh._fallback_pulls({"basic": [{"url": "u2"}], "rich": rich, "changed": False})["pulls"] == [
         {"url": "u2"}
     ]
-    # A changed probe still prefers REST, as #33 requires.
+    # A changed probe with a differing open-PR set prefers REST, as #33 requires.
     assert refresh._fallback_pulls({"basic": [{"url": "u2"}], "rich": rich, "changed": True})["pulls"] == [
         {"url": "u2"}
     ]
+
+
+def test_fallback_pulls_serves_rich_when_changed_but_same_pull_set():
+    # `changed` is True on nearly every single-page REST 200 (the ETag flips), so
+    # it alone must not drop the cached rich data when the open-PR set agrees.
+    rich = {"pulls": [{"url": "u1", "checks": {}}]}
+    result = refresh._fallback_pulls({"basic": [{"url": "u1"}], "rich": rich, "changed": True})
+    assert result["pulls"] == rich["pulls"]
+    assert result["_stale"] is True
+    assert result["_fresh"] is False
+
+
+def test_fallback_pulls_serves_basic_when_changed_and_pull_set_differs():
+    rich = {"pulls": [{"url": "uA"}]}
+    # #33: REST sees no open PR, rich still lists A.
+    assert refresh._fallback_pulls({"basic": [], "rich": rich, "changed": True})["pulls"] == []
+    # #62: REST discovered a PR B that the rich entry lacks.
+    both = [{"url": "uA"}, {"url": "uB"}]
+    assert refresh._fallback_pulls({"basic": both, "rich": rich, "changed": True})["pulls"] == both
 
 
 def test_cooldown_after_changed_probe_serves_rest_on_diverged_304(tmp_path):
@@ -2898,6 +2917,43 @@ def test_cooldown_after_changed_probe_serves_rest_on_diverged_304(tmp_path):
     # Same cached probe list (ETag 304, unchanged set) -> the rich shape returns.
     snap = refresh.build_snapshot(sessions, env=_Env(), transport=httpx.MockTransport(agreeing))
     assert len(snap["sessions"][0]["repos"][0]["pulls"]) == 1
+
+
+def test_cooldown_arming_logs_reason_and_error_summary(tmp_path, caplog):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r")
+    sessions = [{"id": "s1", "project_path": str(ws)}]
+
+    def failing(request):
+        if _is_graphql(request):
+            return httpx.Response(200, json={"errors": [{"message": "boom " + "x" * 400}]})
+        return httpx.Response(200, headers={"ETag": 'W/"v1"'}, json=[_pull(number=1)])
+
+    with caplog.at_level(logging.WARNING, logger="aoe_github_plugin.refresh"):
+        refresh.build_snapshot(sessions, env=_Env(), transport=httpx.MockTransport(failing))
+    armed = [r.getMessage() for r in caplog.records if "graphql retry cooldown armed" in r.getMessage()]
+    assert len(armed) == 1
+    assert "reason=full query null repository errors=boom" in armed[0]
+    assert "seconds=300" in armed[0]
+    assert "x" * 300 not in armed[0]  # the error summary is truncated
+    assert refresh._retry_cooldown
+
+
+def test_run_chunked_exception_logs_traceback_and_arms_cooldown(caplog):
+    key = ("github.com", "o", "r", "feature", "o", "r")
+    pending = {key: {"cache_key": (*key, False, False)}}
+    out: dict = {}
+
+    def boom(chunk):
+        raise ValueError("parse blew up")
+
+    with caplog.at_level(logging.WARNING, logger="aoe_github_plugin.refresh"):
+        refresh._run_chunked(pending, boom, out)
+    assert any(r.exc_info and "parse blew up" in str(r.exc_info[1]) for r in caplog.records)
+    assert any("reason=unexpected ValueError" in r.getMessage() for r in caplog.records)
+    assert pending[key]["cache_key"] in refresh._retry_cooldown
+    assert out[key]["error"]["kind"] == "internal"
 
 
 def test_fallback_rich_set_ignores_merged_pulls():

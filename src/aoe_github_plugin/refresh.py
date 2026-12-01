@@ -1165,22 +1165,21 @@ def _fallback_pulls(pending: dict[str, Any]) -> dict[str, Any]:
     rich cache if present, else the basic REST open-PR pulls. Never an error and
     never accidentally empty, preserving the fail-soft per-key contract.
 
-    When the REST probe reported the open-PR list CHANGED (#33), the cached rich
-    result is structurally stale (it can miss a just-opened PR or show a closed
-    one), so serve the fresh basic REST pulls instead. Those lack the rich
-    CI/review fields but reflect the current PR set; the next successful GraphQL
-    tick restores the rich shape. Without this, a GraphQL rate limit can hide a
-    PR that REST already discovered (#62).
+    When the probe's open-PR set disagrees with the set the rich entry was built
+    from (#33: a PR closed, #62: a PR opened), the cached rich result is
+    structurally stale, so serve the fresh basic REST pulls instead. Those lack
+    the rich CI/review fields but reflect the current PR set; the next
+    successful GraphQL tick restores the rich shape. Without this, a GraphQL
+    rate limit can hide a PR that REST already discovered.
 
-    The rich list is also withheld when the probe's current set disagrees with
-    the set the rich entry was built from even though the ETag still answered
-    304: a changed-probe cooldown followed by an unchanged probe can otherwise
-    keep showing a list a PR has since opened into or closed out of, for as long
-    as the truncation/cooldown window lasts. The rich entry itself is kept, so a
-    later probe error still falls back to it rather than a typed error."""
+    ``changed`` alone does not withhold the rich data: it is True on nearly
+    every single-page REST 200 (the ETag flips), and dropping rich CI/review
+    fields during a cooldown when the open-PR URL set is unchanged only degrades
+    the UI. The rich entry itself is kept either way, so a later probe error
+    still falls back to it rather than a typed error."""
     rich = pending["rich"]
     basic = pending["basic"]
-    if rich is not None and not pending.get("changed") and _same_pull_set(basic, rich):
+    if rich is not None and _same_pull_set(basic, rich):
         return _pulls_result(rich["pulls"], fresh=False, stale=True)
     return _pulls_result(basic, fresh=False, stale=True)
 
@@ -1195,15 +1194,28 @@ def _chunk_fallback(
         out[key] = _fallback_pulls(pending[key])
 
 
-def _arm_retry_cooldown(keys: list[RepoKey], pending: dict[RepoKey, dict[str, Any]], now: float) -> None:
+def _error_summary(data: dict[str, Any]) -> str:
+    """Truncated join of a GraphQL ``errors`` list's messages for diagnostics.
+    Messages only: never variables, headers, or tokens."""
+    messages = [str(err.get("message")) for err in data.get("errors") or [] if isinstance(err, dict)]
+    return "; ".join(messages)[:300]
+
+
+def _arm_retry_cooldown(
+    keys: list[RepoKey], pending: dict[RepoKey, dict[str, Any]], now: float, *, reason: str
+) -> None:
     """Cooldown the failed keys' next attempt after a NON-rate failure (#69/#71),
     keyed by ``cache_key`` so it holds whether or not a rich cache exists (a cold
     key that keeps failing its full query, a digest that keeps failing) and
     covers both tiers. A rate-limit trip is handled by the shared backoff gate
-    instead and never lands here."""
+    instead and never lands here. ``reason`` is logged so a cooldown is diagnosable."""
+    cache_keys = [pending[key]["cache_key"] for key in keys]
+    _LOG.warning(
+        "graphql retry cooldown armed reason=%s seconds=%.0f keys=%s", reason, GRAPHQL_RETRY_COOLDOWN, cache_keys
+    )
     with _cache_lock:
-        for key in keys:
-            _retry_cooldown[pending[key]["cache_key"]] = now + GRAPHQL_RETRY_COOLDOWN
+        for cache_key in cache_keys:
+            _retry_cooldown[cache_key] = now + GRAPHQL_RETRY_COOLDOWN
 
 
 def _resolve_null_repository(
@@ -1222,7 +1234,9 @@ def _resolve_null_repository(
     if errored:
         # A repo-level error (renamed/deleted repo, transient server error) would
         # otherwise re-fire the full query every tick; cool the chunk down (#71).
-        _arm_retry_cooldown(chunk, pending, time.monotonic())
+        _arm_retry_cooldown(
+            chunk, pending, time.monotonic(), reason=f"full query null repository errors={_error_summary(data)}"
+        )
     for key in chunk:
         rich = pending[key]["rich"]
         if rich is not None:
@@ -1493,7 +1507,9 @@ def _apply_aliases(
         cache_key = _rich_cache_key(key, flags=flags)
         conn = repository.get(f"b{i}")
         if f"b{i}" in failed or not isinstance(conn, dict):
-            _arm_retry_cooldown([key], pending, now)
+            _arm_retry_cooldown(
+                [key], pending, now, reason=f"full query alias b{i} failed errors={_error_summary(data)}"
+            )
             # Serve this key's last-good answer. The digest tier may already have
             # published an owned PR for this key this tick; a failed alias must
             # not blank what was already resolved.
@@ -1565,11 +1581,11 @@ def _apply_aliases(
             # neither re-spends a full query that is certain to truncate the
             # same way nor withholds the rich shape for half an hour over one
             # transient failure.
-            with _cache_lock:
-                if truncated == TRUNCATION_BOUNDED:
+            if truncated == TRUNCATION_BOUNDED:
+                with _cache_lock:
                     _truncated_until[cache_key] = now + GRAPHQL_TRUNCATED_RETRY
-                else:
-                    _retry_cooldown[cache_key] = now + GRAPHQL_RETRY_COOLDOWN
+            else:
+                _arm_retry_cooldown([key], pending, now, reason=f"full query truncated ({truncated})")
             out[key] = _pulls_result(
                 pending[key]["basic"], fresh=pending[key]["rest_fresh"], stale=not pending[key]["rest_fresh"]
             )
@@ -1627,11 +1643,11 @@ def _fetch_chunk(
         _set_backoff("graphql", host=host)
         _chunk_fallback(chunk, pending, out)
         return
-    except GitHubError:
+    except GitHubError as exc:
         # A non-rate failure arms the per-key cooldown, not the global gate: the
         # budget is fine, this query is not, so retrying it every tick would be
         # the #69 burn loop in a new shape.
-        _arm_retry_cooldown(chunk, pending, time.monotonic())
+        _arm_retry_cooldown(chunk, pending, time.monotonic(), reason=f"full query GitHubError: {str(exc)[:300]}")
         _chunk_fallback(chunk, pending, out)
         return
 
@@ -1687,8 +1703,7 @@ def _apply_digest_aliases(
                 # the key too: nothing bumps ``validated_at`` on this path, so
                 # without a cooldown an incomplete discovery re-runs its serial
                 # pages on every network tick.
-                with _cache_lock:
-                    _retry_cooldown[pending[key]["cache_key"]] = now + GRAPHQL_RETRY_COOLDOWN
+                _arm_retry_cooldown([key], pending, now, reason=f"digest ownership unproven ({reason})")
                 out[key] = _fallback_pulls(pending[key])
                 continue
             signature = graphql.digest_signature(owned)
@@ -1696,7 +1711,9 @@ def _apply_digest_aliases(
         if signature is None:
             # A failed or malformed digest alias arms the cooldown so it does not
             # re-query every tick (#71); the rich cache still serves meanwhile.
-            _arm_retry_cooldown([key], pending, now)
+            _arm_retry_cooldown(
+                [key], pending, now, reason=f"digest alias b{i} failed or malformed errors={_error_summary(data)}"
+            )
             out[key] = _fallback_pulls(pending[key])
         elif signature == rich.get("digest"):
             with _cache_lock:
@@ -1741,10 +1758,10 @@ def _fetch_digest_chunk(
         _set_backoff("graphql", host=host)
         _chunk_fallback(chunk, pending, out)
         return
-    except GitHubError:
+    except GitHubError as exc:
         # Non-rate failure: cool the chunk down so it does not re-digest every
         # tick (#71). The rich cache still serves meanwhile.
-        _arm_retry_cooldown(chunk, pending, time.monotonic())
+        _arm_retry_cooldown(chunk, pending, time.monotonic(), reason=f"digest query GitHubError: {str(exc)[:300]}")
         _chunk_fallback(chunk, pending, out)
         return
 
@@ -1758,7 +1775,9 @@ def _fetch_digest_chunk(
         _chunk_fallback(chunk, pending, out)  # backoff gate handles the retry cadence
         return
     if not isinstance(payload.get("repository"), dict):
-        _arm_retry_cooldown(chunk, pending, time.monotonic())
+        _arm_retry_cooldown(
+            chunk, pending, time.monotonic(), reason=f"digest null repository errors={_error_summary(data)}"
+        )
         _chunk_fallback(chunk, pending, out)
         return
 
@@ -1787,7 +1806,8 @@ def _run_chunked(
                 # An unexpected raise mid-parse would otherwise re-run and re-crash
                 # every tick; cool the chunk down so a deterministic bug degrades
                 # to periodic retries, not a per-tick burn (#71).
-                _arm_retry_cooldown(chunk, pending, time.monotonic())
+                _LOG.exception("graphql chunk failed unexpectedly")
+                _arm_retry_cooldown(chunk, pending, time.monotonic(), reason=f"unexpected {type(exc).__name__}")
                 for key in chunk:
                     out.setdefault(
                         key,
