@@ -2864,6 +2864,25 @@ def test_fallback_pulls_withholds_rich_when_probe_set_diverges():
     ]
 
 
+def test_fallback_pulls_serves_rich_when_changed_but_same_pull_set():
+    # `changed` is True on nearly every single-page REST 200 (the ETag flips), so
+    # it alone must not drop the cached rich data when the open-PR set agrees.
+    rich = {"pulls": [{"url": "u1", "checks": {}}]}
+    result = refresh._fallback_pulls({"basic": [{"url": "u1"}], "rich": rich, "changed": True})
+    assert result["pulls"] == rich["pulls"]
+    assert result["_stale"] is True
+    assert result["_fresh"] is False
+
+
+def test_fallback_pulls_serves_basic_when_changed_and_pull_set_differs():
+    rich = {"pulls": [{"url": "uA"}]}
+    # #33: REST sees no open PR, rich still lists A.
+    assert refresh._fallback_pulls({"basic": [], "rich": rich, "changed": True})["pulls"] == []
+    # #62: REST discovered a PR B that the rich entry lacks.
+    both = [{"url": "uA"}, {"url": "uB"}]
+    assert refresh._fallback_pulls({"basic": both, "rich": rich, "changed": True})["pulls"] == both
+
+
 def test_cooldown_after_changed_probe_serves_rest_on_diverged_304(tmp_path):
     # End-to-end for the same gap through build_snapshot: seed a rich entry for
     # PR 1, then a changed probe (PR 2) plus a failed query arms the cooldown.

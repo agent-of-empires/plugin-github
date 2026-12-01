@@ -1165,22 +1165,21 @@ def _fallback_pulls(pending: dict[str, Any]) -> dict[str, Any]:
     rich cache if present, else the basic REST open-PR pulls. Never an error and
     never accidentally empty, preserving the fail-soft per-key contract.
 
-    When the REST probe reported the open-PR list CHANGED (#33), the cached rich
-    result is structurally stale (it can miss a just-opened PR or show a closed
-    one), so serve the fresh basic REST pulls instead. Those lack the rich
-    CI/review fields but reflect the current PR set; the next successful GraphQL
-    tick restores the rich shape. Without this, a GraphQL rate limit can hide a
-    PR that REST already discovered (#62).
+    When the probe's open-PR set disagrees with the set the rich entry was built
+    from (#33: a PR closed, #62: a PR opened), the cached rich result is
+    structurally stale, so serve the fresh basic REST pulls instead. Those lack
+    the rich CI/review fields but reflect the current PR set; the next
+    successful GraphQL tick restores the rich shape. Without this, a GraphQL
+    rate limit can hide a PR that REST already discovered.
 
-    The rich list is also withheld when the probe's current set disagrees with
-    the set the rich entry was built from even though the ETag still answered
-    304: a changed-probe cooldown followed by an unchanged probe can otherwise
-    keep showing a list a PR has since opened into or closed out of, for as long
-    as the truncation/cooldown window lasts. The rich entry itself is kept, so a
-    later probe error still falls back to it rather than a typed error."""
+    ``changed`` alone does not withhold the rich data: it is True on nearly
+    every single-page REST 200 (the ETag flips), and dropping rich CI/review
+    fields during a cooldown when the open-PR URL set is unchanged only degrades
+    the UI. The rich entry itself is kept either way, so a later probe error
+    still falls back to it rather than a typed error."""
     rich = pending["rich"]
     basic = pending["basic"]
-    if rich is not None and not pending.get("changed") and _same_pull_set(basic, rich):
+    if rich is not None and _same_pull_set(basic, rich):
         return _pulls_result(rich["pulls"], fresh=False, stale=True)
     return _pulls_result(basic, fresh=False, stale=True)
 
