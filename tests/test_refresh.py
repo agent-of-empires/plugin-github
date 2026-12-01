@@ -2858,7 +2858,7 @@ def test_fallback_pulls_withholds_rich_when_probe_set_diverges():
     assert refresh._fallback_pulls({"basic": [{"url": "u2"}], "rich": rich, "changed": False})["pulls"] == [
         {"url": "u2"}
     ]
-    # A changed probe still prefers REST, as #33 requires.
+    # A changed probe with a differing open-PR set prefers REST, as #33 requires.
     assert refresh._fallback_pulls({"basic": [{"url": "u2"}], "rich": rich, "changed": True})["pulls"] == [
         {"url": "u2"}
     ]
