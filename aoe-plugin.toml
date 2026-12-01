@@ -420,7 +420,7 @@ variables = ["repo", "org", "title", "url", "timestamp", "pr_number", "author", 
 [[suggestions.sources]]
 criterion = "re_review"
 label = "Re-reviews"
-description = "Open PRs you reviewed that got new commits since your last review, without a formal re-request."
+description = "Open PRs you reviewed that got new commits since your last review or whose review was dismissed, without a formal re-request."
 variables = ["repo", "org", "title", "url", "timestamp", "pr_number", "author", "branch", "base_branch", "commit_sha", "reviewed_commit_sha"]
 
 [[suggestions.sources]]
