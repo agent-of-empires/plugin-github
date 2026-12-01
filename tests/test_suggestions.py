@@ -642,7 +642,7 @@ def author_published(monkeypatch):
 
 def test_author_is_withheld_below_the_api_version_that_accepts_it():
     # One item carrying `author` fails the whole `suggestions.set` batch below api_version 33,
-    # so the field stays off the payload while the manifest declares 23 — even though the
+    # so the field stays off the payload while the manifest declares 23, even though the
     # login is already in the item's variables.
     assert _manifest_api_version() < suggestions.AUTHOR_API_VERSION
     items = _authored_items()
