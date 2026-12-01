@@ -117,7 +117,11 @@ its parts (`widgets#123` without the owner); with all three off it stays whole.
 Each item also carries `author`, the plain GitHub login of the pull request's or
 issue's author (the same login its `author` variable holds), so AoE can show who
 the item belongs to; a source with no author, such as a mention notification,
-omits the field instead of sending an empty string.
+omits the field instead of sending an empty string. The field stays off the
+payload until this manifest's `api_version` declares 33, the first level whose
+host accepts it: below that, one item carrying `author` fails the whole
+`suggestions.set` batch, so the login is only sent once that bump lands with the
+host release.
 A long allowlist is split across several searches, each within GitHub's 256-character query limit.
 
 Discovery runs at startup, on the host's `suggestions.refresh`, and on the

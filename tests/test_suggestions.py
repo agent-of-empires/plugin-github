@@ -611,25 +611,53 @@ def test_assigned_issues_do_not_need_admin_permission():
 # --- the item's author ---------------------------------------------------------------
 
 
-def test_a_search_derived_pr_item_carries_its_author_login():
-    [item] = _discover(FakeClient({" review-requested:@me": [_pr(author={"login": "athal7"})]}), {"review_requested"})
-    assert item["author"] == "athal7"
-    assert item["author"] == item["variables"]["author"]
+def _manifest_api_version() -> int:
+    manifest = tomlkit.parse((Path(__file__).parent.parent / "aoe-plugin.toml").read_text())
+    return int(manifest["api_version"])
 
 
-def test_a_detail_derived_pr_item_carries_its_author_login():
-    pr = _pr(author={"login": "athal7"}, reviews={"nodes": [_review("me", "COMMENTED", "old")], "pageInfo": PAGE_DONE})
-    [item] = _discover(FakeClient({"reviewed-by:@me": [pr]}), {"re_review"})
-    assert item["author"] == "athal7"
-    assert item["author"] == item["variables"]["author"]
+def test_the_declared_api_version_matches_the_manifest():
+    # The payload gate reads this constant, so a manifest bump that misses it would publish
+    # a field the declared level does not cover.
+    assert _manifest_api_version() == suggestions.DECLARED_API_VERSION
 
 
-def test_an_issue_item_carries_its_author_login():
-    [item] = _discover(FakeClient({"assignee:@me": [_issue(author={"login": "athal7"})]}), {"assigned_issues"})
-    assert item["author"] == "athal7"
-    assert item["author"] == item["variables"]["author"]
+def _authored_items():
+    """One item per source shape that knows an author: search-derived PR, detailed PR, issue."""
+    detailed = _pr(
+        author={"login": "athal7"}, reviews={"nodes": [_review("me", "COMMENTED", "old")], "pageInfo": PAGE_DONE}
+    )
+    return [
+        *_discover(FakeClient({" review-requested:@me": [_pr(author={"login": "athal7"})]}), {"review_requested"}),
+        *_discover(FakeClient({"reviewed-by:@me": [detailed]}), {"re_review"}),
+        *_discover(FakeClient({"assignee:@me": [_issue(author={"login": "athal7"})]}), {"assigned_issues"}),
+    ]
 
 
+@pytest.fixture
+def author_published(monkeypatch):
+    """The manifest at the level that accepts `author` (the bump lands with the host release)."""
+    monkeypatch.setattr(suggestions, "DECLARED_API_VERSION", suggestions.AUTHOR_API_VERSION)
+
+
+def test_author_is_withheld_below_the_api_version_that_accepts_it():
+    # One item carrying `author` fails the whole `suggestions.set` batch below api_version 33,
+    # so the field stays off the payload while the manifest declares 23 — even though the
+    # login is already in the item's variables.
+    assert _manifest_api_version() < suggestions.AUTHOR_API_VERSION
+    items = _authored_items()
+    assert [item["variables"]["author"] for item in items] == ["athal7"] * 3
+    assert all("author" not in item for item in items)
+
+
+@pytest.mark.usefixtures("author_published")
+def test_each_source_that_knows_an_author_publishes_its_login_once_declared():
+    items = _authored_items()
+    assert [item["author"] for item in items] == ["athal7"] * 3
+    assert all(item["author"] == item["variables"]["author"] for item in items)
+
+
+@pytest.mark.usefixtures("author_published")
 def test_a_source_without_an_author_omits_the_field_rather_than_sending_empty():
     # A mention notification names no author, so the field is absent, not an empty string.
     comment_url = "https://api.github.com/repos/acme/widgets/issues/comments/9"
