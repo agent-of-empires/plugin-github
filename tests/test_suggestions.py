@@ -396,6 +396,7 @@ def test_re_review_suggests_a_dismissed_review_without_new_commits():
     assert items[0]["variables"]["reviewed_commit_sha"] == "head"
     prompt = items[0]["draft"]["prompt"]
     assert "your earlier review was dismissed" in prompt
+    assert "the PR diff" in prompt
     assert "new commits" not in prompt.lower()
 
 

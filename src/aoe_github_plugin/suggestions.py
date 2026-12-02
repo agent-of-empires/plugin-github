@@ -90,7 +90,9 @@ _PROMPTS: dict[str, tuple[str, str, str, str]] = {
     # The re_review variant for a dismissed review: no new commits are implied.
     "re_review_dismissed": (
         "Re-review {url}: your earlier review was dismissed.",
-        "the diff since the commit you reviewed and the review threads",
+        # The dismissed review may be on HEAD, so there is no commit range to read: name the
+        # whole PR diff and treat anything after the reviewed commit as optional.
+        "the PR diff, what changed since the commit you reviewed (if anything) and the review threads",
         "write your findings as a draft review saying whether each earlier point is still addressed",
         REVIEW_BOUNDARY,
     ),
