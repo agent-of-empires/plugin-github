@@ -87,6 +87,15 @@ _PROMPTS: dict[str, tuple[str, str, str, str]] = {
         "write your findings as a draft review saying what changed and whether each earlier point is addressed",
         REVIEW_BOUNDARY,
     ),
+    # The re_review variant for a dismissed review: no new commits are implied.
+    "re_review_dismissed": (
+        "Re-review {url}: your earlier review was dismissed.",
+        # The dismissed review may be on HEAD, so there is no commit range to read: name the
+        # whole PR diff and treat anything after the reviewed commit as optional.
+        "the PR diff, what changed since the commit you reviewed (if anything) and the review threads",
+        "write your findings as a draft review saying whether each earlier point is still addressed",
+        REVIEW_BOUNDARY,
+    ),
     "mentioned": (
         "On {url} you were mentioned in a thread:",
         "that thread and the comments around it",
@@ -521,17 +530,19 @@ def _changes_requested_by(pr: dict[str, Any]) -> list[str]:
     )
 
 
-def _my_last_review_oid(pr: dict[str, Any], login: str) -> str | None:
+def _my_last_review(pr: dict[str, Any], login: str) -> dict[str, Any] | None:
+    """The most recent review the viewer submitted, a dismissed one included.
+
+    A dismissal removes the verdict but not the fact that the viewer reviewed
+    that commit, so it still anchors what a re-review has to look at.
+    """
     mine = [
         review
         for review in _nodes(pr, "reviews")
         if _login(review.get("author")).lower() == login.lower()
-        and review.get("state") in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}
+        and review.get("state") in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"}
     ]
-    if not mine:
-        return None
-    oid = (mine[-1].get("commit") or {}).get("oid")
-    return oid if isinstance(oid, str) and oid else None
+    return mine[-1] if mine else None
 
 
 def _unresolved_threads_awaiting(pr: dict[str, Any]) -> int:
@@ -730,6 +741,15 @@ def _and_join(parts: list[str]) -> str:
     return ", ".join(parts[:-1]) + " and " + parts[-1]
 
 
+def _re_review_reason(*, dismissed: bool, pushed: bool) -> str:
+    """Why a re-review is due: a dismissal, new commits, or both."""
+    if dismissed and pushed:
+        return "Your review was dismissed; new commits landed since"
+    if dismissed:
+        return "Your review was dismissed"
+    return "New commits since your last review"
+
+
 def _review_side(
     client: GitHubClient, enabled: set[str], terms: list[str], excludes: tuple[str, ...] = ()
 ) -> list[dict[str, Any]]:
@@ -763,9 +783,16 @@ def _review_side(
             if identity is None or pr["url"] in items:
                 continue
             complete = _complete_review_history(client, pr)
-            reviewed = _my_last_review_oid(complete, login)
+            reviewed = _my_last_review(complete, login)
             head = _head_commit(complete).get("oid")
-            if not reviewed or not head or reviewed == head:
+            if reviewed is None or not head:
+                continue
+            reviewed_oid = (reviewed.get("commit") or {}).get("oid")
+            pushed = isinstance(reviewed_oid, str) and reviewed_oid != head
+            # A dismissal clears the verdict without asking again, so the dismissed
+            # review itself is the only signal that the PR needs a new one.
+            dismissed = reviewed.get("state") == "DISMISSED"
+            if not pushed and not dismissed:
                 continue
             repo, number = identity
             title = str(pr.get("title") or f"{repo}#{number}")
@@ -777,10 +804,13 @@ def _review_side(
                 title=title,
                 body=pr.get("body"),
                 timestamp=pr.get("updatedAt"),
-                reason="New commits since your last review",
-                variables={**_pr_variables(complete), "reviewed_commit_sha": reviewed},
+                reason=_re_review_reason(dismissed=dismissed, pushed=pushed),
+                variables={**_pr_variables(complete), "reviewed_commit_sha": str(reviewed_oid or "")},
                 draft_title=_draft_title(title),
-                prompt=_prompt_for("re_review", f"https://github.com/{repo}/pull/{number}"),
+                prompt=_prompt_for(
+                    "re_review_dismissed" if dismissed else "re_review",
+                    f"https://github.com/{repo}/pull/{number}",
+                ),
             )
     return list(items.values())
 

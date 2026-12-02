@@ -64,7 +64,7 @@ nothing.
 |---|---|---|
 | `changes_requested` | Your open PRs with a current changes-requested verdict on the head commit | `is:open is:pr author:@me` |
 | `review_requested` | Open PRs where your review is requested | `is:open is:pr review-requested:@me` |
-| `re_review` | PRs you reviewed that got new commits since, without a formal re-request | `is:open is:pr reviewed-by:@me -author:@me -review-requested:@me` |
+| `re_review` | PRs you reviewed that got new commits since or whose review was dismissed, without a formal re-request | `is:open is:pr reviewed-by:@me -author:@me -review-requested:@me` |
 | `review_thread_reply` | Your open PRs with unresolved review threads where someone else commented last | shares the `author:@me` search |
 | `merge_conflict` | Your open PRs that conflict with their base branch | shares the `author:@me` search |
 | `ci_failed` | Your open PRs whose head commit has failed or errored checks | shares the `author:@me` search |

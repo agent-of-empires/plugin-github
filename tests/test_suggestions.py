@@ -385,6 +385,51 @@ def test_re_review_needs_new_commits_since_my_last_review(reviews, head, expecte
         assert items[0]["variables"]["reviewed_commit_sha"] == "old"
 
 
+def test_re_review_suggests_a_dismissed_review_without_new_commits():
+    pr = _pr(
+        reviews={"nodes": [_review("me", "DISMISSED", "head")], "pageInfo": PAGE_DONE},
+        reviewRequests={"nodes": []},
+    )
+    items = _discover(FakeClient({"reviewed-by:@me": [pr]}), {"re_review"})
+    assert [item["criterion"] for item in items] == ["re_review"]
+    assert items[0]["reason"] == "Your review was dismissed"
+    assert items[0]["variables"]["reviewed_commit_sha"] == "head"
+    prompt = items[0]["draft"]["prompt"]
+    assert "your earlier review was dismissed" in prompt
+    assert "the PR diff" in prompt
+    assert "new commits" not in prompt.lower()
+
+
+def test_re_review_reports_a_dismissed_review_with_new_commits():
+    pr = _pr(
+        reviews={
+            "nodes": [_review("me", "APPROVED", "old"), _review("me", "DISMISSED", "old")],
+            "pageInfo": PAGE_DONE,
+        },
+        reviewRequests={"nodes": []},
+    )
+    items = _discover(FakeClient({"reviewed-by:@me": [pr]}), {"re_review"})
+    assert [item["criterion"] for item in items] == ["re_review"]
+    assert items[0]["reason"] == "Your review was dismissed; new commits landed since"
+    assert items[0]["variables"]["reviewed_commit_sha"] == "old"
+
+
+def test_re_review_ignores_another_reviewers_dismissed_review():
+    pr = _pr(
+        reviews={"nodes": [_review("other", "DISMISSED", "old")], "pageInfo": PAGE_DONE},
+        reviewRequests={"nodes": []},
+    )
+    assert _discover(FakeClient({"reviewed-by:@me": [pr]}), {"re_review"}) == []
+
+
+def test_re_requested_review_is_suggested_without_new_commits():
+    pr = _pr(reviews={"nodes": [_review("me", "APPROVED", "head")], "pageInfo": PAGE_DONE})
+    items = _discover(
+        FakeClient({" review-requested:@me": [pr], "reviewed-by:@me": [pr]}), {"review_requested", "re_review"}
+    )
+    assert [item["criterion"] for item in items] == ["review_requested"]
+
+
 def test_formal_review_request_wins_over_re_review_for_the_same_pr():
     pr = _pr(reviews={"nodes": [_review("me", "APPROVED", "old")], "pageInfo": PAGE_DONE})
     items = _discover(
