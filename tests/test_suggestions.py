@@ -620,6 +620,8 @@ def test_the_declared_api_version_matches_the_manifest():
     # The payload gate reads this constant, so a manifest bump that misses it would publish
     # a field the declared level does not cover.
     assert _manifest_api_version() == suggestions.DECLARED_API_VERSION
+    # The manifest has to declare the level that accepts `author`, or the field never ships.
+    assert _manifest_api_version() >= suggestions.AUTHOR_API_VERSION
 
 
 def _authored_items():
@@ -635,29 +637,27 @@ def _authored_items():
 
 
 @pytest.fixture
-def author_published(monkeypatch):
-    """The manifest at the level that accepts `author` (the bump lands with the host release)."""
-    monkeypatch.setattr(suggestions, "DECLARED_API_VERSION", suggestions.AUTHOR_API_VERSION)
+def author_withheld(monkeypatch):
+    """A host level below the one that accepts `author`, as a future manifest could declare."""
+    monkeypatch.setattr(suggestions, "DECLARED_API_VERSION", suggestions.AUTHOR_API_VERSION - 1)
 
 
+@pytest.mark.usefixtures("author_withheld")
 def test_author_is_withheld_below_the_api_version_that_accepts_it():
     # One item carrying `author` fails the whole `suggestions.set` batch below api_version 33,
-    # so the field stays off the payload while the manifest declares 23, even though the
+    # so the field stays off the payload while the declared level is lower, even though the
     # login is already in the item's variables.
-    assert _manifest_api_version() < suggestions.AUTHOR_API_VERSION
     items = _authored_items()
     assert [item["variables"]["author"] for item in items] == ["athal7"] * 3
     assert all("author" not in item for item in items)
 
 
-@pytest.mark.usefixtures("author_published")
 def test_each_source_that_knows_an_author_publishes_its_login_once_declared():
     items = _authored_items()
     assert [item["author"] for item in items] == ["athal7"] * 3
     assert all(item["author"] == item["variables"]["author"] for item in items)
 
 
-@pytest.mark.usefixtures("author_published")
 def test_a_source_without_an_author_omits_the_field_rather_than_sending_empty():
     # A mention notification names no author, so the field is absent, not an empty string.
     comment_url = "https://api.github.com/repos/acme/widgets/issues/comments/9"
