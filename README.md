@@ -55,8 +55,10 @@ anything is written.
 On an Agent of Empires host with SDK API 33 or later, this plugin publishes
 host-managed suggested sessions, independent of AoE sessions. API 33 is not in a
 stable host release yet: it ships in the `1.26.1-nightly.*` preflight, which the
-host matches as the `1.26.0` it builds on, so the `>=1.26.0` floor admits it. A
-stable 1.26.0 host is below 33 and refuses this manifest. Each source below is
+host matches as the `1.26.0` it builds on, so the `>=1.26.0` floor admits it and
+the plugin can be released in the same window as that host build instead of
+waiting for a later stable release to follow it. A stable 1.26.0 host is below
+33 and refuses this manifest. Each source below is
 one criterion declared in the manifest's `[suggestions]` block. The host owns the
 per-profile on/off switch for every criterion. Before each discovery the worker
 asks the host which are on and makes no GitHub request for one that is off; if
