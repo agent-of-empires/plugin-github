@@ -4146,6 +4146,25 @@ def test_numbered_graphql_error_envelope_keeps_the_last_known_pull(tmp_path, mon
     assert snap["sessions"][0]["freshness"] == {"refreshed_at": "2026-06-29T14:00:00Z", "stale": True}
 
 
+def test_numbered_partial_response_with_errors_still_shows_its_pull(tmp_path):
+    """A usable pull that arrives alongside an error is partial data, not a
+    failure: dropping it would blank a pull GitHub did tell us about."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    node["reviewThreads"] = {"nodes": [], "totalCount": 0, "pageInfo": {"hasNextPage": False}}
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-5058"),
+        env=_Env(),
+        transport=_numbered_transport(
+            node,
+            requests,
+            detail_body={"data": {"repository": {"pullRequest": node}}, "errors": [{"message": "threads failed"}]},
+        ),
+    )
+    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [5058]
+
+
 def test_cold_failed_numbered_lookup_is_not_reported_fresh(tmp_path):
     """With nothing cached, a failed lookup must still read as unknown rather than
     as a confirmed absence of the pull."""

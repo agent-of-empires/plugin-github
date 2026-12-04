@@ -1397,16 +1397,17 @@ def _numbered_entry(
     if _graphql_rate_limited(data) or (isinstance(remaining, int) and remaining < RATELIMIT_FLOOR):
         _set_backoff("graphql", rate_info.get("resetAt"), host=host)
         return None
-    if data.get("errors"):
+    repository = (data.get("data") or {}).get("repository")
+    node = repository.get("pullRequest") if isinstance(repository, dict) else None
+    if not isinstance(node, dict) and data.get("errors"):
         # A 200 carrying an execution error leaves a null where the pull should be.
         # That null is GitHub failing to answer, not GitHub stating the pull does
-        # not exist, so it must not overwrite the last known pull.
+        # not exist, so it must not overwrite the last known pull. A response that
+        # carries a usable pull alongside an error is accepted as partial data.
         _LOG.warning(
             "numbered pull query errored number=%s repo=%s errors=%s", number, f"{owner}/{repo}", _error_summary(data)
         )
         return None
-    repository = (data.get("data") or {}).get("repository")
-    node = repository.get("pullRequest") if isinstance(repository, dict) else None
     head = lookup.graphql_head(node) if isinstance(node, dict) else None
     # The number must name a PR whose head is this checkout's own repository: a
     # prefix of a fork's PR is not this checkout's PR, and the local branch name
