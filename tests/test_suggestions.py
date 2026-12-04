@@ -691,6 +691,68 @@ def test_assigned_issues_do_not_need_admin_permission():
     assert [item["source_ref"] for item in items] == ["acme/upstream#7"]
 
 
+# --- the item's author ---------------------------------------------------------------
+
+
+def _manifest_api_version() -> int:
+    manifest = tomlkit.parse((Path(__file__).parent.parent / "aoe-plugin.toml").read_text())
+    return int(manifest["api_version"])
+
+
+def test_the_declared_api_version_matches_the_manifest():
+    # The payload gate reads this constant, so a manifest bump that misses it would publish
+    # a field the declared level does not cover.
+    assert _manifest_api_version() == suggestions.DECLARED_API_VERSION
+    # The manifest has to declare the level that accepts `author`, or the field never ships.
+    assert _manifest_api_version() >= suggestions.AUTHOR_API_VERSION
+
+
+def _authored_items():
+    """One item per source shape that knows an author: search-derived PR, detailed PR, issue."""
+    detailed = _pr(
+        author={"login": "athal7"}, reviews={"nodes": [_review("me", "COMMENTED", "old")], "pageInfo": PAGE_DONE}
+    )
+    return [
+        *_discover(FakeClient({" review-requested:@me": [_pr(author={"login": "athal7"})]}), {"review_requested"}),
+        *_discover(FakeClient({"reviewed-by:@me": [detailed]}), {"re_review"}),
+        *_discover(FakeClient({"assignee:@me": [_issue(author={"login": "athal7"})]}), {"assigned_issues"}),
+    ]
+
+
+@pytest.fixture
+def author_withheld(monkeypatch):
+    """A host level below the one that accepts `author`, as a future manifest could declare."""
+    monkeypatch.setattr(suggestions, "DECLARED_API_VERSION", suggestions.AUTHOR_API_VERSION - 1)
+
+
+@pytest.mark.usefixtures("author_withheld")
+def test_author_is_withheld_below_the_api_version_that_accepts_it():
+    # One item carrying `author` fails the whole `suggestions.set` batch below api_version 33,
+    # so the field stays off the payload while the declared level is lower, even though the
+    # login is already in the item's variables.
+    items = _authored_items()
+    assert [item["variables"]["author"] for item in items] == ["athal7"] * 3
+    assert all("author" not in item for item in items)
+
+
+def test_each_source_that_knows_an_author_publishes_its_login_once_declared():
+    items = _authored_items()
+    assert [item["author"] for item in items] == ["athal7"] * 3
+    assert all(item["author"] == item["variables"]["author"] for item in items)
+
+
+def test_a_source_without_an_author_omits_the_field_rather_than_sending_empty():
+    # A mention notification names no author, so the field is absent, not an empty string.
+    comment_url = "https://api.github.com/repos/acme/widgets/issues/comments/9"
+    client = FakeClient(notifications=[_notification()], comments={comment_url: {"body": "look", "html_url": "u"}})
+    [mentioned] = _discover(client, {"mentioned"})
+    assert "author" not in mentioned
+    # A deleted GitHub account comes back as a null author: same omission.
+    [assigned] = _discover(FakeClient({"assignee:@me": [_issue(author=None)]}), {"assigned_issues"})
+    assert assigned["variables"]["author"] == ""
+    assert "author" not in assigned
+
+
 def test_new_issues_use_explicit_scope_instead_of_project_repos():
     client = FakeClient({"created:>=": [_issue()]})
     suggestions._discover(client, enabled={"new_issues"}, repos={"acme/widgets"}, orgs={"other"}, project_repos={"x/y"})

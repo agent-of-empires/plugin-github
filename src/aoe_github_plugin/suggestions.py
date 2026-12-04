@@ -45,6 +45,15 @@ PREVIEW_BYTES = 16 * 1024
 PROMPT_BYTES = 64 * 1024
 MAPPING_KEY_BYTES = 256
 ERROR_BYTES = 4096
+# The payload api_version that first accepts a suggestion's `author` (#6317). Below it a host
+# rejects the whole `suggestions.set` batch over one item carrying the field, and hosts
+# released before it refuse the field outright (`Suggestion` denies unknown fields).
+AUTHOR_API_VERSION = 33
+# Mirrors `api_version` in aoe-plugin.toml (a test keeps the two in step). Declaring 33 makes
+# a host below it refuse the manifest outright, which is the intent, and lets the field
+# publish; the gate in `_item` keeps the payload safe if the declared level ever drops below
+# the one that accepts it.
+DECLARED_API_VERSION = 33
 # Allowlist grammar, so a setting can never smuggle extra search qualifiers.
 REPO_RE = re.compile(r"^[a-z0-9][a-z0-9-]*/[a-z0-9._-]+$")
 ORG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -710,6 +719,13 @@ def _item(  # noqa: PLR0913 - one call site per criterion, keyword-only
             "prompt": f"{UNTRUSTED} {clamp(prompt, PROMPT_BYTES - len(UNTRUSTED) - 1)}",
         },
     }
+    # The item's author, taken from the same login the prompt variables carry (a deleted
+    # account yields none). A source without one, such as a mention notification, omits
+    # the field rather than publishing an empty string. Held back while the manifest
+    # declares less than AUTHOR_API_VERSION: one such item fails the whole batch there.
+    author = variables.get("author", "") if DECLARED_API_VERSION >= AUTHOR_API_VERSION else ""
+    if author:
+        item["author"] = clamp(author, STRING_BYTES)
     return item
 
 

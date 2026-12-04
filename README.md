@@ -52,9 +52,14 @@ anything is written.
 
 ### GitHub suggestions
 
-On Agent of Empires 1.24.0+ (SDK API 23), this plugin publishes host-managed
-suggested sessions, independent of AoE sessions. Each source below is one
-criterion declared in the manifest's `[suggestions]` block. The host owns the
+On an Agent of Empires host with SDK API 33 or later, this plugin publishes
+host-managed suggested sessions, independent of AoE sessions. API 33 is not in a
+stable host release yet: it ships in the `1.26.1-nightly.*` preflight, which the
+host matches as the `1.26.0` it builds on, so the `>=1.26.0` floor admits it and
+the plugin can be released in the same window as that host build instead of
+waiting for a later stable release to follow it. A stable 1.26.0 host is below
+33 and refuses this manifest. Each source below is
+one criterion declared in the manifest's `[suggestions]` block. The host owns the
 per-profile on/off switch for every criterion. Before each discovery the worker
 asks the host which are on and makes no GitHub request for one that is off; if
 the host does not answer, the worker publishes `suggestions.error` and queries
@@ -114,6 +119,14 @@ Each item's `source_ref` is a short reference such as `acme/widgets#123`, which
 AoE shows on suggestion rows when its "Show source reference" setting is on.
 `suggestion_ref_org`, `suggestion_ref_repo` and `suggestion_ref_number` choose
 its parts (`widgets#123` without the owner); with all three off it stays whole.
+Each item also carries `author`, the plain GitHub login of the pull request's or
+issue's author (the same login its `author` variable holds), so AoE can show who
+the item belongs to; a source with no author, such as a mention notification,
+omits the field instead of sending an empty string. The manifest declares
+`api_version` 33, the first level whose host accepts the field: a host below it
+refuses the manifest, and the payload still withholds the login if the declared
+level is ever lower, because one item carrying `author` fails the whole
+`suggestions.set` batch below 33.
 A long allowlist is split across several searches, each within GitHub's 256-character query limit.
 
 Discovery runs at startup, on the host's `suggestions.refresh`, and on the

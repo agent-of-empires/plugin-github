@@ -159,3 +159,52 @@ def test_scope_settings_use_the_plain_labels_and_help():
 def test_the_plugin_id_stays_stable():
     # Installed settings and the featured index key on this id.
     assert _manifest()["id"] == "agent-of-empires.github"
+
+
+def _normalize_host_version(version: str) -> tuple[int, int, int]:
+    """Apply the host's nightly rewrite (`host_compat` in aoe-plugin-api/src/manifest.rs).
+
+    A nightly `X.Y.(Z+1)-nightly.*` is built on stable `X.Y.Z`, and a plain
+    requirement never matches a prerelease, so the host clears the prerelease and
+    decrements the patch before matching.
+    """
+    core, _, pre = version.partition("-")
+    major, minor, patch = (int(part) for part in core.split("."))
+    if pre.startswith("nightly.") and patch > 0:
+        return major, minor, patch - 1
+    return major, minor, patch
+
+
+def _aoe_version_matches(req: str, host: str) -> bool:
+    """Match `host` against the manifest's `>=`/`<` requirement, as the host does."""
+    parsed = _normalize_host_version(host)
+    for comparator in (part.strip() for part in req.split(",") if part.strip()):
+        for op in (">=", "<="):
+            if comparator.startswith(op):
+                break
+        else:
+            op = comparator[0]
+        bound = _normalize_host_version(comparator[len(op) :])
+        if op == ">=" and not parsed >= bound:
+            return False
+        if op == "<=" and not parsed <= bound:
+            return False
+        if op == "<" and not parsed < bound:
+            return False
+        if op == ">" and not parsed > bound:
+            return False
+    return True
+
+
+def test_aoe_version_admits_the_prerelease_host_that_ships_this_api_version():
+    # A plugin has to be able to ride the prerelease host: the nightly built on
+    # 1.26.0 carries api_version 33 before any stable release does, so the floor
+    # names that base stable. Naming an unreleased 1.27.0 (or a bare nightly
+    # prerelease) would exclude it and the host change could not ship with the
+    # plugin that depends on it.
+    req = _manifest()["aoe_version"]
+    assert _aoe_version_matches(req, "1.26.1-nightly.20261203"), req
+    assert _aoe_version_matches(req, "1.26.0"), req
+    # Still bounded on both sides: below the floor and past the tested major.
+    assert not _aoe_version_matches(req, "1.25.9"), req
+    assert not _aoe_version_matches(req, "2.0.0"), req
