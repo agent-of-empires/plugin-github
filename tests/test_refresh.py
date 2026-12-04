@@ -3984,14 +3984,22 @@ def test_ghes_forks_keep_host_destination_and_head_identity(tmp_path, monkeypatc
     assert all("forbidden" not in r.content.decode() for r in requests if r.method == "POST")
 
 
-def _numbered_transport(node, requests):
+def _numbered_transport(node, requests, *, detail_status=None, stack=()):
     """Token path for a ``pr-<n>`` checkout: no PR carries the local branch name,
-    while the by-number detail query answers ``node`` (``None`` for no PR)."""
+    while the by-number detail query answers ``node`` (``None`` for no PR).
+
+    ``detail_status`` fails that query instead, and ``stack`` is what the stack
+    endpoint reports for any pull request.
+    """
 
     def handler(request):
         requests.append(request)
+        if request.url.path.endswith("/stacks"):
+            return httpx.Response(200, json=[{"pull_requests": [{"number": n} for n in stack]}])
         if _is_graphql(request):
             if _graphql_kind(request) == "detail":
+                if detail_status is not None:
+                    return httpx.Response(detail_status, json={"message": "boom"})
                 return httpx.Response(
                     200,
                     json={
@@ -4060,6 +4068,70 @@ def test_plain_branch_never_queries_by_number(tmp_path):
         _numbered_session(tmp_path, "feature"), env=_Env(), transport=_numbered_transport(_gql_node(), requests)
     )
     assert _detail_requests(requests) == []
+
+
+def test_failed_numbered_revalidation_keeps_the_pull_but_marks_it_stale(tmp_path, monkeypatch):
+    """Unvalidated data must not pass as current: a failing by-number re-check
+    serves the last known pull as stale and leaves the stamp where it was."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    sessions = _numbered_session(tmp_path, "pr-5058")
+    times = iter(["2026-06-29T14:00:00Z", "2026-06-29T14:05:00Z"])
+    monkeypatch.setattr(refresh, "_utc_now_iso", lambda: next(times))
+    requests = []
+    refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(node, requests))
+
+    snap = refresh.build_snapshot(
+        sessions,
+        env=_Env(),
+        transport=_numbered_transport(node, requests, detail_status=502),
+        force=True,
+    )
+
+    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [5058]
+    assert snap["sessions"][0]["freshness"] == {"refreshed_at": "2026-06-29T14:00:00Z", "stale": True}
+
+
+def test_numbered_pull_cache_tracks_normalization_settings(tmp_path):
+    """A verdict computed under other settings must not survive a toggle."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    sessions = _numbered_session(tmp_path, "pr-5058")
+    requests = []
+    transport = _numbered_transport(node, requests)
+    refresh.build_snapshot(sessions, env=_Env(), transport=transport)
+    refresh.build_snapshot(
+        sessions, env=_Env(), transport=transport, settings=refresh.SnapshotSettings(required_checks_only=True)
+    )
+    assert len(_detail_requests(requests)) == 2
+
+
+def test_unresolved_numbered_branch_is_not_requeried_every_tick(tmp_path):
+    """A number that resolves to nothing is an answer, cached for the window, so
+    a misnamed worktree cannot spend a detail query on every refresh."""
+    requests = []
+    sessions = _numbered_session(tmp_path, "pr-9999")
+    transport = _numbered_transport(None, requests)
+    for _ in range(3):
+        snap = refresh.build_snapshot(sessions, env=_Env(), transport=transport)
+        assert snap["sessions"][0]["repos"][0]["pulls"] == []
+    assert len(_detail_requests(requests)) == 1
+
+
+def test_numbered_pull_receives_stack_enrichment(tmp_path):
+    """The by-number pull runs after the branch stack pass, so it needs its own:
+    without it a numbered checkout never shows the stack map."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-5058"),
+        env=_Env(),
+        transport=_numbered_transport(node, requests),
+    )
+    pull = snap["sessions"][0]["repos"][0]["pulls"][0]
+    assert pull["stack"] == []
+    assert any(request.url.path.endswith("/stacks") for request in requests)
 
 
 def test_numbered_pull_is_reused_across_refreshes(tmp_path):

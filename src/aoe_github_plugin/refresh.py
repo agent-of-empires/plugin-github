@@ -148,8 +148,12 @@ CheckoutKey = tuple[str, str, str, str]  # host, origin owner/repo, branch
 RichCacheKey = tuple[str, str, str, str, str, str, bool, bool]
 StackCacheKey = tuple[str, str, str, int]
 StackRepoKey = tuple[str, str, str]
-# (host, owner/repo, number) -> the resolved pull list, for `pr-<n>` checkouts.
-_numbered_pull_cache: dict[tuple[str, str, int], dict[str, Any]] = {}
+# (host, owner/repo, number, normalize flags) -> the entry that key last
+# resolved, for `pr-<n>` checkouts. Both normalize-time booleans are part of the
+# key, like the rich-cache key, so toggling either setting does not keep serving
+# a verdict computed under the old one.
+_NumberedCacheKey = tuple[str, str, int, bool, bool]
+_numbered_pull_cache: dict[_NumberedCacheKey, dict[str, Any]] = {}
 
 
 class _UnsupportedStackEndpointError(Exception):
@@ -1307,9 +1311,17 @@ def _pr_number(branch: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+@dataclass(frozen=True)
+class _NumberedPull:
+    """A pull resolved by number, plus the identity its stack enrichment needs."""
+
+    result: dict[str, Any]
+    stack_key: RepoKey
+
+
 def _numbered_pulls(
     client: GitHubClient, key: CheckoutKey, *, flags: _NormalizeFlags, force: bool
-) -> list[dict[str, Any]] | None:
+) -> _NumberedPull | None:
     """Pulls for a ``pr-<n>`` checkout, resolved by number instead of branch name.
 
     A session started from a pull request suggestion, or checked out as
@@ -1319,57 +1331,96 @@ def _numbered_pulls(
     being worked on. The number in the name is authoritative, so it is fetched
     directly and normalised through the same path as any other pull.
 
-    Returns ``None`` when there is nothing to add -- a branch that is not
-    ``pr-<n>``, a number that is not a pull request of this checkout's own
-    repository (the head is another repository, such as a fork), or a lookup
-    that failed -- so the caller keeps whatever the branch lookups produced.
+    Returns ``None`` when there is nothing to add: a branch that is not
+    ``pr-<n>``, or a number that is not a pull request of this checkout's own
+    repository (the head is another repository, such as a fork). Everything the
+    lookup could not confirm -- a gated budget, a failed request, a rate-limit
+    stop -- is returned marked stale instead of being dropped, so displayed CI
+    and review data keeps its provenance.
     """
     number = _pr_number(key[3])
     if number is None:
         return None
     host, owner, repo = key[:3]
-    cache_key = (host, f"{owner}/{repo}", number)
+    cache_key = (
+        host,
+        f"{owner}/{repo}",
+        number,
+        flags.required_checks_only,
+        flags.ignore_bot_approval_recommendations,
+    )
     now = time.monotonic()
     with _cache_lock:
         cached = _numbered_pull_cache.get(cache_key)
         blocked = now < _backoff[host]["graphql"]["until"]
-    # Anything that keeps the query from answering -- a gated budget, a failed
-    # request, a rate-limited body, a number that is not a pull request -- serves
-    # the last answer instead of clearing the session's PR.
-    last_known = cached["pulls"] if cached is not None else None
     if cached is not None and not force and now - cached["fetched_at"] < NUMBERED_PULL_TTL:
-        return cached["pulls"]
-    node: dict[str, Any] | None = None
-    if not blocked:
-        try:
-            data = client.post_graphql(graphql.DETAIL_QUERY, {"owner": owner, "repo": repo, "number": number})
-        except (GitHubError, RateLimitedError):
-            data = None
-        if data is not None:
-            rate_info = (data.get("data") or {}).get("rateLimit") or {}
-            _observe_rate_limit(rate_info, host=host, kind="detail", repo=f"{owner}/{repo}", aliases=1)
-            if _graphql_rate_limited(data):
-                _set_backoff("graphql", rate_info.get("resetAt"), host=host)
-            else:
-                candidate = ((data.get("data") or {}).get("repository") or {}).get("pullRequest")
-                node = candidate if isinstance(candidate, dict) else None
-    if node is None:
-        return last_known
+        return _numbered_result(cached)
+    # A blocked gate, a failed request and a rate-limit stop all leave nothing new
+    # to show: keep the last answer, marked stale so it cannot advance the
+    # session's stamp, and hold the next attempt off for a full window. A miss (no
+    # such pull, or a head in another repository) is an answer and is cached as
+    # one, so an unresolved name is not re-queried on every tick either.
+    entry = None if blocked else _numbered_entry(client, key, number, flags=flags)
+    if entry is None:
+        entry = {
+            "pulls": cached["pulls"] if cached is not None else [],
+            "stack_key": cached["stack_key"] if cached is not None else None,
+            "stale": True,
+        }
+    entry["fetched_at"] = now
+    with _cache_lock:
+        _numbered_pull_cache[cache_key] = entry
+    return _numbered_result(entry)
+
+
+def _numbered_entry(
+    client: GitHubClient, key: CheckoutKey, number: int, *, flags: _NormalizeFlags
+) -> dict[str, Any] | None:
+    """One by-number detail query, as the cache entry it proves.
+
+    ``None`` means the host never answered, so the caller keeps whatever it last
+    knew. ``stale`` is False on every entry built here: an absent or fork-headed
+    pull is a confirmed answer, not a failed one.
+    """
+    host, owner, repo = key[:3]
+    try:
+        data = client.post_graphql(graphql.DETAIL_QUERY, {"owner": owner, "repo": repo, "number": number})
+    except RateLimitedError:
+        _set_backoff("graphql", host=host)
+        return None
+    except GitHubError:
+        return None
+    rate_info = (data.get("data") or {}).get("rateLimit") or {}
+    _observe_rate_limit(rate_info, host=host, kind="detail", repo=f"{owner}/{repo}", aliases=1)
+    remaining = rate_info.get("remaining")
+    if _graphql_rate_limited(data) or (isinstance(remaining, int) and remaining < RATELIMIT_FLOOR):
+        _set_backoff("graphql", rate_info.get("resetAt"), host=host)
+        return None
+    node = ((data.get("data") or {}).get("repository") or {}).get("pullRequest")
+    if not isinstance(node, dict):
+        return {"pulls": [], "stack_key": None, "stale": False}
     head = lookup.graphql_head(node)
     # The number must name a PR whose head is this checkout's own repository: a
     # prefix of a fork's PR is not this checkout's PR, and the local branch name
     # says nothing about the head branch, so the ref half of the match is the
     # node's own.
     if not lookup.matches_head(head, (owner, repo, str(head.get("ref") or ""), owner, repo)):
-        return None
+        return {"pulls": [], "stack_key": None, "stale": False}
     pulls = graphql.normalize_connection(
         {"nodes": [node], "pageInfo": {"hasNextPage": False, "endCursor": None}},
         required_checks_only=flags.required_checks_only,
         ignore_bot_approval_recommendations=flags.ignore_bot_approval_recommendations,
     )
-    with _cache_lock:
-        _numbered_pull_cache[cache_key] = {"pulls": pulls, "fetched_at": now}
-    return pulls
+    return {"pulls": pulls, "stack_key": (host, owner, repo, str(head.get("ref") or ""), owner, repo), "stale": False}
+
+
+def _numbered_result(entry: dict[str, Any]) -> _NumberedPull | None:
+    """An empty entry adds nothing; anything else keeps the entry's provenance."""
+    pulls = entry.get("pulls")
+    if not pulls:
+        return None
+    stale = bool(entry.get("stale"))
+    return _NumberedPull(result=_pulls_result(pulls, fresh=not stale, stale=stale), stack_key=entry["stack_key"])
 
 
 def _add_numbered_pulls(
@@ -1389,9 +1440,14 @@ def _add_numbered_pulls(
     for key in checkouts:
         if out.get(key, {}).get("pulls"):
             continue
-        pulls = _numbered_pulls(client, key, flags=flags, force=force)
-        if pulls:
-            out[key] = _pulls_result(pulls, fresh=True)
+        found = _numbered_pulls(client, key, flags=flags, force=force)
+        if found is None:
+            continue
+        # The branch keys were enriched by ``_attach_stacks`` before this ran, so
+        # the pull discovered here gets the same treatment, or the pane would
+        # silently omit a numbered checkout's stack map and readiness.
+        _attach_stacks(client, [found.stack_key], {found.stack_key: found.result}, force=force)
+        out[key] = found.result
 
 
 def _needs_discovery(conn: dict[str, Any]) -> bool:
