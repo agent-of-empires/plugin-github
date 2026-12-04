@@ -1316,7 +1316,7 @@ class _NumberedPull:
     """A pull resolved by number, plus the identity its stack enrichment needs."""
 
     result: dict[str, Any]
-    stack_key: RepoKey
+    stack_key: RepoKey | None  # None when the lookup failed and there is nothing to enrich
 
 
 def _numbered_pulls(
@@ -1378,9 +1378,10 @@ def _numbered_entry(
 ) -> dict[str, Any] | None:
     """One by-number detail query, as the cache entry it proves.
 
-    ``None`` means the host never answered, so the caller keeps whatever it last
-    knew. ``stale`` is False on every entry built here: an absent or fork-headed
-    pull is a confirmed answer, not a failed one.
+    ``None`` means the host did not answer -- a transport failure, a gate, an
+    execution error -- so the caller keeps whatever it last knew. ``stale`` is
+    False on every entry built here: an absent or fork-headed pull is a confirmed
+    answer, not a failed one.
     """
     host, owner, repo = key[:3]
     try:
@@ -1396,15 +1397,22 @@ def _numbered_entry(
     if _graphql_rate_limited(data) or (isinstance(remaining, int) and remaining < RATELIMIT_FLOOR):
         _set_backoff("graphql", rate_info.get("resetAt"), host=host)
         return None
-    node = ((data.get("data") or {}).get("repository") or {}).get("pullRequest")
-    if not isinstance(node, dict):
-        return {"pulls": [], "stack_key": None, "stale": False}
-    head = lookup.graphql_head(node)
+    if data.get("errors"):
+        # A 200 carrying an execution error leaves a null where the pull should be.
+        # That null is GitHub failing to answer, not GitHub stating the pull does
+        # not exist, so it must not overwrite the last known pull.
+        _LOG.warning(
+            "numbered pull query errored number=%s repo=%s errors=%s", number, f"{owner}/{repo}", _error_summary(data)
+        )
+        return None
+    repository = (data.get("data") or {}).get("repository")
+    node = repository.get("pullRequest") if isinstance(repository, dict) else None
+    head = lookup.graphql_head(node) if isinstance(node, dict) else None
     # The number must name a PR whose head is this checkout's own repository: a
     # prefix of a fork's PR is not this checkout's PR, and the local branch name
     # says nothing about the head branch, so the ref half of the match is the
-    # node's own.
-    if not lookup.matches_head(head, (owner, repo, str(head.get("ref") or ""), owner, repo)):
+    # node's own. An absent PR and a foreign head are both confirmed misses.
+    if head is None or not lookup.matches_head(head, (owner, repo, str(head.get("ref") or ""), owner, repo)):
         return {"pulls": [], "stack_key": None, "stale": False}
     pulls = graphql.normalize_connection(
         {"nodes": [node], "pageInfo": {"hasNextPage": False, "endCursor": None}},
@@ -1415,12 +1423,18 @@ def _numbered_entry(
 
 
 def _numbered_result(entry: dict[str, Any]) -> _NumberedPull | None:
-    """An empty entry adds nothing; anything else keeps the entry's provenance."""
-    pulls = entry.get("pulls")
-    if not pulls:
-        return None
+    """The entry as a per-checkout result, keeping its provenance.
+
+    A confirmed miss adds nothing, so the branch lookups' answer stands. A failed
+    lookup does add something even with no pulls to show: it publishes stale and
+    empty, so an existing numbered pull cannot read as definitively absent while
+    its own lookup never succeeded.
+    """
+    pulls = entry.get("pulls") or []
     stale = bool(entry.get("stale"))
-    return _NumberedPull(result=_pulls_result(pulls, fresh=not stale, stale=stale), stack_key=entry["stack_key"])
+    if not pulls and not stale:
+        return None
+    return _NumberedPull(result=_pulls_result(pulls, fresh=not stale, stale=stale), stack_key=entry.get("stack_key"))
 
 
 def _add_numbered_pulls(
@@ -1446,7 +1460,8 @@ def _add_numbered_pulls(
         # The branch keys were enriched by ``_attach_stacks`` before this ran, so
         # the pull discovered here gets the same treatment, or the pane would
         # silently omit a numbered checkout's stack map and readiness.
-        _attach_stacks(client, [found.stack_key], {found.stack_key: found.result}, force=force)
+        if found.stack_key is not None:
+            _attach_stacks(client, [found.stack_key], {found.stack_key: found.result}, force=force)
         out[key] = found.result
 
 

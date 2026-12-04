@@ -3984,12 +3984,12 @@ def test_ghes_forks_keep_host_destination_and_head_identity(tmp_path, monkeypatc
     assert all("forbidden" not in r.content.decode() for r in requests if r.method == "POST")
 
 
-def _numbered_transport(node, requests, *, detail_status=None, stack=()):
+def _numbered_transport(node, requests, *, detail_status=None, detail_body=None, stack=()):
     """Token path for a ``pr-<n>`` checkout: no PR carries the local branch name,
     while the by-number detail query answers ``node`` (``None`` for no PR).
 
-    ``detail_status`` fails that query instead, and ``stack`` is what the stack
-    endpoint reports for any pull request.
+    ``detail_status`` or ``detail_body`` fails that query instead, and ``stack``
+    is what the stack endpoint reports for any pull request.
     """
 
     def handler(request):
@@ -4000,6 +4000,8 @@ def _numbered_transport(node, requests, *, detail_status=None, stack=()):
             if _graphql_kind(request) == "detail":
                 if detail_status is not None:
                     return httpx.Response(detail_status, json={"message": "boom"})
+                if detail_body is not None:
+                    return httpx.Response(200, json=detail_body)
                 return httpx.Response(
                     200,
                     json={
@@ -4116,6 +4118,46 @@ def test_unresolved_numbered_branch_is_not_requeried_every_tick(tmp_path):
         snap = refresh.build_snapshot(sessions, env=_Env(), transport=transport)
         assert snap["sessions"][0]["repos"][0]["pulls"] == []
     assert len(_detail_requests(requests)) == 1
+
+
+def test_numbered_graphql_error_envelope_keeps_the_last_known_pull(tmp_path, monkeypatch):
+    """A 200 carrying an execution error nulls the pull; that is a failed answer,
+    not GitHub saying the PR is gone, so the known pull must survive as stale."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    sessions = _numbered_session(tmp_path, "pr-5058")
+    times = iter(["2026-06-29T14:00:00Z", "2026-06-29T14:05:00Z"])
+    monkeypatch.setattr(refresh, "_utc_now_iso", lambda: next(times))
+    requests = []
+    refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(node, requests))
+
+    snap = refresh.build_snapshot(
+        sessions,
+        env=_Env(),
+        transport=_numbered_transport(
+            node,
+            requests,
+            detail_body={"data": {"repository": None}, "errors": [{"message": "boom"}]},
+        ),
+        force=True,
+    )
+
+    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [5058]
+    assert snap["sessions"][0]["freshness"] == {"refreshed_at": "2026-06-29T14:00:00Z", "stale": True}
+
+
+def test_cold_failed_numbered_lookup_is_not_reported_fresh(tmp_path):
+    """With nothing cached, a failed lookup must still read as unknown rather than
+    as a confirmed absence of the pull."""
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-5058"),
+        env=_Env(),
+        transport=_numbered_transport(None, requests, detail_status=502),
+    )
+    repo = snap["sessions"][0]["repos"][0]
+    assert repo["pulls"] == []
+    assert snap["sessions"][0].get("freshness") is None
 
 
 def test_numbered_pull_receives_stack_enrichment(tmp_path):
