@@ -98,6 +98,7 @@ def _clear_cache(monkeypatch):
         refresh._graphql_budget["github.com"].update({"remaining": None, "valid_until": None})
         refresh._retry_cooldown.clear()
         refresh._truncated_until.clear()
+        refresh._numbered_pull_cache.clear()
 
     _reset()
     yield
@@ -3981,3 +3982,94 @@ def test_ghes_forks_keep_host_destination_and_head_identity(tmp_path, monkeypatc
             ]
     assert all("/forbidden/" not in r.url.path for r in requests)
     assert all("forbidden" not in r.content.decode() for r in requests if r.method == "POST")
+
+
+def _numbered_transport(node, requests):
+    """Token path for a ``pr-<n>`` checkout: no PR carries the local branch name,
+    while the by-number detail query answers ``node`` (``None`` for no PR)."""
+
+    def handler(request):
+        requests.append(request)
+        if _is_graphql(request):
+            if _graphql_kind(request) == "detail":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "rateLimit": {"cost": 1, "remaining": 5000, "resetAt": "x"},
+                            "repository": {"pullRequest": node},
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "rateLimit": {"cost": 1, "remaining": 5000, "resetAt": "x"},
+                        "repository": {
+                            alias: {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}
+                            for alias in _alias_repo(request, {})
+                        },
+                    }
+                },
+            )
+        return httpx.Response(200, headers={"ETag": 'W/"v1"'}, json=[])
+
+    return httpx.MockTransport(handler)
+
+
+def _detail_requests(requests):
+    return [r for r in requests if _is_graphql(r) and _graphql_kind(r) == "detail"]
+
+
+def _numbered_session(tmp_path, branch):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r", branch=branch)
+    return [{"id": "s1", "project_path": str(ws)}]
+
+
+def test_pr_number_branch_resolves_its_pull_by_number(tmp_path):
+    """A worktree checked out as `pr-5058` sits on no branch the PR has, so the
+    branch lookups are empty; the number in the name is the only handle."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-5058"), env=_Env(), transport=_numbered_transport(node, requests)
+    )
+    repo = snap["sessions"][0]["repos"][0]
+    assert repo["error"] is None
+    assert [pull["number"] for pull in repo["pulls"]] == [5058]
+    assert [r for r in _detail_requests(requests) if _detail_number(r) == 5058]
+
+
+def test_pr_number_branch_without_a_pull_stays_empty(tmp_path):
+    """A number that is not a PR of this repository adds nothing."""
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-9999"), env=_Env(), transport=_numbered_transport(None, requests)
+    )
+    assert snap["sessions"][0]["repos"][0]["pulls"] == []
+
+
+def test_plain_branch_never_queries_by_number(tmp_path):
+    """Only a `pr-<n>` name triggers the fallback; a normal branch spends nothing."""
+    requests = []
+    refresh.build_snapshot(
+        _numbered_session(tmp_path, "feature"), env=_Env(), transport=_numbered_transport(_gql_node(), requests)
+    )
+    assert _detail_requests(requests) == []
+
+
+def test_numbered_pull_is_reused_across_refreshes(tmp_path):
+    """The by-number lookup is cached, so a background tick does not re-spend it."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    requests = []
+    transport = _numbered_transport(node, requests)
+    sessions = _numbered_session(tmp_path, "pr-5058")
+    for _ in range(2):
+        snap = refresh.build_snapshot(sessions, env=_Env(), transport=transport)
+        assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [5058]
+    assert len(_detail_requests(requests)) == 1
