@@ -169,7 +169,7 @@ query($query: String!, $after: String) {{
     nodes {{
       ... on PullRequest {{
         {_PR_FIELDS}
-        mergeable mergeStateStatus reviewDecision
+        reviewDecision
         commits(last: 1) {{ nodes {{ commit {{ oid }} }} }}
       }}
     }}
@@ -559,7 +559,7 @@ def _changes_requested_on_head(pr: dict[str, Any]) -> bool:
     """Whether a reviewer's current changes-requested verdict provably concerns the head commit.
 
     Stricter than ``_changes_requested_by``: a verdict whose commit is missing, or whose head
-    is unknown, cannot show that the head itself is decided, so it does not count here -- the
+    is unknown, cannot show that the head itself is decided, so it does not count here. The
     suppression hides a review request, and an unproven verdict must never do that.
     """
     head_oid = _head_commit(pr).get("oid")
@@ -573,17 +573,18 @@ def _changes_requested_on_head(pr: dict[str, Any]) -> bool:
 
 
 def _merge_already_unblocked(pr: dict[str, Any]) -> bool:
-    """GitHub's PR-level verdict: an approval, or a clean merge state, already unblocks it.
+    """GitHub's PR-level verdict: an approval already unblocks the merge.
 
-    These fields describe the pull request as it stands now, so they settle the question
-    without reading the review history at all.
+    ``reviewDecision`` describes the pull request as it stands now, so it settles the
+    question without reading the review history at all. A clean merge state does not count:
+    on a repository without required reviews, a green unreviewed PR is clean too.
     """
-    return pr.get("reviewDecision") == "APPROVED" or pr.get("mergeStateStatus") == "CLEAN"
+    return pr.get("reviewDecision") == "APPROVED"
 
 
 def _review_already_decided(client: GitHubClient, pr: dict[str, Any]) -> bool:
-    """Whether reviewing this PR would be redundant: an approval (or a clean merge state)
-    already unblocks the merge, or someone already asked for changes on the head commit.
+    """Whether reviewing this PR would be redundant: an approval already unblocks the merge,
+    or someone already asked for changes on the head commit.
 
     The PR-level answer is read first, so only a pull request that still needs a decision
     pays for the complete review history; a verdict left on an older commit does not count,
@@ -1205,7 +1206,7 @@ def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
     the general ``repos_raw``/``orgs_raw`` pair. ``suppress_decided_reviews_raw``
     (off unless the boolean is set) hides a review request that is already decided: a
     reviewer's changes-requested verdict on the head commit, or a pull request GitHub
-    reports as approved or clean to merge. ``project_repos`` holds the
+    reports as approved. ``project_repos`` holds the
     ``owner/repo`` of the registered projects (from the host's project list);
     ``new_issues`` searches them when neither allowlist is configured.
     Each item's state is revalidated before it is published, so nothing already merged

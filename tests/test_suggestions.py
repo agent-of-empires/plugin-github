@@ -232,9 +232,8 @@ def test_a_decided_review_is_still_suggested_when_suppression_is_off():
     [
         # Someone already blocked the head commit.
         _pr(reviews={"nodes": [_review("other", "CHANGES_REQUESTED")], "pageInfo": PAGE_DONE}),
-        # An approval already unblocks the merge, as does a clean merge state.
+        # An approval already unblocks the merge, even while another check blocks it.
         _pr(reviewDecision="APPROVED"),
-        _pr(mergeStateStatus="CLEAN"),
         _pr(reviewDecision="APPROVED", mergeStateStatus="BLOCKED"),
     ],
 )
@@ -264,8 +263,8 @@ def test_a_decided_review_request_is_suppressed(pr):
         # An approval only counts once GitHub says it decides the merge.
         _pr(reviewDecision="REVIEW_REQUIRED"),
         _pr(reviews={"nodes": [_review("other", "COMMENTED")], "pageInfo": PAGE_DONE}),
-        # Conflict-free alone is not decided: the reviewer is still asked.
-        _pr(mergeable="MERGEABLE", mergeStateStatus="BLOCKED"),
+        # Clean and conflict-free are not reviewed: the reviewer is still asked.
+        _pr(mergeable="MERGEABLE", mergeStateStatus="CLEAN", reviewDecision="REVIEW_REQUIRED"),
     ],
 )
 def test_an_undecided_review_request_is_kept(pr):
