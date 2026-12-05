@@ -1186,8 +1186,9 @@ def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
     ``new_repos_raw``/``new_orgs_raw`` scope ``new_issues`` on their own, so narrowing
     it never hides a review request or a mention elsewhere; unset they fall back to
     the general ``repos_raw``/``orgs_raw`` pair. ``suppress_decided_reviews_raw``
-    (off unless the boolean is set) hides a review request whose head commit is already
-    decided -- changes requested, or approved and mergeable. ``project_repos`` holds the
+    (off unless the boolean is set) hides a review request that is already decided: a
+    reviewer's changes-requested verdict on the head commit, or a pull request GitHub
+    reports as approved or clean to merge. ``project_repos`` holds the
     ``owner/repo`` of the registered projects (from the host's project list);
     ``new_issues`` searches them when neither allowlist is configured.
     Each item's state is revalidated before it is published, so nothing already merged
