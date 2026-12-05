@@ -33,6 +33,7 @@ Efficiency, against the user token's shared budget (REST 5000 req/hr, GraphQL
 from __future__ import annotations
 
 import os
+import re
 import json
 import time
 import logging
@@ -133,6 +134,13 @@ BACKOFF_SECS = 60.0
 # Cap a reset-derived backoff so a far-future or skewed resetAt cannot wedge the
 # worker for an unreasonable stretch.
 MAX_BACKOFF_SECS = 3600.0
+# A worktree checked out onto a pull request *by number* (`pr-5058`) names that PR
+# but not its head branch, so every branch-keyed lookup finds nothing and the
+# session shows "no open PR". Such a checkout resolves its number directly
+# instead, cached for this long so a tick costs at most one detail query per
+# checkout per window rather than one per refresh.
+NUMBERED_BRANCH_RE = re.compile(r"^pr-(\d+)$")
+NUMBERED_PULL_TTL = 300.0
 
 # (host, destination owner/repo, branch, head owner/repo)
 RepoKey = tuple[str, str, str, str, str, str]
@@ -140,6 +148,12 @@ CheckoutKey = tuple[str, str, str, str]  # host, origin owner/repo, branch
 RichCacheKey = tuple[str, str, str, str, str, str, bool, bool]
 StackCacheKey = tuple[str, str, str, int]
 StackRepoKey = tuple[str, str, str]
+# (host, owner/repo, number, normalize flags) -> the entry that key last
+# resolved, for `pr-<n>` checkouts. Both normalize-time booleans are part of the
+# key, like the rich-cache key, so toggling either setting does not keep serving
+# a verdict computed under the old one.
+_NumberedCacheKey = tuple[str, str, int, bool, bool]
+_numbered_pull_cache: dict[_NumberedCacheKey, dict[str, Any]] = {}
 
 
 class _UnsupportedStackEndpointError(Exception):
@@ -1291,6 +1305,197 @@ def _fetch_details(
     return found, unresolved
 
 
+def _pr_number(branch: str) -> int | None:
+    """The pull request a checkout names when its branch is ``pr-<n>``."""
+    match = NUMBERED_BRANCH_RE.match(branch)
+    return int(match.group(1)) if match else None
+
+
+@dataclass(frozen=True)
+class _NumberedPull:
+    """A pull resolved by number, plus the identity its stack enrichment needs."""
+
+    result: dict[str, Any]
+    stack_key: RepoKey | None  # None when the lookup failed and there is nothing to enrich
+
+
+def _numbered_pulls(
+    client: GitHubClient, key: CheckoutKey, *, flags: _NormalizeFlags, force: bool
+) -> _NumberedPull | None:
+    """Pulls for a ``pr-<n>`` checkout, resolved by number instead of branch name.
+
+    A session started from a pull request suggestion, or checked out as
+    ``pr-5058``, sits on a branch the PR does not have: the branch-keyed lookups
+    (REST ``head=owner:branch``, GraphQL ``pullRequests(headRefName:)``) all come
+    back empty, so the session reports "no open PR" while the PR is open and
+    being worked on. The number in the name is authoritative, so it is fetched
+    directly and normalised through the same path as any other pull.
+
+    Returns ``None`` when there is nothing to add: a branch that is not
+    ``pr-<n>``, or a number that is not a pull request of this checkout's own
+    repository (the head is another repository, such as a fork). Everything the
+    lookup could not confirm -- a gated budget, a failed request, a rate-limit
+    stop -- is returned marked stale instead of being dropped, so displayed CI
+    and review data keeps its provenance.
+    """
+    number = _pr_number(key[3])
+    if number is None:
+        return None
+    host, owner, repo = key[:3]
+    cache_key = (
+        host,
+        f"{owner}/{repo}",
+        number,
+        flags.required_checks_only,
+        flags.ignore_bot_approval_recommendations,
+    )
+    now = time.monotonic()
+    with _cache_lock:
+        cached = _numbered_pull_cache.get(cache_key)
+        blocked = now < _backoff[host]["graphql"]["until"]
+    if cached is not None and not force and now - cached["fetched_at"] < NUMBERED_PULL_TTL:
+        return _numbered_result(cached)
+    # A blocked gate, a failed request and a rate-limit stop all leave nothing new
+    # to show: keep the last answer, marked stale so it cannot advance the
+    # session's stamp, and hold the next attempt off for a full window. A miss (no
+    # such pull, or a head in another repository) is an answer and is cached as
+    # one, so an unresolved name is not re-queried on every tick either.
+    entry = None if blocked else _numbered_entry(client, key, number, flags=flags)
+    if entry is None:
+        entry = {
+            "pulls": cached["pulls"] if cached is not None else [],
+            "stack_key": cached["stack_key"] if cached is not None else None,
+            "stale": True,
+        }
+    entry["fetched_at"] = now
+    with _cache_lock:
+        _numbered_pull_cache[cache_key] = entry
+    return _numbered_result(entry)
+
+
+def _numbered_entry(
+    client: GitHubClient, key: CheckoutKey, number: int, *, flags: _NormalizeFlags
+) -> dict[str, Any] | None:
+    """One by-number detail query, as the cache entry it proves.
+
+    ``None`` means the host did not answer -- a transport failure, a gate, an
+    execution error -- so the caller keeps whatever it last knew. An absent or
+    fork-headed pull is a confirmed answer, not a failed one, so it is not stale.
+    A usable pull that arrived with execution errors is: it is shown, but the
+    fields an error may have nulled are not confirmed.
+    """
+    host, owner, repo = key[:3]
+    try:
+        data = client.post_graphql(graphql.DETAIL_QUERY, {"owner": owner, "repo": repo, "number": number})
+    except GitHubError as exc:
+        if isinstance(exc, RateLimitedError):
+            _set_backoff("graphql", host=host)
+        return None
+    rate_info = (data.get("data") or {}).get("rateLimit") or {}
+    _observe_rate_limit(rate_info, host=host, kind="detail", repo=f"{owner}/{repo}", aliases=1)
+    if _graphql_rate_limited(data):
+        # The envelope itself is the limit, so there is no answer to keep.
+        _set_backoff("graphql", rate_info.get("resetAt"), host=host)
+        return None
+    remaining = rate_info.get("remaining")
+    if isinstance(remaining, int) and remaining < RATELIMIT_FLOOR:
+        # Budget pressure paces the *next* attempt; the answer this one already
+        # paid for is still good. Returning here would throw away a real pull and
+        # cache an empty entry for a cold key, which is the opposite of what the
+        # full and digest tiers do with the same signal.
+        _set_backoff("graphql", rate_info.get("resetAt"), host=host)
+    repository = (data.get("data") or {}).get("repository")
+    node = repository.get("pullRequest") if isinstance(repository, dict) else None
+    if not isinstance(node, dict) and data.get("errors"):
+        # A 200 carrying an execution error leaves a null where the pull should be.
+        # That null is GitHub failing to answer, not GitHub stating the pull does
+        # not exist, so it must not overwrite the last known pull. A response that
+        # carries a usable pull alongside an error is accepted as partial data.
+        _LOG.warning(
+            "numbered pull query errored number=%s repo=%s errors=%s", number, f"{owner}/{repo}", _error_summary(data)
+        )
+        return None
+    head = lookup.graphql_head(node) if isinstance(node, dict) else None
+    if head is not None and head.get("repo") is None and data.get("errors"):
+        # A field error can null ``headRepository`` on a node that did come back.
+        # Without it ownership is unprovable, and recording that as a confirmed
+        # miss would erase a pull we already know about and cache the erasure for
+        # a full window. A null head repository with no error is a real answer
+        # (the head fork is gone), so only the errored shape is unresolved.
+        return None
+    # The number must name a PR whose head is this checkout's own repository: a
+    # prefix of a fork's PR is not this checkout's PR, and the local branch name
+    # says nothing about the head branch, so the ref half of the match is the
+    # node's own. An absent PR and a foreign head are both confirmed misses.
+    head_key = (owner, repo, str(head.get("ref") or ""), owner, repo) if head is not None else None
+    if not isinstance(node, dict) or head_key is None or not lookup.matches_head(head, head_key):
+        return {"pulls": [], "stack_key": None, "stale": False}
+    # Same thread tail the branch-keyed path loads before normalising, or a pull
+    # with more than one page of review threads would silently drop the rest of
+    # its unresolved comments simply because it was found by number.
+    _paginate_threads(client, node)
+    pulls = graphql.normalize_connection(
+        {"nodes": [node], "pageInfo": {"hasNextPage": False, "endCursor": None}},
+        required_checks_only=flags.required_checks_only,
+        ignore_bot_approval_recommendations=flags.ignore_bot_approval_recommendations,
+    )
+    # An error can null a field normalisation turns into a verdict: a failed
+    # ``reviewDecision`` is read as ``commented``/``waiting``, which is an absence
+    # of data presented as an answer. The usable pull is still worth showing, so
+    # keep it but publish it stale -- displayed, never claimed current.
+    return {"pulls": pulls, "stack_key": (host, *head_key), "stale": bool(data.get("errors"))}
+
+
+def _numbered_result(entry: dict[str, Any]) -> _NumberedPull | None:
+    """The entry as a per-checkout result, keeping its provenance.
+
+    A confirmed miss adds nothing, so the branch lookups' answer stands. A failed
+    lookup does add something even with no pulls to show: it publishes stale and
+    empty, so an existing numbered pull cannot read as definitively absent while
+    its own lookup never succeeded.
+    """
+    pulls = entry.get("pulls") or []
+    stale = bool(entry.get("stale"))
+    if not pulls and not stale:
+        return None
+    return _NumberedPull(result=_pulls_result(pulls, fresh=not stale, stale=stale), stack_key=entry.get("stack_key"))
+
+
+def _add_numbered_pulls(
+    client: GitHubClient,
+    checkouts: list[CheckoutKey],
+    out: dict[CheckoutKey, dict[str, Any]],
+    *,
+    flags: _NormalizeFlags,
+    force: bool,
+) -> None:
+    """Fill in the ``pr-<n>`` checkouts the branch-keyed lookups found nothing for.
+
+    Only an empty result is filled: a checkout whose own branch already resolved
+    a PR keeps it, so the number in a coincidental branch name can never replace
+    a real branch match.
+    """
+    for key in checkouts:
+        if out.get(key, {}).get("pulls"):
+            continue
+        found = _numbered_pulls(client, key, flags=flags, force=force)
+        if found is None:
+            continue
+        # The branch keys were enriched by ``_attach_stacks`` before this ran, so
+        # the pull discovered here gets the same treatment, or the pane would
+        # silently omit a numbered checkout's stack map and readiness.
+        if found.stack_key is not None:
+            _attach_stacks(client, [found.stack_key], {found.stack_key: found.result}, force=force)
+        # The branch-keyed lookup for this checkout may have failed, leaving an
+        # error as its whole answer. Publishing the numbered result must not
+        # silently clear that signal when the numbered lookup has nothing to show
+        # either; with a pull in hand there is real data, so the old error goes.
+        origin_error = out.get(key, {}).get("error")
+        out[key] = found.result
+        if origin_error is not None and not found.result.get("pulls"):
+            out[key] = {**found.result, "error": origin_error}
+
+
 def _needs_discovery(conn: dict[str, Any]) -> bool:
     """Whether a page could still hide this checkout's own PR past its bounds.
 
@@ -1976,7 +2181,13 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
                     fetched = dict(
                         zip(ordered, pool.map(lambda key: _fetch_one_basic(client, key), ordered), strict=True)
                     )
-        return host_name, token is not None, _checkout_results(by_checkout, fetched)
+            results_by_checkout = _checkout_results(by_checkout, fetched)
+            if token is not None:
+                # A checkout named after its PR (``pr-<n>``) has no branch the
+                # branch-keyed lookups above can match; resolve its number here,
+                # while this host's client is still open.
+                _add_numbered_pulls(client, checkouts, results_by_checkout, flags=flags, force=force)
+        return host_name, token is not None, results_by_checkout
 
     with ThreadPoolExecutor(max_workers=min(HOST_FETCH_WORKERS, len(by_host))) as pool:
         for host_name, has_token, out in pool.map(fetch_host, sorted(by_host.items())):

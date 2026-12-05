@@ -98,6 +98,7 @@ def _clear_cache(monkeypatch):
         refresh._graphql_budget["github.com"].update({"remaining": None, "valid_until": None})
         refresh._retry_cooldown.clear()
         refresh._truncated_until.clear()
+        refresh._numbered_pull_cache.clear()
 
     _reset()
     yield
@@ -3981,3 +3982,380 @@ def test_ghes_forks_keep_host_destination_and_head_identity(tmp_path, monkeypatc
             ]
     assert all("/forbidden/" not in r.url.path for r in requests)
     assert all("forbidden" not in r.content.decode() for r in requests if r.method == "POST")
+
+
+def _numbered_transport(  # noqa: PLR0913 - one knob per failure a fixture needs to stage
+    node,
+    requests,
+    *,
+    detail_status=None,
+    detail_body=None,
+    stack=(),
+    remaining=5000,
+    rest_status=None,
+    threads_page=None,
+):
+    """Token path for a ``pr-<n>`` checkout: no PR carries the local branch name,
+    while the by-number detail query answers ``node`` (``None`` for no PR).
+
+    ``detail_status`` or ``detail_body`` fails that query instead, ``remaining``
+    is the detail response's budget report, ``rest_status`` fails the branch-keyed
+    REST probe (an origin error), ``threads_page`` answers the follow-up
+    review-threads query, and ``stack`` is what the stack endpoint reports for any
+    pull request.
+    """
+
+    def detail(request):
+        """The by-number answer, or the failure this fixture staged for it."""
+        if detail_status is not None:
+            return httpx.Response(detail_status, json={"message": "boom"})
+        if detail_body is not None:
+            return httpx.Response(200, json=detail_body)
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "rateLimit": {"cost": 1, "remaining": remaining, "resetAt": "x"},
+                    "repository": {"pullRequest": node},
+                }
+            },
+        )
+
+    def handler(request):
+        requests.append(request)
+        if request.url.path.endswith("/stacks"):
+            return httpx.Response(200, json=[{"pull_requests": [{"number": n} for n in stack]}])
+        if not _is_graphql(request):
+            if rest_status is not None:
+                return httpx.Response(rest_status, json={"message": "boom"})
+            return httpx.Response(200, headers={"ETag": 'W/"v1"'}, json=[])
+        if "$id: ID!" in json.loads(request.content.decode()).get("query", ""):
+            return httpx.Response(200, json={"data": {"rateLimit": {"remaining": 5000}, **(threads_page or {})}})
+        if _graphql_kind(request) == "detail":
+            return detail(request)
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "rateLimit": {"cost": 1, "remaining": 5000, "resetAt": "x"},
+                    "repository": {
+                        alias: {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}
+                        for alias in _alias_repo(request, {})
+                    },
+                }
+            },
+        )
+
+    return httpx.MockTransport(handler)
+
+
+def _detail_requests(requests):
+    return [r for r in requests if _is_graphql(r) and _graphql_kind(r) == "detail"]
+
+
+def _numbered_session(tmp_path, branch):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r", branch=branch)
+    return [{"id": "s1", "project_path": str(ws)}]
+
+
+def test_pr_number_branch_resolves_its_pull_by_number(tmp_path):
+    """A worktree checked out as `pr-5058` sits on no branch the PR has, so the
+    branch lookups are empty; the number in the name is the only handle."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-5058"), env=_Env(), transport=_numbered_transport(node, requests)
+    )
+    repo = snap["sessions"][0]["repos"][0]
+    assert repo["error"] is None
+    assert [pull["number"] for pull in repo["pulls"]] == [5058]
+    assert [r for r in _detail_requests(requests) if _detail_number(r) == 5058]
+
+
+def test_pr_number_branch_without_a_pull_stays_empty(tmp_path):
+    """A number that is not a PR of this repository adds nothing."""
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-9999"), env=_Env(), transport=_numbered_transport(None, requests)
+    )
+    assert snap["sessions"][0]["repos"][0]["pulls"] == []
+
+
+def test_plain_branch_never_queries_by_number(tmp_path):
+    """Only a `pr-<n>` name triggers the fallback; a normal branch spends nothing."""
+    requests = []
+    refresh.build_snapshot(
+        _numbered_session(tmp_path, "feature"), env=_Env(), transport=_numbered_transport(_gql_node(), requests)
+    )
+    assert _detail_requests(requests) == []
+
+
+def test_failed_numbered_revalidation_keeps_the_pull_but_marks_it_stale(tmp_path, monkeypatch):
+    """Unvalidated data must not pass as current: a failing by-number re-check
+    serves the last known pull as stale and leaves the stamp where it was."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    sessions = _numbered_session(tmp_path, "pr-5058")
+    times = iter(["2026-06-29T14:00:00Z", "2026-06-29T14:05:00Z"])
+    monkeypatch.setattr(refresh, "_utc_now_iso", lambda: next(times))
+    requests = []
+    refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(node, requests))
+
+    snap = refresh.build_snapshot(
+        sessions,
+        env=_Env(),
+        transport=_numbered_transport(node, requests, detail_status=502),
+        force=True,
+    )
+
+    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [5058]
+    assert snap["sessions"][0]["freshness"] == {"refreshed_at": "2026-06-29T14:00:00Z", "stale": True}
+
+
+def test_numbered_pull_cache_tracks_normalization_settings(tmp_path):
+    """A verdict computed under other settings must not survive a toggle."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    sessions = _numbered_session(tmp_path, "pr-5058")
+    requests = []
+    transport = _numbered_transport(node, requests)
+    refresh.build_snapshot(sessions, env=_Env(), transport=transport)
+    refresh.build_snapshot(
+        sessions, env=_Env(), transport=transport, settings=refresh.SnapshotSettings(required_checks_only=True)
+    )
+    assert len(_detail_requests(requests)) == 2
+
+
+def test_unresolved_numbered_branch_is_not_requeried_every_tick(tmp_path):
+    """A number that resolves to nothing is an answer, cached for the window, so
+    a misnamed worktree cannot spend a detail query on every refresh."""
+    requests = []
+    sessions = _numbered_session(tmp_path, "pr-9999")
+    transport = _numbered_transport(None, requests)
+    for _ in range(3):
+        snap = refresh.build_snapshot(sessions, env=_Env(), transport=transport)
+        assert snap["sessions"][0]["repos"][0]["pulls"] == []
+    assert len(_detail_requests(requests)) == 1
+
+
+def test_numbered_graphql_error_envelope_keeps_the_last_known_pull(tmp_path, monkeypatch):
+    """A 200 carrying an execution error nulls the pull; that is a failed answer,
+    not GitHub saying the PR is gone, so the known pull must survive as stale."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    sessions = _numbered_session(tmp_path, "pr-5058")
+    times = iter(["2026-06-29T14:00:00Z", "2026-06-29T14:05:00Z"])
+    monkeypatch.setattr(refresh, "_utc_now_iso", lambda: next(times))
+    requests = []
+    refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(node, requests))
+
+    snap = refresh.build_snapshot(
+        sessions,
+        env=_Env(),
+        transport=_numbered_transport(
+            node,
+            requests,
+            detail_body={"data": {"repository": None}, "errors": [{"message": "boom"}]},
+        ),
+        force=True,
+    )
+
+    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [5058]
+    assert snap["sessions"][0]["freshness"] == {"refreshed_at": "2026-06-29T14:00:00Z", "stale": True}
+
+
+def test_numbered_partial_response_with_errors_still_shows_its_pull(tmp_path):
+    """A usable pull that arrives alongside an error is partial data, not a
+    failure: dropping it would blank a pull GitHub did tell us about."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    node["reviewThreads"] = {"nodes": [], "totalCount": 0, "pageInfo": {"hasNextPage": False}}
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-5058"),
+        env=_Env(),
+        transport=_numbered_transport(
+            node,
+            requests,
+            detail_body={"data": {"repository": {"pullRequest": node}}, "errors": [{"message": "threads failed"}]},
+        ),
+    )
+    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [5058]
+
+
+def test_numbered_partial_response_is_not_claimed_as_a_confirmed_verdict(tmp_path):
+    """An errored nullable field must not become an authoritative verdict: a failed
+    ``reviewDecision`` normalises to ``commented``, so the pull is shown stale
+    rather than published (and cached) as a current answer."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    node["reviewThreads"] = {"nodes": [], "totalCount": 0, "pageInfo": {"hasNextPage": False}}
+    node["reviewDecision"] = None
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-5058"),
+        env=_Env(),
+        transport=_numbered_transport(
+            node,
+            requests,
+            detail_body={
+                "data": {"repository": {"pullRequest": node}},
+                "errors": [{"message": "reviewDecision failed", "path": ["repository", "pullRequest"]}],
+            },
+        ),
+    )
+    repo = snap["sessions"][0]["repos"][0]
+    assert [pull["number"] for pull in repo["pulls"]] == [5058]
+    # The errored answer confirms nothing, so the session's stamp must not advance.
+    assert snap["sessions"][0].get("freshness") is None
+
+
+def test_cold_failed_numbered_lookup_is_not_reported_fresh(tmp_path):
+    """With nothing cached, a failed lookup must still read as unknown rather than
+    as a confirmed absence of the pull."""
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-5058"),
+        env=_Env(),
+        transport=_numbered_transport(None, requests, detail_status=502),
+    )
+    repo = snap["sessions"][0]["repos"][0]
+    assert repo["pulls"] == []
+    assert snap["sessions"][0].get("freshness") is None
+
+
+def test_numbered_pull_receives_stack_enrichment(tmp_path):
+    """The by-number pull runs after the branch stack pass, so it needs its own:
+    without it a numbered checkout never shows the stack map."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-5058"),
+        env=_Env(),
+        transport=_numbered_transport(node, requests),
+    )
+    pull = snap["sessions"][0]["repos"][0]["pulls"][0]
+    assert pull["stack"] == []
+    assert any(request.url.path.endswith("/stacks") for request in requests)
+
+
+def test_numbered_pull_is_reused_across_refreshes(tmp_path):
+    """The by-number lookup is cached, so a background tick does not re-spend it."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    requests = []
+    transport = _numbered_transport(node, requests)
+    sessions = _numbered_session(tmp_path, "pr-5058")
+    for _ in range(2):
+        snap = refresh.build_snapshot(sessions, env=_Env(), transport=transport)
+        assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [5058]
+    assert len(_detail_requests(requests)) == 1
+
+
+def test_low_remaining_budget_still_keeps_the_numbered_pull(tmp_path):
+    """A low budget paces the next attempt; it must not discard the pull this
+    attempt already fetched, which would cache an empty answer for a cold key."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-5058"),
+        env=_Env(),
+        transport=_numbered_transport(node, requests, remaining=10),
+    )
+    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [5058]
+    assert snap["sessions"][0]["freshness"]["stale"] is False
+
+
+def test_numbered_partial_with_a_null_head_repository_keeps_the_last_known_pull(tmp_path, monkeypatch):
+    """An errored node can arrive without its head repository. Ownership is then
+    unprovable, so that must not be cached as a confirmed miss."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    sessions = _numbered_session(tmp_path, "pr-5058")
+    times = iter(["2026-06-29T14:00:00Z", "2026-06-29T14:05:00Z"])
+    monkeypatch.setattr(refresh, "_utc_now_iso", lambda: next(times))
+    requests = []
+    refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(node, requests))
+
+    snap = refresh.build_snapshot(
+        sessions,
+        env=_Env(),
+        transport=_numbered_transport(
+            node,
+            requests,
+            detail_body={
+                "data": {"repository": {"pullRequest": {**node, "headRepository": None}}},
+                "errors": [{"message": "headRepository failed"}],
+            },
+        ),
+        force=True,
+    )
+
+    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [5058]
+    assert snap["sessions"][0]["freshness"] == {"refreshed_at": "2026-06-29T14:00:00Z", "stale": True}
+
+
+def test_numbered_detail_paginates_review_threads(tmp_path):
+    """The by-number path normalises a detail node too, so it needs the same
+    review-thread tail the branch-keyed path loads first."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    node["reviewThreads"] = {
+        "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+        "nodes": [_thread("a.py", "first")],
+    }
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-5058"),
+        env=_Env(),
+        transport=_numbered_transport(
+            node,
+            requests,
+            threads_page={
+                "node": {
+                    "reviewThreads": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": [_thread("b.py", "second")],
+                    }
+                }
+            },
+        ),
+    )
+    comments = snap["sessions"][0]["repos"][0]["pulls"][0]["comments"]
+    assert comments["unresolved"] == 2
+    assert [c["path"] for c in comments["items"]] == ["a.py", "b.py"]
+
+
+def test_numbered_pull_does_not_erase_an_origin_error_with_nothing_to_show(tmp_path):
+    """The branch-keyed lookup's error is this checkout's only signal. A numbered
+    lookup that also fails must not replace it with a blank result."""
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-5058"),
+        env=_Env(),
+        transport=_numbered_transport(None, requests, rest_status=500, detail_status=502),
+    )
+    repo = snap["sessions"][0]["repos"][0]
+    assert repo["pulls"] == []
+    assert repo["error"] is not None
+
+
+def test_numbered_pull_replaces_an_origin_error_when_it_resolves(tmp_path):
+    """With a pull in hand there is real data to show, so the stale origin error
+    does not hold the row back."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-5058"),
+        env=_Env(),
+        transport=_numbered_transport(node, requests, rest_status=500),
+    )
+    repo = snap["sessions"][0]["repos"][0]
+    assert repo["error"] is None
+    assert [pull["number"] for pull in repo["pulls"]] == [5058]
