@@ -1386,17 +1386,23 @@ def _numbered_entry(
     host, owner, repo = key[:3]
     try:
         data = client.post_graphql(graphql.DETAIL_QUERY, {"owner": owner, "repo": repo, "number": number})
-    except RateLimitedError:
-        _set_backoff("graphql", host=host)
-        return None
-    except GitHubError:
+    except GitHubError as exc:
+        if isinstance(exc, RateLimitedError):
+            _set_backoff("graphql", host=host)
         return None
     rate_info = (data.get("data") or {}).get("rateLimit") or {}
     _observe_rate_limit(rate_info, host=host, kind="detail", repo=f"{owner}/{repo}", aliases=1)
-    remaining = rate_info.get("remaining")
-    if _graphql_rate_limited(data) or (isinstance(remaining, int) and remaining < RATELIMIT_FLOOR):
+    if _graphql_rate_limited(data):
+        # The envelope itself is the limit, so there is no answer to keep.
         _set_backoff("graphql", rate_info.get("resetAt"), host=host)
         return None
+    remaining = rate_info.get("remaining")
+    if isinstance(remaining, int) and remaining < RATELIMIT_FLOOR:
+        # Budget pressure paces the *next* attempt; the answer this one already
+        # paid for is still good. Returning here would throw away a real pull and
+        # cache an empty entry for a cold key, which is the opposite of what the
+        # full and digest tiers do with the same signal.
+        _set_backoff("graphql", rate_info.get("resetAt"), host=host)
     repository = (data.get("data") or {}).get("repository")
     node = repository.get("pullRequest") if isinstance(repository, dict) else None
     if not isinstance(node, dict) and data.get("errors"):
@@ -1409,18 +1415,30 @@ def _numbered_entry(
         )
         return None
     head = lookup.graphql_head(node) if isinstance(node, dict) else None
+    if head is not None and head.get("repo") is None and data.get("errors"):
+        # A field error can null ``headRepository`` on a node that did come back.
+        # Without it ownership is unprovable, and recording that as a confirmed
+        # miss would erase a pull we already know about and cache the erasure for
+        # a full window. A null head repository with no error is a real answer
+        # (the head fork is gone), so only the errored shape is unresolved.
+        return None
     # The number must name a PR whose head is this checkout's own repository: a
     # prefix of a fork's PR is not this checkout's PR, and the local branch name
     # says nothing about the head branch, so the ref half of the match is the
     # node's own. An absent PR and a foreign head are both confirmed misses.
-    if head is None or not lookup.matches_head(head, (owner, repo, str(head.get("ref") or ""), owner, repo)):
+    head_key = (owner, repo, str(head.get("ref") or ""), owner, repo) if head is not None else None
+    if not isinstance(node, dict) or head_key is None or not lookup.matches_head(head, head_key):
         return {"pulls": [], "stack_key": None, "stale": False}
+    # Same thread tail the branch-keyed path loads before normalising, or a pull
+    # with more than one page of review threads would silently drop the rest of
+    # its unresolved comments simply because it was found by number.
+    _paginate_threads(client, node)
     pulls = graphql.normalize_connection(
         {"nodes": [node], "pageInfo": {"hasNextPage": False, "endCursor": None}},
         required_checks_only=flags.required_checks_only,
         ignore_bot_approval_recommendations=flags.ignore_bot_approval_recommendations,
     )
-    return {"pulls": pulls, "stack_key": (host, owner, repo, str(head.get("ref") or ""), owner, repo), "stale": False}
+    return {"pulls": pulls, "stack_key": (host, *head_key), "stale": False}
 
 
 def _numbered_result(entry: dict[str, Any]) -> _NumberedPull | None:
@@ -1463,7 +1481,14 @@ def _add_numbered_pulls(
         # silently omit a numbered checkout's stack map and readiness.
         if found.stack_key is not None:
             _attach_stacks(client, [found.stack_key], {found.stack_key: found.result}, force=force)
+        # The branch-keyed lookup for this checkout may have failed, leaving an
+        # error as its whole answer. Publishing the numbered result must not
+        # silently clear that signal when the numbered lookup has nothing to show
+        # either; with a pull in hand there is real data, so the old error goes.
+        origin_error = out.get(key, {}).get("error")
         out[key] = found.result
+        if origin_error is not None and not found.result.get("pulls"):
+            out[key] = {**found.result, "error": origin_error}
 
 
 def _needs_discovery(conn: dict[str, Any]) -> bool:

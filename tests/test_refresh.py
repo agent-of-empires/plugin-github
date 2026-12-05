@@ -3984,46 +3984,67 @@ def test_ghes_forks_keep_host_destination_and_head_identity(tmp_path, monkeypatc
     assert all("forbidden" not in r.content.decode() for r in requests if r.method == "POST")
 
 
-def _numbered_transport(node, requests, *, detail_status=None, detail_body=None, stack=()):
+def _numbered_transport(  # noqa: PLR0913 - one knob per failure a fixture needs to stage
+    node,
+    requests,
+    *,
+    detail_status=None,
+    detail_body=None,
+    stack=(),
+    remaining=5000,
+    rest_status=None,
+    threads_page=None,
+):
     """Token path for a ``pr-<n>`` checkout: no PR carries the local branch name,
     while the by-number detail query answers ``node`` (``None`` for no PR).
 
-    ``detail_status`` or ``detail_body`` fails that query instead, and ``stack``
-    is what the stack endpoint reports for any pull request.
+    ``detail_status`` or ``detail_body`` fails that query instead, ``remaining``
+    is the detail response's budget report, ``rest_status`` fails the branch-keyed
+    REST probe (an origin error), ``threads_page`` answers the follow-up
+    review-threads query, and ``stack`` is what the stack endpoint reports for any
+    pull request.
     """
+
+    def detail(request):
+        """The by-number answer, or the failure this fixture staged for it."""
+        if detail_status is not None:
+            return httpx.Response(detail_status, json={"message": "boom"})
+        if detail_body is not None:
+            return httpx.Response(200, json=detail_body)
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "rateLimit": {"cost": 1, "remaining": remaining, "resetAt": "x"},
+                    "repository": {"pullRequest": node},
+                }
+            },
+        )
 
     def handler(request):
         requests.append(request)
         if request.url.path.endswith("/stacks"):
             return httpx.Response(200, json=[{"pull_requests": [{"number": n} for n in stack]}])
-        if _is_graphql(request):
-            if _graphql_kind(request) == "detail":
-                if detail_status is not None:
-                    return httpx.Response(detail_status, json={"message": "boom"})
-                if detail_body is not None:
-                    return httpx.Response(200, json=detail_body)
-                return httpx.Response(
-                    200,
-                    json={
-                        "data": {
-                            "rateLimit": {"cost": 1, "remaining": 5000, "resetAt": "x"},
-                            "repository": {"pullRequest": node},
-                        }
+        if not _is_graphql(request):
+            if rest_status is not None:
+                return httpx.Response(rest_status, json={"message": "boom"})
+            return httpx.Response(200, headers={"ETag": 'W/"v1"'}, json=[])
+        if "$id: ID!" in json.loads(request.content.decode()).get("query", ""):
+            return httpx.Response(200, json={"data": {"rateLimit": {"remaining": 5000}, **(threads_page or {})}})
+        if _graphql_kind(request) == "detail":
+            return detail(request)
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "rateLimit": {"cost": 1, "remaining": 5000, "resetAt": "x"},
+                    "repository": {
+                        alias: {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}
+                        for alias in _alias_repo(request, {})
                     },
-                )
-            return httpx.Response(
-                200,
-                json={
-                    "data": {
-                        "rateLimit": {"cost": 1, "remaining": 5000, "resetAt": "x"},
-                        "repository": {
-                            alias: {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}
-                            for alias in _alias_repo(request, {})
-                        },
-                    }
-                },
-            )
-        return httpx.Response(200, headers={"ETag": 'W/"v1"'}, json=[])
+                }
+            },
+        )
 
     return httpx.MockTransport(handler)
 
@@ -4206,3 +4227,108 @@ def test_numbered_pull_is_reused_across_refreshes(tmp_path):
         snap = refresh.build_snapshot(sessions, env=_Env(), transport=transport)
         assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [5058]
     assert len(_detail_requests(requests)) == 1
+
+
+def test_low_remaining_budget_still_keeps_the_numbered_pull(tmp_path):
+    """A low budget paces the next attempt; it must not discard the pull this
+    attempt already fetched, which would cache an empty answer for a cold key."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-5058"),
+        env=_Env(),
+        transport=_numbered_transport(node, requests, remaining=10),
+    )
+    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [5058]
+    assert snap["sessions"][0]["freshness"]["stale"] is False
+
+
+def test_numbered_partial_with_a_null_head_repository_keeps_the_last_known_pull(tmp_path, monkeypatch):
+    """An errored node can arrive without its head repository. Ownership is then
+    unprovable, so that must not be cached as a confirmed miss."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    sessions = _numbered_session(tmp_path, "pr-5058")
+    times = iter(["2026-06-29T14:00:00Z", "2026-06-29T14:05:00Z"])
+    monkeypatch.setattr(refresh, "_utc_now_iso", lambda: next(times))
+    requests = []
+    refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(node, requests))
+
+    snap = refresh.build_snapshot(
+        sessions,
+        env=_Env(),
+        transport=_numbered_transport(
+            node,
+            requests,
+            detail_body={
+                "data": {"repository": {"pullRequest": {**node, "headRepository": None}}},
+                "errors": [{"message": "headRepository failed"}],
+            },
+        ),
+        force=True,
+    )
+
+    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [5058]
+    assert snap["sessions"][0]["freshness"] == {"refreshed_at": "2026-06-29T14:00:00Z", "stale": True}
+
+
+def test_numbered_detail_paginates_review_threads(tmp_path):
+    """The by-number path normalises a detail node too, so it needs the same
+    review-thread tail the branch-keyed path loads first."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    node["reviewThreads"] = {
+        "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+        "nodes": [_thread("a.py", "first")],
+    }
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-5058"),
+        env=_Env(),
+        transport=_numbered_transport(
+            node,
+            requests,
+            threads_page={
+                "node": {
+                    "reviewThreads": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": [_thread("b.py", "second")],
+                    }
+                }
+            },
+        ),
+    )
+    comments = snap["sessions"][0]["repos"][0]["pulls"][0]["comments"]
+    assert comments["unresolved"] == 2
+    assert [c["path"] for c in comments["items"]] == ["a.py", "b.py"]
+
+
+def test_numbered_pull_does_not_erase_an_origin_error_with_nothing_to_show(tmp_path):
+    """The branch-keyed lookup's error is this checkout's only signal. A numbered
+    lookup that also fails must not replace it with a blank result."""
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-5058"),
+        env=_Env(),
+        transport=_numbered_transport(None, requests, rest_status=500, detail_status=502),
+    )
+    repo = snap["sessions"][0]["repos"][0]
+    assert repo["pulls"] == []
+    assert repo["error"] is not None
+
+
+def test_numbered_pull_replaces_an_origin_error_when_it_resolves(tmp_path):
+    """With a pull in hand there is real data to show, so the stale origin error
+    does not hold the row back."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-5058"),
+        env=_Env(),
+        transport=_numbered_transport(node, requests, rest_status=500),
+    )
+    repo = snap["sessions"][0]["repos"][0]
+    assert repo["error"] is None
+    assert [pull["number"] for pull in repo["pulls"]] == [5058]
