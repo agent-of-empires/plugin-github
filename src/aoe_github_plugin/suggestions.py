@@ -601,7 +601,7 @@ def _merge_already_unblocked(pr: dict[str, Any]) -> bool:
     return pr.get("reviewDecision") == "APPROVED"
 
 
-def _review_already_decided(client: GitHubClient, pr: dict[str, Any]) -> bool:
+def _review_already_decided(client: GitHubClient, pr: dict[str, Any], login: str) -> bool:
     """Whether reviewing this PR would be redundant: an approval already unblocks the merge,
     someone already asked for changes on the head commit, or the viewer's own last review is
     on the head commit.
@@ -618,7 +618,7 @@ def _review_already_decided(client: GitHubClient, pr: dict[str, Any]) -> bool:
         complete = _complete_review_history(client, pr)
     except IncompleteReviewHistoryError:
         return False
-    if _reviewed_head_myself(complete, _viewer_login(client)):
+    if _reviewed_head_myself(complete, login):
         return True
     return _changes_requested_on_head(complete)
 
@@ -798,6 +798,19 @@ def _item(  # noqa: PLR0913 - one call site per criterion, keyword-only
     return item
 
 
+class _ViewerLogin:
+    """The viewer's login, resolved at most once per discovery: it costs a query."""
+
+    def __init__(self, client: GitHubClient) -> None:
+        self._client = client
+        self._login = ""
+
+    def __call__(self) -> str:
+        if not self._login:
+            self._login = _viewer_login(self._client)
+        return self._login
+
+
 def _viewer_login(client: GitHubClient) -> str:
     login = _login(_data(client.post_graphql(_VIEWER_QUERY, {})).get("viewer"))
     if not login:
@@ -845,12 +858,13 @@ def _review_side(
 ) -> list[dict[str, Any]]:
     """``review_requested`` and ``re_review``; a formal request wins over a re-review."""
     items: dict[str, dict[str, Any]] = {}
+    viewer = _ViewerLogin(client)
     if "review_requested" in enabled:
         for pr in _search_scoped(client, _REVIEW_PR_QUERY, "is:open is:pr review-requested:@me", terms, excludes):
             identity = _identity(pr)
             if identity is None:
                 continue
-            if suppress_decided_reviews and _review_already_decided(client, pr):
+            if suppress_decided_reviews and _review_already_decided(client, pr, viewer()):
                 continue
             repo, number = identity
             title = str(pr.get("title") or f"{repo}#{number}")
@@ -868,7 +882,7 @@ def _review_side(
                 prompt=_prompt_for("review_requested", f"https://github.com/{repo}/pull/{number}"),
             )
     if "re_review" in enabled:
-        login = _viewer_login(client)
+        login = viewer()
         query = "is:open is:pr reviewed-by:@me -author:@me -review-requested:@me"
         for pr in _search_scoped(client, _REVIEW_PR_QUERY, query, terms, excludes):
             identity = _identity(pr)

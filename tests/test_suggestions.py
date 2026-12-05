@@ -279,6 +279,14 @@ def test_an_undecided_review_request_is_kept(pr):
     assert [item["source_ref"] for item in items] == ["acme/widgets#42"]
 
 
+def test_the_viewer_is_resolved_once_per_discovery():
+    client = FakeClient(
+        {" review-requested:@me": [_pr(), _pr(number=43, url="https://github.com/acme/widgets/pull/43")]}
+    )
+    assert len(_suppressed(client)) == 2
+    assert client.queries.count("viewer") == 1
+
+
 def test_a_review_history_too_long_to_read_keeps_the_request(monkeypatch):
     # The verdict is unproven, and an opt-in suppression must not fail the whole refresh.
     def overflow(*_args, **_kwargs):
