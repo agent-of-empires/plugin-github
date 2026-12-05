@@ -217,6 +217,89 @@ def test_review_requested_reason_does_not_repeat_the_provider_name():
     assert items[0]["reason"] == "Review requested"
 
 
+def _suppressed(client):
+    return _discover(client, {"review_requested"}, suppress_decided_reviews=True)
+
+
+def test_a_decided_review_is_still_suggested_when_suppression_is_off():
+    pr = _pr(reviews={"nodes": [_review("other", "CHANGES_REQUESTED")], "pageInfo": PAGE_DONE})
+    items = _discover(FakeClient({" review-requested:@me": [pr]}), {"review_requested"})
+    assert [item["source_ref"] for item in items] == ["acme/widgets#42"]
+
+
+@pytest.mark.parametrize(
+    "pr",
+    [
+        # Someone already blocked the head commit.
+        _pr(reviews={"nodes": [_review("other", "CHANGES_REQUESTED")], "pageInfo": PAGE_DONE}),
+        # An approval already unblocks the merge, as does a clean merge state.
+        _pr(reviewDecision="APPROVED"),
+        _pr(mergeStateStatus="CLEAN"),
+        _pr(reviewDecision="APPROVED", mergeStateStatus="BLOCKED"),
+    ],
+)
+def test_a_decided_review_request_is_suppressed(pr):
+    assert _suppressed(FakeClient({" review-requested:@me": [pr]})) == []
+
+
+@pytest.mark.parametrize(
+    "pr",
+    [
+        # A verdict left on an older commit no longer decides the head commit.
+        _pr(reviews={"nodes": [_review("other", "CHANGES_REQUESTED", oid="older")], "pageInfo": PAGE_DONE}),
+        # A dismissal clears the verdict.
+        _pr(
+            reviews={
+                "nodes": [_review("other", "CHANGES_REQUESTED"), _review("other", "DISMISSED")],
+                "pageInfo": PAGE_DONE,
+            }
+        ),
+        # An approval only counts once GitHub says it decides the merge.
+        _pr(reviewDecision="REVIEW_REQUIRED"),
+        _pr(reviews={"nodes": [_review("other", "COMMENTED")], "pageInfo": PAGE_DONE}),
+        # Conflict-free alone is not decided: the reviewer is still asked.
+        _pr(mergeable="MERGEABLE", mergeStateStatus="BLOCKED"),
+    ],
+)
+def test_an_undecided_review_request_is_kept(pr):
+    items = _suppressed(FakeClient({" review-requested:@me": [pr]}))
+    assert [item["source_ref"] for item in items] == ["acme/widgets#42"]
+
+
+def test_suppression_reads_the_whole_review_history_before_deciding():
+    more = {"hasNextPage": True, "endCursor": "c1"}
+    client = FakeClient({" review-requested:@me": [_pr(reviews={"nodes": [], "pageInfo": more})]})
+    client.review_pages = [
+        {
+            "data": {
+                "rateLimit": {"cost": 1, "remaining": 4000},
+                "node": {
+                    "reviews": {
+                        "nodes": [_review("other", "CHANGES_REQUESTED")],
+                        "pageInfo": PAGE_DONE,
+                    }
+                },
+            }
+        }
+    ]
+    assert _suppressed(client) == []
+    assert client.queries.count("reviews") == 1
+
+
+def test_the_suppression_setting_reaches_discovery_as_a_boolean(monkeypatch):
+    client = FakeClient({" review-requested:@me": [_pr(reviewDecision="APPROVED")]})
+    monkeypatch.setattr(suggestions, "GitHubClient", lambda _token: _Ctx(client))
+    monkeypatch.setattr(suggestions, "resolve_token", lambda _env: ("t", "env"))
+    kept = suggestions.fetch_suggestions(
+        enabled={"review_requested"}, repos_raw="", orgs_raw="", suppress_decided_reviews_raw="yes"
+    )
+    assert [item["source_ref"] for item in kept] == ["acme/widgets#42"]
+    dropped = suggestions.fetch_suggestions(
+        enabled={"review_requested"}, repos_raw="", orgs_raw="", suppress_decided_reviews_raw=True
+    )
+    assert dropped == []
+
+
 @pytest.mark.parametrize(
     ("title", "expected"),
     [
@@ -1239,6 +1322,7 @@ def test_runtime_passes_host_enabled_criteria_and_project_repos(monkeypatch, tmp
         projects={"projects": [{"name": "widgets", "path": str(checkout)}, {"name": "nogit", "path": str(tmp_path)}]},
         settings={
             "suggestion_limit": 5,
+            "suggestion_suppress_decided_reviews": True,
             "suggestion_new_issue_repositories": "acme/tracker",
             "suggestion_new_issue_organizations": "acme",
         },
@@ -1255,6 +1339,7 @@ def test_runtime_passes_host_enabled_criteria_and_project_repos(monkeypatch, tmp
     assert captured["enabled"] == {"mentioned", "new_issues"}
     assert captured["project_repos"] == {"acme/widgets"}
     assert captured["limit_raw"] == 5
+    assert captured["suppress_decided_reviews_raw"] is True
     assert captured["new_repos_raw"] == "acme/tracker"
     assert captured["new_orgs_raw"] == "acme"
     assert calls[-1] == (main.SUGGESTIONS_SET, {"items": [{"id": "x"}]})

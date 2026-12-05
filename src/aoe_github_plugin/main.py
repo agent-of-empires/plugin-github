@@ -67,6 +67,7 @@ SUGGESTION_SETTING_KEYS = (
     "suggestion_new_issue_repositories",
     "suggestion_new_issue_organizations",
     "suggestion_ignore",
+    "suggestion_suppress_decided_reviews",
     "suggestion_limit",
     "suggestion_ref_org",
     "suggestion_ref_repo",
@@ -756,6 +757,7 @@ class Runtime:
                     new_repos_raw=settings["suggestion_new_issue_repositories"],
                     new_orgs_raw=settings["suggestion_new_issue_organizations"],
                     ignore_raw=settings["suggestion_ignore"],
+                    suppress_decided_reviews_raw=settings["suggestion_suppress_decided_reviews"],
                     limit_raw=settings["suggestion_limit"],
                     ref_parts=(
                         settings["suggestion_ref_org"],

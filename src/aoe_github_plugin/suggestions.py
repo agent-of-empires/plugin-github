@@ -169,6 +169,7 @@ query($query: String!, $after: String) {{
     nodes {{
       ... on PullRequest {{
         {_PR_FIELDS}
+        mergeable mergeStateStatus reviewDecision
         commits(last: 1) {{ nodes {{ commit {{ oid }} }} }}
       }}
     }}
@@ -554,6 +555,19 @@ def _my_last_review(pr: dict[str, Any], login: str) -> dict[str, Any] | None:
     return mine[-1] if mine else None
 
 
+def _review_already_decided(pr: dict[str, Any]) -> bool:
+    """Whether reviewing this PR would be redundant: someone already asked for changes on
+    the head commit, or an approval (or a clean merge state) already unblocks the merge.
+
+    A verdict left on an older commit does not count: ``_changes_requested_by`` compares
+    each reviewer's latest verdict with the head commit, and the PR-level fields describe
+    the PR as it stands now.
+    """
+    if _changes_requested_by(pr):
+        return True
+    return pr.get("reviewDecision") == "APPROVED" or pr.get("mergeStateStatus") == "CLEAN"
+
+
 def _unresolved_threads_awaiting(pr: dict[str, Any]) -> int:
     author = _login(pr.get("author")).lower()
     count = 0
@@ -767,7 +781,12 @@ def _re_review_reason(*, dismissed: bool, pushed: bool) -> str:
 
 
 def _review_side(
-    client: GitHubClient, enabled: set[str], terms: list[str], excludes: tuple[str, ...] = ()
+    client: GitHubClient,
+    enabled: set[str],
+    terms: list[str],
+    excludes: tuple[str, ...] = (),
+    *,
+    suppress_decided_reviews: bool = False,
 ) -> list[dict[str, Any]]:
     """``review_requested`` and ``re_review``; a formal request wins over a re-review."""
     items: dict[str, dict[str, Any]] = {}
@@ -775,6 +794,10 @@ def _review_side(
         for pr in _search_scoped(client, _REVIEW_PR_QUERY, "is:open is:pr review-requested:@me", terms, excludes):
             identity = _identity(pr)
             if identity is None:
+                continue
+            # The PR-level fields answer for the first page of reviews only, so a full
+            # history is read before a verdict is trusted -- and only when suppressing.
+            if suppress_decided_reviews and _review_already_decided(_complete_review_history(client, pr)):
                 continue
             repo, number = identity
             title = str(pr.get("title") or f"{repo}#{number}")
@@ -1058,13 +1081,14 @@ def _discover(  # noqa: PLR0913 - keyword-only scope plumbing
     ignored: set[str] | None = None,
     new_repos: set[str] | None = None,
     new_orgs: set[str] | None = None,
+    suppress_decided_reviews: bool = False,
 ) -> list[dict[str, Any]]:
     """Every enabled criterion's items. ``repos``/``orgs`` scope the personal
     criteria; ``new_repos``/``new_orgs`` scope ``new_issues`` alone."""
     terms = _scope_terms(repos, orgs)
     excludes = _exclusion_terms(ignored or set())
     items = _authored(client, enabled, terms, excludes)
-    items += _review_side(client, enabled, terms, excludes)
+    items += _review_side(client, enabled, terms, excludes, suppress_decided_reviews=suppress_decided_reviews)
     if "mentioned" in enabled:
         try:
             items += _mentions(client, repos, orgs, ignored)
@@ -1148,12 +1172,15 @@ def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
     env: TokenEnvironment | None = None,
     new_repos_raw: Any = None,
     new_orgs_raw: Any = None,
+    suppress_decided_reviews_raw: Any = None,
 ) -> list[dict[str, Any]]:
     """Fetch the enabled criteria only, ranked in provider order, deduplicated by source.
 
     ``new_repos_raw``/``new_orgs_raw`` scope ``new_issues`` on their own, so narrowing
     it never hides a review request or a mention elsewhere; unset they fall back to
-    the general ``repos_raw``/``orgs_raw`` pair. ``project_repos`` holds the
+    the general ``repos_raw``/``orgs_raw`` pair. ``suppress_decided_reviews_raw``
+    (off unless the boolean is set) hides a review request whose head commit is already
+    decided -- changes requested, or approved and mergeable. ``project_repos`` holds the
     ``owner/repo`` of the registered projects (from the host's project list);
     ``new_issues`` searches them when neither allowlist is configured.
     Each item's state is revalidated before it is published, so nothing already merged
@@ -1188,6 +1215,7 @@ def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
                 ignored=ignored,
                 new_repos=new_repos,
                 new_orgs=new_orgs,
+                suppress_decided_reviews=suppress_decided_reviews_raw is True,
             )
             # Ranked and cut first, so the revalidation spend is bounded by the published set.
             kept = _drop_not_open(
