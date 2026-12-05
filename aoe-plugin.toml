@@ -418,16 +418,16 @@ description = "Your open PRs where a reviewer's current verdict on the head comm
 variables = ["repo", "org", "title", "url", "timestamp", "pr_number", "author", "branch", "base_branch", "commit_sha", "reviewer", "unresolved_threads", "failed_checks"]
 
 [[suggestions.sources]]
-criterion = "review_requested"
-label = "Review requests"
-description = "Open PRs where your review is requested."
-variables = ["repo", "org", "title", "url", "timestamp", "pr_number", "author", "branch", "base_branch", "commit_sha"]
-
-[[suggestions.sources]]
 criterion = "re_review"
 label = "Re-reviews"
 description = "Open PRs you reviewed that got new commits since your last review or whose review was dismissed, without a formal re-request."
 variables = ["repo", "org", "title", "url", "timestamp", "pr_number", "author", "branch", "base_branch", "commit_sha", "reviewed_commit_sha"]
+
+[[suggestions.sources]]
+criterion = "review_requested"
+label = "Review requests"
+description = "Open PRs where your review is requested."
+variables = ["repo", "org", "title", "url", "timestamp", "pr_number", "author", "branch", "base_branch", "commit_sha"]
 
 [[suggestions.sources]]
 criterion = "review_thread_reply"

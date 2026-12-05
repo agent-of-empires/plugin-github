@@ -129,8 +129,8 @@ _PROMPTS: dict[str, tuple[str, str, str, str]] = {
 # aoe-plugin.toml.
 CRITERIA: tuple[str, ...] = (
     "changes_requested",
-    "review_requested",
     "re_review",
+    "review_requested",
     "review_thread_reply",
     "merge_conflict",
     "ci_failed",
