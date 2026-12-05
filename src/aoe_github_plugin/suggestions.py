@@ -555,6 +555,23 @@ def _my_last_review(pr: dict[str, Any], login: str) -> dict[str, Any] | None:
     return mine[-1] if mine else None
 
 
+def _changes_requested_on_head(pr: dict[str, Any]) -> bool:
+    """Whether a reviewer's current changes-requested verdict provably concerns the head commit.
+
+    Stricter than ``_changes_requested_by``: a verdict whose commit is missing, or whose head
+    is unknown, cannot show that the head itself is decided, so it does not count here -- the
+    suppression hides a review request, and an unproven verdict must never do that.
+    """
+    head_oid = _head_commit(pr).get("oid")
+    if not isinstance(head_oid, str) or not head_oid:
+        return False
+    return any(
+        (review.get("commit") or {}).get("oid") == head_oid
+        for review in _latest_verdicts(pr).values()
+        if review.get("state") == "CHANGES_REQUESTED"
+    )
+
+
 def _merge_already_unblocked(pr: dict[str, Any]) -> bool:
     """GitHub's PR-level verdict: an approval, or a clean merge state, already unblocks it.
 
@@ -570,11 +587,11 @@ def _review_already_decided(client: GitHubClient, pr: dict[str, Any]) -> bool:
 
     The PR-level answer is read first, so only a pull request that still needs a decision
     pays for the complete review history; a verdict left on an older commit does not count,
-    because ``_changes_requested_by`` compares each reviewer's latest verdict with the head.
+    because only a verdict on the head commit proves the head is decided.
     """
     if _merge_already_unblocked(pr):
         return True
-    return bool(_changes_requested_by(_complete_review_history(client, pr)))
+    return _changes_requested_on_head(_complete_review_history(client, pr))
 
 
 def _unresolved_threads_awaiting(pr: dict[str, Any]) -> int:

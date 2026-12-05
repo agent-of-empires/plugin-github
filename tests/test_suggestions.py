@@ -254,6 +254,13 @@ def test_a_decided_review_request_is_suppressed(pr):
                 "pageInfo": PAGE_DONE,
             }
         ),
+        # A verdict that cannot be tied to the head commit proves nothing about it.
+        _pr(
+            reviews={
+                "nodes": [{"author": {"login": "other"}, "state": "CHANGES_REQUESTED", "commit": None}],
+                "pageInfo": PAGE_DONE,
+            }
+        ),
         # An approval only counts once GitHub says it decides the merge.
         _pr(reviewDecision="REVIEW_REQUIRED"),
         _pr(reviews={"nodes": [_review("other", "COMMENTED")], "pageInfo": PAGE_DONE}),

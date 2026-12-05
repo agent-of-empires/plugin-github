@@ -213,7 +213,7 @@ advanced = true
 [[settings]]
 key = "suggestion_suppress_decided_reviews"
 label = "Skip decided review requests"
-description = "Hide a review request when the head commit is already decided: another reviewer requested changes on it, or the pull request is already approved (or clean to merge). Off by default, so every requested review is suggested."
+description = "Hide a review request when it is already decided: a reviewer requested changes on the head commit, or the pull request already has an approval (or is clean to merge). Off by default, so every requested review is suggested."
 type = "boolean"
 default = false
 advanced = true
