@@ -279,6 +279,16 @@ def test_an_undecided_review_request_is_kept(pr):
     assert [item["source_ref"] for item in items] == ["acme/widgets#42"]
 
 
+def test_a_review_history_too_long_to_read_keeps_the_request(monkeypatch):
+    # The verdict is unproven, and an opt-in suppression must not fail the whole refresh.
+    def overflow(*_args, **_kwargs):
+        raise suggestions.IncompleteReviewHistoryError("too long")
+
+    monkeypatch.setattr(suggestions, "_complete_review_history", overflow)
+    client = FakeClient({" review-requested:@me": [_pr()]})
+    assert [item["source_ref"] for item in _suppressed(client)] == ["acme/widgets#42"]
+
+
 def test_a_merge_decided_pull_request_is_not_paginated():
     # The PR-level verdict settles it, so the review history is never read: the client has
     # no page to hand back and would raise if it were asked for one.

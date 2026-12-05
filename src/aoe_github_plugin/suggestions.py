@@ -413,6 +413,10 @@ def _search_scoped(
     return list(unique.values())
 
 
+class IncompleteReviewHistoryError(RuntimeError):
+    """A PR carries more review pages than ``MAX_PAGES``, so its verdict cannot be established."""
+
+
 def _complete_review_history(client: GitHubClient, pull_request: dict[str, Any]) -> dict[str, Any]:
     """The PR with every review (GitHub returns them oldest first); raise on a partial history."""
     review_connection = pull_request.get("reviews")
@@ -426,7 +430,7 @@ def _complete_review_history(client: GitHubClient, pull_request: dict[str, Any])
     pages = 1
     while page_info["hasNextPage"]:
         if pages >= MAX_PAGES:
-            raise RuntimeError("GitHub review history exceeded the complete pagination limit")
+            raise IncompleteReviewHistoryError("GitHub review history exceeded the complete pagination limit")
         cursor = page_info.get("endCursor")
         if not isinstance(pull_request_id, str) or not isinstance(cursor, str):
             raise TypeError("GitHub returned an invalid pull request review history cursor")
@@ -604,11 +608,16 @@ def _review_already_decided(client: GitHubClient, pr: dict[str, Any]) -> bool:
 
     The PR-level answer is read first, so only a pull request that still needs a decision
     pays for the complete review history; a verdict left on an older commit does not count,
-    because only a verdict on the head commit proves the head is decided.
+    because only a verdict on the head commit proves the head is decided. A history too long
+    to finish proves nothing either, and failing the whole refresh over an opt-in suppression
+    would take every other suggestion with it, so the request is kept.
     """
     if _merge_already_unblocked(pr):
         return True
-    complete = _complete_review_history(client, pr)
+    try:
+        complete = _complete_review_history(client, pr)
+    except IncompleteReviewHistoryError:
+        return False
     if _reviewed_head_myself(complete, _viewer_login(client)):
         return True
     return _changes_requested_on_head(complete)
