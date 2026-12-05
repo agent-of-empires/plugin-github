@@ -235,6 +235,9 @@ def test_a_decided_review_is_still_suggested_when_suppression_is_off():
         # An approval already unblocks the merge, even while another check blocks it.
         _pr(reviewDecision="APPROVED"),
         _pr(reviewDecision="APPROVED", mergeStateStatus="BLOCKED"),
+        # The viewer already reviewed the head commit themselves.
+        _pr(reviews={"nodes": [_review("me", "APPROVED", "head")], "pageInfo": PAGE_DONE}),
+        _pr(reviews={"nodes": [_review("me", "COMMENTED", "head")], "pageInfo": PAGE_DONE}),
     ],
 )
 def test_a_decided_review_request_is_suppressed(pr):
@@ -260,6 +263,10 @@ def test_a_decided_review_request_is_suppressed(pr):
                 "pageInfo": PAGE_DONE,
             }
         ),
+        # The viewer's own review has to be on the head commit to cover it, and a
+        # dismissal leaves the head unreviewed.
+        _pr(reviews={"nodes": [_review("me", "APPROVED", "older")], "pageInfo": PAGE_DONE}),
+        _pr(reviews={"nodes": [_review("me", "DISMISSED", "head")], "pageInfo": PAGE_DONE}),
         # An approval only counts once GitHub says it decides the merge.
         _pr(reviewDecision="REVIEW_REQUIRED"),
         _pr(reviews={"nodes": [_review("other", "COMMENTED")], "pageInfo": PAGE_DONE}),

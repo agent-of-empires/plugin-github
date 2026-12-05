@@ -116,9 +116,10 @@ item starts in comes from the mapping you set in AoE's suggestion mappings, not
 from this plugin.
 `suggestion_suppress_decided_reviews` (off by default) drops a
 `review_requested` item when reviewing it would be redundant: GitHub already
-reports the pull request as approved (`reviewDecision`), or a reviewer's current
-verdict on the head commit is changes-requested. That verdict is read from the
-complete review history, so one left on an older commit does not count. A pull
+reports the pull request as approved (`reviewDecision`), a reviewer's current
+verdict on the head commit is changes-requested, or your own last review is on
+the head commit. Verdicts are read from the complete review history, so one left
+on an older commit does not count, and a dismissed review covers nothing. A pull
 request that is merely conflict-free or green is still suggested, because
 neither means anyone reviewed it, and `re_review`, your own follow-ups, are
 never suppressed.

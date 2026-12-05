@@ -572,6 +572,21 @@ def _changes_requested_on_head(pr: dict[str, Any]) -> bool:
     )
 
 
+def _reviewed_head_myself(pr: dict[str, Any], login: str) -> bool:
+    """Whether the viewer's own last review already covers the head commit.
+
+    A formal request then asks for a review the head has already had from them. A dismissed
+    review covers nothing, so it never counts as having reviewed the head.
+    """
+    head_oid = _head_commit(pr).get("oid")
+    reviewed = _my_last_review(pr, login)
+    if not isinstance(head_oid, str) or not head_oid or reviewed is None:
+        return False
+    if reviewed.get("state") == "DISMISSED":
+        return False
+    return (reviewed.get("commit") or {}).get("oid") == head_oid
+
+
 def _merge_already_unblocked(pr: dict[str, Any]) -> bool:
     """GitHub's PR-level verdict: an approval already unblocks the merge.
 
@@ -584,7 +599,8 @@ def _merge_already_unblocked(pr: dict[str, Any]) -> bool:
 
 def _review_already_decided(client: GitHubClient, pr: dict[str, Any]) -> bool:
     """Whether reviewing this PR would be redundant: an approval already unblocks the merge,
-    or someone already asked for changes on the head commit.
+    someone already asked for changes on the head commit, or the viewer's own last review is
+    on the head commit.
 
     The PR-level answer is read first, so only a pull request that still needs a decision
     pays for the complete review history; a verdict left on an older commit does not count,
@@ -592,7 +608,10 @@ def _review_already_decided(client: GitHubClient, pr: dict[str, Any]) -> bool:
     """
     if _merge_already_unblocked(pr):
         return True
-    return _changes_requested_on_head(_complete_review_history(client, pr))
+    complete = _complete_review_history(client, pr)
+    if _reviewed_head_myself(complete, _viewer_login(client)):
+        return True
+    return _changes_requested_on_head(complete)
 
 
 def _unresolved_threads_awaiting(pr: dict[str, Any]) -> int:
