@@ -937,6 +937,17 @@ def test_fetch_ranks_by_criterion_then_recency_and_dedups_by_source(monkeypatch)
     assert all("project" not in item for item in items)
 
 
+def test_a_re_review_ranks_above_a_new_review_request(monkeypatch):
+    reviewed = _pr(
+        reviews={"nodes": [_review("me", "APPROVED", "old")], "pageInfo": PAGE_DONE},
+        reviewRequests={"nodes": []},
+    )
+    requested = _pr(number=43, url="https://github.com/acme/widgets/pull/43")
+    client = FakeClient({" review-requested:@me": [requested], "reviewed-by:@me": [reviewed]})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested", "re_review"}, repos_raw="", orgs_raw="")
+    assert [item["criterion"] for item in items] == ["re_review", "review_requested"]
+
+
 def test_fetch_applies_limit(monkeypatch):
     client = FakeClient(
         {"assignee:@me": [_issue(number=n, url=f"https://github.com/acme/widgets/issues/{n}") for n in range(5)]}

@@ -12,6 +12,7 @@ from pathlib import Path
 import tomlkit
 
 from aoe_github_plugin import uistate
+from aoe_github_plugin import suggestions
 
 MANIFEST = Path(__file__).resolve().parent.parent / "aoe-plugin.toml"
 
@@ -154,6 +155,11 @@ def test_scope_settings_use_the_plain_labels_and_help():
         "suggestion_ignore",
         "suggestion_limit",
     }
+
+
+def test_suggestion_sources_rank_in_the_providers_order():
+    # The manifest comment promises this order mirrors CRITERIA, which is what ranks items.
+    assert [source["criterion"] for source in _manifest()["suggestions"]["sources"]] == list(suggestions.CRITERIA)
 
 
 def test_the_plugin_id_stays_stable():
