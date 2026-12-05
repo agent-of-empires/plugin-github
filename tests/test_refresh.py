@@ -4186,6 +4186,33 @@ def test_numbered_partial_response_with_errors_still_shows_its_pull(tmp_path):
     assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [5058]
 
 
+def test_numbered_partial_response_is_not_claimed_as_a_confirmed_verdict(tmp_path):
+    """An errored nullable field must not become an authoritative verdict: a failed
+    ``reviewDecision`` normalises to ``commented``, so the pull is shown stale
+    rather than published (and cached) as a current answer."""
+    node = _gql_node(number=5058)
+    node["headRefName"] = "fix/5054-indeterminate-resume-probe"
+    node["reviewThreads"] = {"nodes": [], "totalCount": 0, "pageInfo": {"hasNextPage": False}}
+    node["reviewDecision"] = None
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-5058"),
+        env=_Env(),
+        transport=_numbered_transport(
+            node,
+            requests,
+            detail_body={
+                "data": {"repository": {"pullRequest": node}},
+                "errors": [{"message": "reviewDecision failed", "path": ["repository", "pullRequest"]}],
+            },
+        ),
+    )
+    repo = snap["sessions"][0]["repos"][0]
+    assert [pull["number"] for pull in repo["pulls"]] == [5058]
+    # The errored answer confirms nothing, so the session's stamp must not advance.
+    assert snap["sessions"][0].get("freshness") is None
+
+
 def test_cold_failed_numbered_lookup_is_not_reported_fresh(tmp_path):
     """With nothing cached, a failed lookup must still read as unknown rather than
     as a confirmed absence of the pull."""

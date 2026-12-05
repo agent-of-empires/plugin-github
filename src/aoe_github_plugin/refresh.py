@@ -1379,9 +1379,10 @@ def _numbered_entry(
     """One by-number detail query, as the cache entry it proves.
 
     ``None`` means the host did not answer -- a transport failure, a gate, an
-    execution error -- so the caller keeps whatever it last knew. ``stale`` is
-    False on every entry built here: an absent or fork-headed pull is a confirmed
-    answer, not a failed one.
+    execution error -- so the caller keeps whatever it last knew. An absent or
+    fork-headed pull is a confirmed answer, not a failed one, so it is not stale.
+    A usable pull that arrived with execution errors is: it is shown, but the
+    fields an error may have nulled are not confirmed.
     """
     host, owner, repo = key[:3]
     try:
@@ -1438,7 +1439,11 @@ def _numbered_entry(
         required_checks_only=flags.required_checks_only,
         ignore_bot_approval_recommendations=flags.ignore_bot_approval_recommendations,
     )
-    return {"pulls": pulls, "stack_key": (host, *head_key), "stale": False}
+    # An error can null a field normalisation turns into a verdict: a failed
+    # ``reviewDecision`` is read as ``commented``/``waiting``, which is an absence
+    # of data presented as an answer. The usable pull is still worth showing, so
+    # keep it but publish it stale -- displayed, never claimed current.
+    return {"pulls": pulls, "stack_key": (host, *head_key), "stale": bool(data.get("errors"))}
 
 
 def _numbered_result(entry: dict[str, Any]) -> _NumberedPull | None:
