@@ -555,17 +555,26 @@ def _my_last_review(pr: dict[str, Any], login: str) -> dict[str, Any] | None:
     return mine[-1] if mine else None
 
 
-def _review_already_decided(pr: dict[str, Any]) -> bool:
-    """Whether reviewing this PR would be redundant: someone already asked for changes on
-    the head commit, or an approval (or a clean merge state) already unblocks the merge.
+def _merge_already_unblocked(pr: dict[str, Any]) -> bool:
+    """GitHub's PR-level verdict: an approval, or a clean merge state, already unblocks it.
 
-    A verdict left on an older commit does not count: ``_changes_requested_by`` compares
-    each reviewer's latest verdict with the head commit, and the PR-level fields describe
-    the PR as it stands now.
+    These fields describe the pull request as it stands now, so they settle the question
+    without reading the review history at all.
     """
-    if _changes_requested_by(pr):
-        return True
     return pr.get("reviewDecision") == "APPROVED" or pr.get("mergeStateStatus") == "CLEAN"
+
+
+def _review_already_decided(client: GitHubClient, pr: dict[str, Any]) -> bool:
+    """Whether reviewing this PR would be redundant: an approval (or a clean merge state)
+    already unblocks the merge, or someone already asked for changes on the head commit.
+
+    The PR-level answer is read first, so only a pull request that still needs a decision
+    pays for the complete review history; a verdict left on an older commit does not count,
+    because ``_changes_requested_by`` compares each reviewer's latest verdict with the head.
+    """
+    if _merge_already_unblocked(pr):
+        return True
+    return bool(_changes_requested_by(_complete_review_history(client, pr)))
 
 
 def _unresolved_threads_awaiting(pr: dict[str, Any]) -> int:
@@ -795,9 +804,7 @@ def _review_side(
             identity = _identity(pr)
             if identity is None:
                 continue
-            # The PR-level fields answer for the first page of reviews only, so a full
-            # history is read before a verdict is trusted -- and only when suppressing.
-            if suppress_decided_reviews and _review_already_decided(_complete_review_history(client, pr)):
+            if suppress_decided_reviews and _review_already_decided(client, pr):
                 continue
             repo, number = identity
             title = str(pr.get("title") or f"{repo}#{number}")

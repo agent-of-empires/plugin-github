@@ -266,6 +266,16 @@ def test_an_undecided_review_request_is_kept(pr):
     assert [item["source_ref"] for item in items] == ["acme/widgets#42"]
 
 
+def test_a_merge_decided_pull_request_is_not_paginated():
+    # The PR-level verdict settles it, so the review history is never read: the client has
+    # no page to hand back and would raise if it were asked for one.
+    more = {"hasNextPage": True, "endCursor": "c1"}
+    pr = _pr(reviewDecision="APPROVED", reviews={"nodes": [], "pageInfo": more})
+    client = FakeClient({" review-requested:@me": [pr]})
+    assert _suppressed(client) == []
+    assert client.queries.count("reviews") == 0
+
+
 def test_suppression_reads_the_whole_review_history_before_deciding():
     more = {"hasNextPage": True, "endCursor": "c1"}
     client = FakeClient({" review-requested:@me": [_pr(reviews={"nodes": [], "pageInfo": more})]})
