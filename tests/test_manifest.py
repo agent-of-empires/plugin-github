@@ -153,6 +153,7 @@ def test_scope_settings_use_the_plain_labels_and_help():
         "suggestion_new_issue_repositories",
         "suggestion_new_issue_organizations",
         "suggestion_ignore",
+        "suggestion_suppress_decided_reviews",
         "suggestion_limit",
     }
 

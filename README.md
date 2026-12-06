@@ -114,6 +114,15 @@ results do not use up the search budget.
 Each item carries a `mapping_key` (the lowercased `owner/repo`); the project an
 item starts in comes from the mapping you set in AoE's suggestion mappings, not
 from this plugin.
+`suggestion_suppress_decided_reviews` (off by default) drops a
+`review_requested` item when reviewing it would be redundant: GitHub already
+reports the pull request as approved (`reviewDecision`), a reviewer's current
+verdict on the head commit is changes-requested, or your own last review is on
+the head commit. Verdicts are read from the complete review history, so one left
+on an older commit does not count, and a dismissed review covers nothing. A pull
+request that is merely conflict-free or green is still suggested, because
+neither means anyone reviewed it, and `re_review`, your own follow-ups, are
+never suppressed.
 `suggestion_limit` caps the published snapshot (1-500) after a complete fetch.
 Each item's `source_ref` is a short reference such as `acme/widgets#123`, which
 AoE shows on suggestion rows when its "Show source reference" setting is on.

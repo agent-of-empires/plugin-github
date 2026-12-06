@@ -169,6 +169,7 @@ query($query: String!, $after: String) {{
     nodes {{
       ... on PullRequest {{
         {_PR_FIELDS}
+        reviewDecision
         commits(last: 1) {{ nodes {{ commit {{ oid }} }} }}
       }}
     }}
@@ -412,6 +413,10 @@ def _search_scoped(
     return list(unique.values())
 
 
+class IncompleteReviewHistoryError(RuntimeError):
+    """A PR carries more review pages than ``MAX_PAGES``, so its verdict cannot be established."""
+
+
 def _complete_review_history(client: GitHubClient, pull_request: dict[str, Any]) -> dict[str, Any]:
     """The PR with every review (GitHub returns them oldest first); raise on a partial history."""
     review_connection = pull_request.get("reviews")
@@ -425,7 +430,7 @@ def _complete_review_history(client: GitHubClient, pull_request: dict[str, Any])
     pages = 1
     while page_info["hasNextPage"]:
         if pages >= MAX_PAGES:
-            raise RuntimeError("GitHub review history exceeded the complete pagination limit")
+            raise IncompleteReviewHistoryError("GitHub review history exceeded the complete pagination limit")
         cursor = page_info.get("endCursor")
         if not isinstance(pull_request_id, str) or not isinstance(cursor, str):
             raise TypeError("GitHub returned an invalid pull request review history cursor")
@@ -552,6 +557,70 @@ def _my_last_review(pr: dict[str, Any], login: str) -> dict[str, Any] | None:
         and review.get("state") in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"}
     ]
     return mine[-1] if mine else None
+
+
+def _changes_requested_on_head(pr: dict[str, Any]) -> bool:
+    """Whether a reviewer's current changes-requested verdict provably concerns the head commit.
+
+    Stricter than ``_changes_requested_by``: a verdict whose commit is missing, or whose head
+    is unknown, cannot show that the head itself is decided, so it does not count here. The
+    suppression hides a review request, and an unproven verdict must never do that.
+    """
+    head_oid = _head_commit(pr).get("oid")
+    if not isinstance(head_oid, str) or not head_oid:
+        return False
+    return any(
+        (review.get("commit") or {}).get("oid") == head_oid
+        for review in _latest_verdicts(pr).values()
+        if review.get("state") == "CHANGES_REQUESTED"
+    )
+
+
+def _reviewed_head_myself(pr: dict[str, Any], login: str) -> bool:
+    """Whether the viewer's own last review already covers the head commit.
+
+    A formal request then asks for a review the head has already had from them. A dismissed
+    review covers nothing, so it never counts as having reviewed the head.
+    """
+    head_oid = _head_commit(pr).get("oid")
+    reviewed = _my_last_review(pr, login)
+    if not isinstance(head_oid, str) or not head_oid or reviewed is None:
+        return False
+    if reviewed.get("state") == "DISMISSED":
+        return False
+    return (reviewed.get("commit") or {}).get("oid") == head_oid
+
+
+def _merge_already_unblocked(pr: dict[str, Any]) -> bool:
+    """GitHub's PR-level verdict: an approval already unblocks the merge.
+
+    ``reviewDecision`` describes the pull request as it stands now, so it settles the
+    question without reading the review history at all. A clean merge state does not count:
+    on a repository without required reviews, a green unreviewed PR is clean too.
+    """
+    return pr.get("reviewDecision") == "APPROVED"
+
+
+def _review_already_decided(client: GitHubClient, pr: dict[str, Any], login: str) -> bool:
+    """Whether reviewing this PR would be redundant: an approval already unblocks the merge,
+    someone already asked for changes on the head commit, or the viewer's own last review is
+    on the head commit.
+
+    The PR-level answer is read first, so only a pull request that still needs a decision
+    pays for the complete review history; a verdict left on an older commit does not count,
+    because only a verdict on the head commit proves the head is decided. A history too long
+    to finish proves nothing either, and failing the whole refresh over an opt-in suppression
+    would take every other suggestion with it, so the request is kept.
+    """
+    if _merge_already_unblocked(pr):
+        return True
+    try:
+        complete = _complete_review_history(client, pr)
+    except IncompleteReviewHistoryError:
+        return False
+    if _reviewed_head_myself(complete, login):
+        return True
+    return _changes_requested_on_head(complete)
 
 
 def _unresolved_threads_awaiting(pr: dict[str, Any]) -> int:
@@ -729,6 +798,19 @@ def _item(  # noqa: PLR0913 - one call site per criterion, keyword-only
     return item
 
 
+class _ViewerLogin:
+    """The viewer's login, resolved at most once per discovery: it costs a query."""
+
+    def __init__(self, client: GitHubClient) -> None:
+        self._client = client
+        self._login = ""
+
+    def __call__(self) -> str:
+        if not self._login:
+            self._login = _viewer_login(self._client)
+        return self._login
+
+
 def _viewer_login(client: GitHubClient) -> str:
     login = _login(_data(client.post_graphql(_VIEWER_QUERY, {})).get("viewer"))
     if not login:
@@ -767,14 +849,22 @@ def _re_review_reason(*, dismissed: bool, pushed: bool) -> str:
 
 
 def _review_side(
-    client: GitHubClient, enabled: set[str], terms: list[str], excludes: tuple[str, ...] = ()
+    client: GitHubClient,
+    enabled: set[str],
+    terms: list[str],
+    excludes: tuple[str, ...] = (),
+    *,
+    suppress_decided_reviews: bool = False,
 ) -> list[dict[str, Any]]:
     """``review_requested`` and ``re_review``; a formal request wins over a re-review."""
     items: dict[str, dict[str, Any]] = {}
+    viewer = _ViewerLogin(client)
     if "review_requested" in enabled:
         for pr in _search_scoped(client, _REVIEW_PR_QUERY, "is:open is:pr review-requested:@me", terms, excludes):
             identity = _identity(pr)
             if identity is None:
+                continue
+            if suppress_decided_reviews and _review_already_decided(client, pr, viewer()):
                 continue
             repo, number = identity
             title = str(pr.get("title") or f"{repo}#{number}")
@@ -792,7 +882,7 @@ def _review_side(
                 prompt=_prompt_for("review_requested", f"https://github.com/{repo}/pull/{number}"),
             )
     if "re_review" in enabled:
-        login = _viewer_login(client)
+        login = viewer()
         query = "is:open is:pr reviewed-by:@me -author:@me -review-requested:@me"
         for pr in _search_scoped(client, _REVIEW_PR_QUERY, query, terms, excludes):
             identity = _identity(pr)
@@ -1058,13 +1148,14 @@ def _discover(  # noqa: PLR0913 - keyword-only scope plumbing
     ignored: set[str] | None = None,
     new_repos: set[str] | None = None,
     new_orgs: set[str] | None = None,
+    suppress_decided_reviews: bool = False,
 ) -> list[dict[str, Any]]:
     """Every enabled criterion's items. ``repos``/``orgs`` scope the personal
     criteria; ``new_repos``/``new_orgs`` scope ``new_issues`` alone."""
     terms = _scope_terms(repos, orgs)
     excludes = _exclusion_terms(ignored or set())
     items = _authored(client, enabled, terms, excludes)
-    items += _review_side(client, enabled, terms, excludes)
+    items += _review_side(client, enabled, terms, excludes, suppress_decided_reviews=suppress_decided_reviews)
     if "mentioned" in enabled:
         try:
             items += _mentions(client, repos, orgs, ignored)
@@ -1148,12 +1239,16 @@ def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
     env: TokenEnvironment | None = None,
     new_repos_raw: Any = None,
     new_orgs_raw: Any = None,
+    suppress_decided_reviews_raw: Any = None,
 ) -> list[dict[str, Any]]:
     """Fetch the enabled criteria only, ranked in provider order, deduplicated by source.
 
     ``new_repos_raw``/``new_orgs_raw`` scope ``new_issues`` on their own, so narrowing
     it never hides a review request or a mention elsewhere; unset they fall back to
-    the general ``repos_raw``/``orgs_raw`` pair. ``project_repos`` holds the
+    the general ``repos_raw``/``orgs_raw`` pair. ``suppress_decided_reviews_raw``
+    (off unless the boolean is set) hides a review request that is already decided: a
+    reviewer's changes-requested verdict on the head commit, or a pull request GitHub
+    reports as approved. ``project_repos`` holds the
     ``owner/repo`` of the registered projects (from the host's project list);
     ``new_issues`` searches them when neither allowlist is configured.
     Each item's state is revalidated before it is published, so nothing already merged
@@ -1188,6 +1283,7 @@ def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
                 ignored=ignored,
                 new_repos=new_repos,
                 new_orgs=new_orgs,
+                suppress_decided_reviews=suppress_decided_reviews_raw is True,
             )
             # Ranked and cut first, so the revalidation spend is bounded by the published set.
             kept = _drop_not_open(

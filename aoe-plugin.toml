@@ -211,6 +211,14 @@ default = true
 advanced = true
 
 [[settings]]
+key = "suggestion_suppress_decided_reviews"
+label = "Skip covered review requests"
+description = "Hide a review request that is already covered: a reviewer requested changes on the head commit, the pull request is already approved, or your own last review is on the head commit. Off by default, so every requested review is suggested."
+type = "boolean"
+default = false
+advanced = true
+
+[[settings]]
 key = "suggestion_limit"
 label = "Keep up to"
 description = "Suggestions from GitHub at a time."
