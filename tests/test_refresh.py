@@ -4275,6 +4275,61 @@ def test_a_failed_link_lookup_keeps_the_session_stale(tmp_path):
     assert "freshness" not in snap["sessions"][0]
 
 
+def test_a_detached_checkout_can_still_resolve_its_link(tmp_path):
+    """A detached checkout has a repository but no branch key, so it contributes no
+    branch destination; the link is resolved by the repository it names."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r")
+    _git(ws / "r", "checkout", "--detach", "HEAD")
+    sessions = [{"id": "s1", "project_path": str(ws), "suggestion": _linked()}]
+    snap = refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(_gql_node(number=42), []))
+    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [42]
+
+
+def test_a_link_without_a_token_claims_no_freshness(tmp_path):
+    """Without a token the link cannot be looked up at all, so the Session must not
+    read as current on the PR it was started for."""
+    snap = refresh.build_snapshot(_suggested_session(tmp_path, _linked()), env=_NoToken(), transport=_transport([]))
+    assert snap["sessions"][0]["repos"][0]["pulls"] == []
+    assert "freshness" not in snap["sessions"][0]
+
+
+def test_a_pr_named_checkout_keeps_its_own_verdict_beside_its_link(tmp_path):
+    """The same `pr-42` checkout and #42 link collapse to one fingerprint key, so
+    both results must still count: a failed checkout lookup cannot be hidden by a
+    link that answered, nor the other way around."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r", branch="pr-42")
+    sessions = [{"id": "s1", "project_path": str(ws), "suggestion": _linked()}]
+    fork = _gql_node(number=42)
+    fork["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    snap = refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(fork, [], rest_status=500))
+    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [42]
+    assert "freshness" not in snap["sessions"][0]
+
+
+def test_two_sessions_linked_to_one_pull_query_it_once(tmp_path):
+    """One refresh resolves each distinct link once, however many Sessions name it.
+
+    The shared outcome is the *empty* one here: a forced refresh bypasses the
+    numbered cache, so nothing but the per-refresh reuse stops the second Session
+    from paying for the same answer again.
+    """
+    sessions = []
+    for name in ("one", "two"):
+        ws = tmp_path / name
+        ws.mkdir()
+        _make_repo(ws / "r")
+        sessions.append({"id": name, "project_path": str(ws), "suggestion": _linked()})
+        requests = []
+    snap = refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(None, requests), force=True)
+    assert len(_detail_requests(requests)) == 1
+    for session in snap["sessions"]:
+        assert session["repos"][0]["pulls"] == []
+
+
 def test_plain_branch_never_queries_by_number(tmp_path):
     """Only a `pr-<n>` name triggers the fallback; a normal branch spends nothing."""
     requests = []

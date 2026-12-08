@@ -2217,6 +2217,12 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
     by_host: dict[str, list[CheckoutKey]] = defaultdict(list)
     for key in sorted(destinations):
         by_host[key[0]].append(key)
+    # A link names its PR by number, so its host needs a group even when this tick
+    # has no branch-keyed destination there: a Session whose only checkout is
+    # detached (or otherwise branchless) still has a repository to enrich.
+    for key in suggested:
+        if key[0] in trusted:
+            by_host.setdefault(key[0], [])
     if not by_host:
         return results, linked, present
 
@@ -2240,6 +2246,10 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
                         zip(ordered, pool.map(lambda key: _fetch_one_basic(client, key), ordered), strict=True)
                     )
             results_by_checkout = _checkout_results(by_checkout, fetched)
+            # One lookup per distinct link, not per Session: several Sessions may
+            # name the same PR, and a forced refresh would otherwise repeat the
+            # same (possibly failing) request for each of them.
+            link_keys = sorted({key for key in suggested if key[0] == host_name})
             linked_results: dict[CheckoutKey, dict[str, Any]] = {}
             if token is not None:
                 # A checkout named after its PR (``pr-<n>``) has no branch the
@@ -2252,12 +2262,17 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
                 # for it (and a fork-headed link answer cannot answer for one).
                 _add_numbered_pulls(
                     client,
-                    [key for key in suggested if key[0] == host_name],
+                    link_keys,
                     linked_results,
                     flags=flags,
                     force=force,
                     require_own_head=False,
                 )
+            else:
+                # Without a token a link cannot be looked up at all. That is an
+                # unanswered dependency, not a confirmed miss: recording it keeps
+                # the Session from reading as current on a PR nobody resolved.
+                linked_results = {key: _pulls_result([], fresh=False, stale=True) for key in link_keys}
         return host_name, token is not None, results_by_checkout, linked_results
 
     with ThreadPoolExecutor(max_workers=min(HOST_FETCH_WORKERS, len(by_host))) as pool:
@@ -2475,12 +2490,16 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
             # including when its lookup failed and displayed nothing.
             session_keys.append(linked)
         fingerprint = _session_fingerprint(session_keys)
-        freshness = _session_freshness(
-            session.get("id"),
-            fingerprint,
-            [(linked_fetched if key == linked else fetched).get(key, {}) for key in fingerprint],
-            refreshed_at,
-        )
+        # A fingerprint de-duplicates keys, so one key can stand for a checkout and
+        # for a link at once (a `pr-42` branch and a #42 link). Both verdicts have
+        # to count: the display merges them separately, so neither may hide the
+        # other's staleness behind a shared tuple value.
+        freshness_inputs: list[dict[str, Any]] = []
+        for key in fingerprint:
+            freshness_inputs.append(fetched.get(key, {}))
+            if key == linked:
+                freshness_inputs.append(linked_fetched.get(key, {}))
+        freshness = _session_freshness(session.get("id"), fingerprint, freshness_inputs, refreshed_at)
         out_session = {
             "session_id": session.get("id"),
             "title": session.get("title") or "",
