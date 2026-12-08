@@ -2484,6 +2484,9 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
                 entry["pulls"] = _display_pulls(result.get("pulls", []), settings)
                 entry["error"] = result.get("error")
             repos.append(entry)
+        # This Session's own checkouts, as opposed to a link that merely shares a
+        # key with some other Session's checkout.
+        own_keys = set(session_keys)
         linked = suggested.get(session.get("id"))
         if linked is not None and _merge_suggested_pull(repos, linked, linked_fetched, settings):
             # Displayed data, so the link belongs in the freshness fingerprint --
@@ -2493,10 +2496,13 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
         # A fingerprint de-duplicates keys, so one key can stand for a checkout and
         # for a link at once (a `pr-42` branch and a #42 link). Both verdicts have
         # to count: the display merges them separately, so neither may hide the
-        # other's staleness behind a shared tuple value.
+        # other's staleness behind a shared tuple value. A key this Session only
+        # links to counts the link's own verdict only -- the checkout result under
+        # that key belongs to whichever Session checks it out.
         freshness_inputs: list[dict[str, Any]] = []
         for key in fingerprint:
-            freshness_inputs.append(fetched.get(key, {}))
+            if key in own_keys:
+                freshness_inputs.append(fetched.get(key, {}))
             if key == linked:
                 freshness_inputs.append(linked_fetched.get(key, {}))
         freshness = _session_freshness(session.get("id"), fingerprint, freshness_inputs, refreshed_at)

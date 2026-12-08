@@ -3998,6 +3998,7 @@ def _numbered_transport(  # noqa: PLR0913 - one knob per failure a fixture needs
     threads_page=None,
     branch_nodes=None,
     by_number=None,
+    rest_status_by_head=None,
 ):
     """Token path for a ``pr-<n>`` checkout: no PR carries the local branch name,
     while the by-number detail query answers ``node`` (``None`` for no PR).
@@ -4033,8 +4034,10 @@ def _numbered_transport(  # noqa: PLR0913 - one knob per failure a fixture needs
         if request.url.path.endswith("/stacks"):
             return httpx.Response(200, json=[{"pull_requests": [{"number": n} for n in stack]}])
         if not _is_graphql(request):
-            if rest_status is not None:
-                return httpx.Response(rest_status, json={"message": "boom"})
+            head = (request.url.params.get("head") or "").split(":")[-1]
+            status = (rest_status_by_head or {}).get(head, rest_status)
+            if status is not None:
+                return httpx.Response(status, json={"message": "boom"})
             return httpx.Response(200, headers={"ETag": 'W/"v1"'}, json=[])
         if "$id: ID!" in json.loads(request.content.decode()).get("query", ""):
             return httpx.Response(200, json={"data": {"rateLimit": {"remaining": 5000}, **(threads_page or {})}})
@@ -4193,6 +4196,10 @@ def _repo(snapshot, session_id):
     return next(session["repos"][0] for session in snapshot["sessions"] if session["session_id"] == session_id)
 
 
+def _session(snapshot, session_id):
+    return next(session for session in snapshot["sessions"] if session["session_id"] == session_id)
+
+
 def test_a_suggestion_link_does_not_read_a_pr_named_checkouts_result(tmp_path):
     """`pr-42` as a local branch and o/r#42 named by a link are two identities
     spelled the same way: the checkout's own branch match must not stand in for
@@ -4308,6 +4315,23 @@ def test_a_pr_named_checkout_keeps_its_own_verdict_beside_its_link(tmp_path):
     snap = refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(fork, [], rest_status=500))
     assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [42]
     assert "freshness" not in snap["sessions"][0]
+
+
+def test_a_linked_session_does_not_inherit_another_sessions_checkout_failure(tmp_path):
+    """A link whose number happens to match another Session's `pr-42` checkout is
+    still only this Session's own dependency: that checkout's failure is not its
+    failure, and its own successful lookups still count."""
+    fork = _gql_node(number=42)
+    fork["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    snap = refresh.build_snapshot(
+        _two_repo_workspace(tmp_path, "pr-42"),
+        env=_Env(),
+        transport=_numbered_transport(fork, [], rest_status_by_head={"pr-42": 500}),
+    )
+    assert "freshness" not in _session(snap, "checkout")
+    linked = _session(snap, "linked")
+    assert linked["freshness"]["stale"] is False
+    assert [pull["number"] for pull in linked["repos"][0]["pulls"]] == [42]
 
 
 def test_two_sessions_linked_to_one_pull_query_it_once(tmp_path):
