@@ -2283,6 +2283,11 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
     return results, linked, present
 
 
+def _names_repository(key: CheckoutKey, host: Any, repo: Any) -> bool:
+    """Whether a session repository entry (``host``, ``owner/repo``) is the one ``key`` names."""
+    return host == key[0] and str(repo or "").lower() == f"{key[1]}/{key[2]}".lower()
+
+
 def _display_pulls(pulls: list[dict[str, Any]], settings: SnapshotSettings) -> list[dict[str, Any]]:
     """Pulls shaped the way the pane reads them, not the way they were cached.
 
@@ -2316,11 +2321,7 @@ def _merge_suggested_pull(
     nothing in it, and the caller has to keep counting it, or the Session would
     read as freshly refreshed while the pull it was started for never resolved.
     """
-    wanted = (key[0], f"{key[1]}/{key[2]}".lower())
-    entry = next(
-        (entry for entry in repos if (entry.get("host"), str(entry.get("repo") or "").lower()) == wanted),
-        None,
-    )
+    entry = next((entry for entry in repos if _names_repository(key, entry.get("host"), entry.get("repo"))), None)
     if entry is None:
         return False
     pulls = _display_pulls(fetched.get(key, {}).get("pulls") or [], settings)
@@ -2333,7 +2334,9 @@ def _merge_suggested_pull(
         merged: list[dict[str, Any]] = []
         for pull in entry["pulls"]:
             direct = linked_by_url.pop(pull.get("url"), None)
-            if direct is None:
+            if direct is None or not pull.get("stack_only"):
+                # An existing direct record stays: the checkout's own lookup shares
+                # its cache with no one, so its copy is the fresher one.
                 merged.append(pull)
                 continue
             stack = pull.get("stack")
@@ -2462,7 +2465,15 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
     per_session, ident, destinations = _resolve_checkouts(sessions, settings, trusted, force=force)
     # The pull request each suggestion-linked Session was started for, keyed by
     # Session id so it can be merged into that Session's own repo entries.
-    suggested = {session.get("id"): key for session in sessions if (key := _suggested_pull(session)) is not None}
+    suggested = {
+        session.get("id"): key
+        for session, checkouts in per_session
+        if (key := _suggested_pull(session)) is not None
+        # A link is only worth a lookup when the Session checks that repository
+        # out: another repository's PR cannot be shown on this row, so fetching it
+        # would spend a request (and a serial by-number wait) for nothing.
+        and any(_names_repository(key, *ident[(os.path.realpath(path), branch)][:2]) for path, branch in checkouts)
+    }
     fetched, linked_fetched, auth_present = _fetch_all(
         destinations,
         env,

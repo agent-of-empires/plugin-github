@@ -4195,7 +4195,8 @@ def test_a_suggestion_sessions_pull_reaches_the_session_list_glyphs(tmp_path):
 
 def test_a_link_to_another_repository_adds_no_pull(tmp_path):
     """The Session's own checkouts are all a linked PR may join; a pull in some
-    other repository is not this row's, so nothing is invented for it."""
+    other repository is not this row's, so nothing is invented for it -- and the
+    lookup it would need is never spent."""
     requests = []
     snap = refresh.build_snapshot(
         _suggested_session(tmp_path, _linked(source_url="https://github.com/other/r/pull/42")),
@@ -4203,6 +4204,25 @@ def test_a_link_to_another_repository_adds_no_pull(tmp_path):
         transport=_numbered_transport(_gql_node(number=42), requests),
     )
     assert snap["sessions"][0]["repos"][0]["pulls"] == []
+    assert _detail_requests(requests) == []
+
+
+def test_a_checkouts_own_record_beats_the_links_copy_of_the_same_pull(tmp_path):
+    """The link has its own cache, so its copy of a PR can be older than the one the
+    checkout's branch lookup just refreshed; the row keeps the checkout's."""
+    by_branch = _gql_node(number=42)
+    by_branch["title"] = "from-branch"
+    by_link = _gql_node(number=42)
+    by_link["title"] = "from-link"
+    by_link["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    snap = refresh.build_snapshot(
+        _suggested_session(tmp_path, _linked()),
+        env=_Env(),
+        transport=_numbered_transport(None, [], branch_nodes={"feature": [by_branch]}, by_number={42: by_link}),
+    )
+    pulls = snap["sessions"][0]["repos"][0]["pulls"]
+    assert [pull["number"] for pull in pulls] == [42]
+    assert pulls[0]["title"] == "from-branch"
 
 
 def _two_repo_workspace(tmp_path, first_branch):
