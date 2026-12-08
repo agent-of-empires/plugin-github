@@ -3986,6 +3986,38 @@ def test_ghes_forks_keep_host_destination_and_head_identity(tmp_path, monkeypatc
     assert all("forbidden" not in r.content.decode() for r in requests if r.method == "POST")
 
 
+def _numbered_detail(  # noqa: PLR0913 - the staged failures a caller may combine
+    request, *, node, detail_status=None, detail_body=None, remaining=5000, by_number=None
+):
+    """The by-number detail answer, or the failure the fixture staged for it."""
+    if detail_status is not None:
+        return httpx.Response(detail_status, json={"message": "boom"})
+    if detail_body is not None:
+        return httpx.Response(200, json=detail_body)
+    answer = node if by_number is None else by_number.get(_detail_number(request))
+    return httpx.Response(
+        200,
+        json={
+            "data": {
+                "rateLimit": {"cost": 1, "remaining": remaining, "resetAt": "x"},
+                "repository": {"pullRequest": answer},
+            }
+        },
+    )
+
+
+def _numbered_rest(request, *, rest_status=None, rest_status_by_head=None, rest_pulls=None):
+    """The REST side: a staged failure, a pull detail answer, or an empty branch probe."""
+    head = (request.url.params.get("head") or "").split(":")[-1]
+    status = (rest_status_by_head or {}).get(head, rest_status)
+    if status is not None:
+        return httpx.Response(status, json={"message": "boom"})
+    tail = request.url.path.rsplit("/", 1)[-1]
+    if rest_pulls is not None and tail.isdigit() and int(tail) in rest_pulls:
+        return httpx.Response(200, json=rest_pulls[int(tail)])
+    return httpx.Response(200, headers={"ETag": 'W/"v1"'}, json=[])
+
+
 def _numbered_transport(  # noqa: PLR0913 - one knob per failure a fixture needs to stage
     node,
     requests,
@@ -3999,6 +4031,7 @@ def _numbered_transport(  # noqa: PLR0913 - one knob per failure a fixture needs
     branch_nodes=None,
     by_number=None,
     rest_status_by_head=None,
+    rest_pulls=None,
 ):
     """Token path for a ``pr-<n>`` checkout: no PR carries the local branch name,
     while the by-number detail query answers ``node`` (``None`` for no PR).
@@ -4013,20 +4046,18 @@ def _numbered_transport(  # noqa: PLR0913 - one knob per failure a fixture needs
     """
 
     def detail(request):
-        """The by-number answer, or the failure this fixture staged for it."""
-        if detail_status is not None:
-            return httpx.Response(detail_status, json={"message": "boom"})
-        if detail_body is not None:
-            return httpx.Response(200, json=detail_body)
-        answer = node if by_number is None else by_number.get(_detail_number(request))
-        return httpx.Response(
-            200,
-            json={
-                "data": {
-                    "rateLimit": {"cost": 1, "remaining": remaining, "resetAt": "x"},
-                    "repository": {"pullRequest": answer},
-                }
-            },
+        return _numbered_detail(
+            request,
+            node=node,
+            detail_status=detail_status,
+            detail_body=detail_body,
+            remaining=remaining,
+            by_number=by_number,
+        )
+
+    def rest(request):
+        return _numbered_rest(
+            request, rest_status=rest_status, rest_status_by_head=rest_status_by_head, rest_pulls=rest_pulls
         )
 
     def handler(request):
@@ -4034,11 +4065,7 @@ def _numbered_transport(  # noqa: PLR0913 - one knob per failure a fixture needs
         if request.url.path.endswith("/stacks"):
             return httpx.Response(200, json=[{"pull_requests": [{"number": n} for n in stack]}])
         if not _is_graphql(request):
-            head = (request.url.params.get("head") or "").split(":")[-1]
-            status = (rest_status_by_head or {}).get(head, rest_status)
-            if status is not None:
-                return httpx.Response(status, json={"message": "boom"})
-            return httpx.Response(200, headers={"ETag": 'W/"v1"'}, json=[])
+            return rest(request)
         if "$id: ID!" in json.loads(request.content.decode()).get("query", ""):
             return httpx.Response(200, json={"data": {"rateLimit": {"remaining": 5000}, **(threads_page or {})}})
         if _graphql_kind(request) == "detail":
@@ -4280,6 +4307,35 @@ def test_a_failed_link_lookup_keeps_the_session_stale(tmp_path):
     )
     assert snap["sessions"][0]["repos"][0]["pulls"] == []
     assert "freshness" not in snap["sessions"][0]
+
+
+def test_a_pr_that_is_a_stack_member_shows_directly_once_it_is_linked(tmp_path):
+    """The link names a PR the checkout's stack already carries as a pointer; the
+    direct record must replace it, or the row shows the PR it was started for as
+    nothing at all (`stack_only` records are not row pulls)."""
+    stack_head = _gql_node(number=99)
+    stack_head["headRefName"] = "pr-99"
+    linked_pull = _gql_node(number=42)
+    linked_pull["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r", branch="pr-99")
+    sessions = [{"id": "s1", "project_path": str(ws), "suggestion": _linked()}]
+    snap = refresh.build_snapshot(
+        sessions,
+        env=_Env(),
+        transport=_numbered_transport(
+            None,
+            [],
+            stack=(99, 42),
+            by_number={99: stack_head, 42: linked_pull},
+            rest_pulls={99: _pull(99), 42: _pull(42)},
+        ),
+    )
+    pulls = {pull["number"]: pull for pull in snap["sessions"][0]["repos"][0]["pulls"]}
+    assert set(pulls) == {99, 42}
+    assert pulls[42].get("stack_only") is not True
+    assert pulls[42]["stack"]
 
 
 def test_a_detached_checkout_can_still_resolve_its_link(tmp_path):

@@ -2325,8 +2325,21 @@ def _merge_suggested_pull(
         return False
     pulls = _display_pulls(fetched.get(key, {}).get("pulls") or [], settings)
     if pulls:
-        known = {pull.get("url") for pull in entry["pulls"]}
-        entry["pulls"] = list(entry["pulls"]) + [pull for pull in pulls if pull.get("url") not in known]
+        # The same PR may already be in the entry as a check-out's stack member.
+        # That record is a pointer (`stack_only`), which the row skips; the link
+        # names the PR directly, so its record replaces the pointer and keeps the
+        # stack the member came with.
+        linked_by_url = {pull.get("url"): pull for pull in pulls if pull.get("url")}
+        merged: list[dict[str, Any]] = []
+        for pull in entry["pulls"]:
+            direct = linked_by_url.pop(pull.get("url"), None)
+            if direct is None:
+                merged.append(pull)
+                continue
+            stack = pull.get("stack")
+            merged.append({**direct, "stack": stack} if stack else direct)
+        merged.extend(linked_by_url.values())
+        entry["pulls"] = merged
     return True
 
 
