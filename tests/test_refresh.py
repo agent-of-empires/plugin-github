@@ -4207,6 +4207,58 @@ def test_a_link_to_another_repository_adds_no_pull(tmp_path):
     assert _detail_requests(requests) == []
 
 
+def test_a_link_to_the_upstream_repository_joins_a_fork_checkout(tmp_path, monkeypatch):
+    """A workspace whose origin is a fork still covers its configured upstream (an
+    ordinary upstream lookup searches it), so the upstream PR it was started for
+    belongs on that row."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r", remote="https://github.com/me/fork.git")
+    _git(ws / "r", "remote", "add", "upstream", "https://github.com/o/r.git")
+    # Undo the autouse origin-only patch: this test is about a configured upstream.
+    monkeypatch.undo()
+    sessions = [{"id": "s1", "project_path": str(ws), "suggestion": _linked()}]
+    linked_pull = _gql_node(number=42)
+    linked_pull["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    snap = refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(linked_pull, []))
+    repo = snap["sessions"][0]["repos"][0]
+    assert repo["repo"] == "me/fork"
+    assert [pull["number"] for pull in repo["pulls"]] == [42]
+
+
+def test_a_stale_checkout_copy_yields_to_the_links_fresh_one(tmp_path):
+    """The two lookups cache independently: when the checkout can only serve its
+    cached copy and the link answered afresh, the row shows the fresh answer."""
+    by_branch = _gql_node(number=42)
+    by_branch["title"] = "from-branch"
+    by_link = _gql_node(number=42)
+    by_link["title"] = "from-link"
+    by_link["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    sessions = _suggested_session(tmp_path, _linked())
+    refresh.build_snapshot(
+        sessions,
+        env=_Env(),
+        transport=_numbered_transport(None, [], branch_nodes={"feature": [by_branch]}, by_number={42: by_link}),
+    )
+
+    snap = refresh.build_snapshot(
+        sessions,
+        env=_Env(),
+        transport=_numbered_transport(
+            None,
+            [],
+            branch_nodes={"feature": [by_branch]},
+            by_number={42: by_link},
+            rest_status_by_head={"feature": 500},
+        ),
+        force=True,
+    )
+
+    pulls = snap["sessions"][0]["repos"][0]["pulls"]
+    assert [pull["number"] for pull in pulls] == [42]
+    assert pulls[0]["title"] == "from-link"
+
+
 def test_a_checkouts_own_record_beats_the_links_copy_of_the_same_pull(tmp_path):
     """The link has its own cache, so its copy of a PR can be older than the one the
     checkout's branch lookup just refreshed; the row keeps the checkout's."""
@@ -4311,7 +4363,10 @@ def test_a_linked_pull_only_joins_an_entry_on_its_own_host():
     entry = {"host": "a.corp", "repo": "o/r", "pulls": []}
     key = ("github.com", "o", "r", "pr-42")
     merged = refresh._merge_suggested_pull(
-        [entry], key, {key: {"pulls": [_pull(42, owner="them")]}}, refresh.DEFAULT_SNAPSHOT_SETTINGS
+        [(entry, {("a.corp", "o/r")}, False)],
+        key,
+        {key: {"pulls": [_pull(42, owner="them")]}},
+        refresh.DEFAULT_SNAPSHOT_SETTINGS,
     )
     assert merged is False
     assert entry["pulls"] == []

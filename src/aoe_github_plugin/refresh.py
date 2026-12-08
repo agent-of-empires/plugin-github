@@ -2283,9 +2283,31 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
     return results, linked, present
 
 
-def _names_repository(key: CheckoutKey, host: Any, repo: Any) -> bool:
-    """Whether a session repository entry (``host``, ``owner/repo``) is the one ``key`` names."""
-    return host == key[0] and str(repo or "").lower() == f"{key[1]}/{key[2]}".lower()
+def _repository_identity(key: CheckoutKey) -> tuple[str, str]:
+    """A link key as the ``(host, owner/repo)`` identity a repository entry carries."""
+    return key[0], f"{key[1]}/{key[2]}".lower()
+
+
+def _session_repositories(
+    ident: dict[tuple[str, str | None], tuple[str | None, str | None, CheckoutKey | None]],
+    destinations: dict[CheckoutKey, list[tuple[str, str]]],
+    checkouts: list[tuple[str, str | None]],
+) -> list[set[tuple[str, str]]]:
+    """The repositories each of a Session's checkouts covers, origin plus remotes.
+
+    One set per checkout, in order: an ordinary upstream lookup already searches a
+    checkout's configured remotes, so a pull request in the upstream is this row's
+    pull request even when the origin is a fork of it. Identities are
+    ``(host, owner/repo)``, so a link can only ever join its own host's entry.
+    """
+    covered: list[set[tuple[str, str]]] = []
+    for checkout, branch in checkouts:
+        host_name, repo_str, key = ident[(os.path.realpath(checkout), branch)]
+        identities = {(host_name or "", str(repo_str).lower())} if repo_str else set()
+        if key is not None:
+            identities |= {(host_name or "", f"{owner}/{repo}".lower()) for owner, repo in destinations.get(key, [])}
+        covered.append(identities)
+    return covered
 
 
 def _display_pulls(pulls: list[dict[str, Any]], settings: SnapshotSettings) -> list[dict[str, Any]]:
@@ -2303,44 +2325,51 @@ def _display_pulls(pulls: list[dict[str, Any]], settings: SnapshotSettings) -> l
 
 
 def _merge_suggested_pull(
-    repos: list[dict[str, Any]],
+    rows: list[tuple[dict[str, Any], set[tuple[str, str]], bool]],
     key: CheckoutKey,
     fetched: dict[CheckoutKey, dict[str, Any]],
     settings: SnapshotSettings,
 ) -> bool:
     """Add the pull a suggestion-linked Session was started for to its repo entry.
 
-    Only a repository the Session already checks out is enriched: the plugin does
-    not invent a checkout, and a pull request in some other repository has nothing
-    to say about this row. The host is part of that identity, so a public link
-    never lands on an enterprise entry that happens to name the same
-    ``owner/repo``.
+    ``rows`` pairs each repo entry with the identities it covers (origin and
+    configured remotes, see ``_session_repositories``) and whether its checkout
+    lookup served a cached answer. Only a repository the Session already covers is
+    enriched: the plugin does not invent a checkout, and a pull request in some
+    other repository has nothing to say about this row. The host is part of that
+    identity, so a public link never lands on an enterprise entry that happens to
+    name the same ``owner/repo``.
 
     Returns whether the link applies to this Session, which is not the same as
     whether it had a pull to show: a failed lookup is an applicable answer with
     nothing in it, and the caller has to keep counting it, or the Session would
     read as freshly refreshed while the pull it was started for never resolved.
     """
-    entry = next((entry for entry in repos if _names_repository(key, entry.get("host"), entry.get("repo"))), None)
-    if entry is None:
+    wanted = _repository_identity(key)
+    row = next((row for row in rows if wanted in row[1]), None)
+    if row is None:
         return False
-    pulls = _display_pulls(fetched.get(key, {}).get("pulls") or [], settings)
+    entry, _identities, stale = row
+    result = fetched.get(key) or {}
+    pulls = _display_pulls(result.get("pulls") or [], settings)
     if pulls:
-        # The same PR may already be in the entry as a check-out's stack member.
-        # That record is a pointer (`stack_only`), which the row skips; the link
-        # names the PR directly, so its record replaces the pointer and keeps the
-        # stack the member came with.
+        # The same PR may already be here, as a stack member of another pull (a
+        # pointer the row skips) or as its own checkout's record. Which copy to
+        # keep is decided by freshness: the link has its own cache, so either side
+        # can be the one that answered most recently.
         linked_by_url = {pull.get("url"): pull for pull in pulls if pull.get("url")}
+        linked_stale = bool(result.get("_stale"))
         merged: list[dict[str, Any]] = []
         for pull in entry["pulls"]:
             direct = linked_by_url.pop(pull.get("url"), None)
-            if direct is None or not pull.get("stack_only"):
-                # An existing direct record stays: the checkout's own lookup shares
-                # its cache with no one, so its copy is the fresher one.
+            if direct is None:
                 merged.append(pull)
                 continue
-            stack = pull.get("stack")
-            merged.append({**direct, "stack": stack} if stack else direct)
+            if pull.get("stack_only") or (stale and not linked_stale):
+                stack = pull.get("stack")
+                merged.append({**direct, "stack": stack} if stack else direct)
+            else:
+                merged.append(pull)
         merged.extend(linked_by_url.values())
         entry["pulls"] = merged
     return True
@@ -2432,6 +2461,28 @@ def _resolve_checkouts(
     return per_session, ident, destinations
 
 
+def _suggested_pulls(
+    per_session: list[tuple[dict[str, Any], list[tuple[str, str | None]]]],
+    ident: dict[tuple[str, str | None], tuple[str | None, str | None, CheckoutKey | None]],
+    destinations: dict[CheckoutKey, list[tuple[str, str]]],
+) -> dict[Any, CheckoutKey]:
+    """The pull each suggestion-linked Session was started for, keyed by Session id.
+
+    A link is only worth a lookup when the Session covers that repository (its
+    origin or a configured remote): another repository's PR cannot be shown on
+    that row, so fetching it would spend a request for nothing.
+    """
+    suggested: dict[Any, CheckoutKey] = {}
+    for session, checkouts in per_session:
+        key = _suggested_pull(session)
+        if key is None:
+            continue
+        named = _repository_identity(key)
+        if any(named in covered for covered in _session_repositories(ident, destinations, checkouts)):
+            suggested[session.get("id")] = key
+    return suggested
+
+
 def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and settings seams
     sessions: list[dict[str, Any]],
     env: TokenEnvironment | None = None,
@@ -2465,15 +2516,7 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
     per_session, ident, destinations = _resolve_checkouts(sessions, settings, trusted, force=force)
     # The pull request each suggestion-linked Session was started for, keyed by
     # Session id so it can be merged into that Session's own repo entries.
-    suggested = {
-        session.get("id"): key
-        for session, checkouts in per_session
-        if (key := _suggested_pull(session)) is not None
-        # A link is only worth a lookup when the Session checks that repository
-        # out: another repository's PR cannot be shown on this row, so fetching it
-        # would spend a request (and a serial by-number wait) for nothing.
-        and any(_names_repository(key, *ident[(os.path.realpath(path), branch)][:2]) for path, branch in checkouts)
-    }
+    suggested = _suggested_pulls(per_session, ident, destinations)
     fetched, linked_fetched, auth_present = _fetch_all(
         destinations,
         env,
@@ -2490,8 +2533,10 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
     out_sessions: list[dict[str, Any]] = []
     for session, checkouts in per_session:
         repos: list[dict[str, Any]] = []
+        rows: list[tuple[dict[str, Any], set[tuple[str, str]], bool]] = []
+        covered = _session_repositories(ident, destinations, checkouts)
         session_keys: list[CheckoutKey] = []
-        for checkout, branch in checkouts:
+        for position, (checkout, branch) in enumerate(checkouts):
             host_name, repo_str, key = ident[(os.path.realpath(checkout), branch)]
             entry: dict[str, Any] = {
                 "path": checkout,
@@ -2502,17 +2547,20 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
                 "pulls": [],
                 "error": None,
             }
+            stale = False
             if key is not None:
                 session_keys.append(key)
                 result = fetched.get(key, {})
                 entry["pulls"] = _display_pulls(result.get("pulls", []), settings)
                 entry["error"] = result.get("error")
+                stale = bool(result.get("_stale"))
             repos.append(entry)
+            rows.append((entry, covered[position], stale))
         # This Session's own checkouts, as opposed to a link that merely shares a
         # key with some other Session's checkout.
         own_keys = set(session_keys)
         linked = suggested.get(session.get("id"))
-        if linked is not None and _merge_suggested_pull(repos, linked, linked_fetched, settings):
+        if linked is not None and _merge_suggested_pull(rows, linked, linked_fetched, settings):
             # Displayed data, so the link belongs in the freshness fingerprint --
             # including when its lookup failed and displayed nothing.
             session_keys.append(linked)
