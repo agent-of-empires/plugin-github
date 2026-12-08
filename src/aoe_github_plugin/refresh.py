@@ -2195,27 +2195,34 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
     flags: _NormalizeFlags = DEFAULT_NORMALIZE_FLAGS,
     trusted: dict[str, GitHubHost],
     suggested: tuple[CheckoutKey, ...] = (),
-) -> tuple[dict[CheckoutKey, dict[str, Any]], dict[str, bool]]:
+) -> tuple[dict[CheckoutKey, dict[str, Any]], dict[CheckoutKey, dict[str, Any]], dict[str, bool]]:
     """Fetch origin and upstream candidates, preserving per-host authentication.
     is ``key -> {"pulls": [...]}`` or ``key -> {"error": {...}}``. With a token,
     keys go through the REST-conditional-gated rich path and same-repo branches
     that need GraphQL share one batched query (``_fetch_rich``); without one we
     keep the basic REST open-PR path and report ``token_present_by_host[host]=False`` so the UI
-    can show the "token needed" banner. ``force`` (a manual refresh) bypasses the
+    can show the "token needed" banner. Results of the ``suggested`` link lookups
+    come back in their own map, never mixed into ``results``: a link key is
+    spelled like a ``pr-<n>`` checkout key, but it is a different identity with a
+    different ownership rule, and sharing one entry would let either answer stand
+    in for the other. ``force`` (a manual refresh) bypasses the
     staleness gate on the token path. REST probes fan out on a small bounded
     pool (#70); a separate bounded pool fetches independent host groups
     concurrently. GraphQL stays serialized within each host to respect its
     secondary limits. Results are collected in sorted host order;
     none of this touches stdin or host RPCs."""
     results: dict[CheckoutKey, dict[str, Any]] = {}
+    linked: dict[CheckoutKey, dict[str, Any]] = {}
     present: dict[str, bool] = {}
     by_host: dict[str, list[CheckoutKey]] = defaultdict(list)
     for key in sorted(destinations):
         by_host[key[0]].append(key)
     if not by_host:
-        return results, present
+        return results, linked, present
 
-    def fetch_host(item: tuple[str, list[CheckoutKey]]) -> tuple[str, bool, dict[CheckoutKey, dict[str, Any]]]:
+    def fetch_host(
+        item: tuple[str, list[CheckoutKey]],
+    ) -> tuple[str, bool, dict[CheckoutKey, dict[str, Any]], dict[CheckoutKey, dict[str, Any]]]:
         host_name, checkouts = item
         token = _resolve_optional_token(env, trusted[host_name])
         by_checkout: dict[CheckoutKey, list[RepoKey]] = {}
@@ -2233,52 +2240,79 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
                         zip(ordered, pool.map(lambda key: _fetch_one_basic(client, key), ordered), strict=True)
                     )
             results_by_checkout = _checkout_results(by_checkout, fetched)
+            linked_results: dict[CheckoutKey, dict[str, Any]] = {}
             if token is not None:
                 # A checkout named after its PR (``pr-<n>``) has no branch the
                 # branch-keyed lookups above can match; resolve its number here,
                 # while this host's client is still open.
                 _add_numbered_pulls(client, checkouts, results_by_checkout, flags=flags, force=force)
                 # Suggestions are published with a token, so a Session linked to one
-                # is resolved here too, by the number its link names.
+                # is resolved here too, by the number its link names -- into its own
+                # map, so a checkout on a branch of that same spelling cannot answer
+                # for it (and a fork-headed link answer cannot answer for one).
                 _add_numbered_pulls(
                     client,
                     [key for key in suggested if key[0] == host_name],
-                    results_by_checkout,
+                    linked_results,
                     flags=flags,
                     force=force,
                     require_own_head=False,
                 )
-        return host_name, token is not None, results_by_checkout
+        return host_name, token is not None, results_by_checkout, linked_results
 
     with ThreadPoolExecutor(max_workers=min(HOST_FETCH_WORKERS, len(by_host))) as pool:
-        for host_name, has_token, out in pool.map(fetch_host, sorted(by_host.items())):
+        for host_name, has_token, out, links in pool.map(fetch_host, sorted(by_host.items())):
             present[host_name] = has_token
             results.update(out)
-    return results, present
+            linked.update(links)
+    return results, linked, present
+
+
+def _display_pulls(pulls: list[dict[str, Any]], settings: SnapshotSettings) -> list[dict[str, Any]]:
+    """Pulls shaped the way the pane reads them, not the way they were cached.
+
+    ``drop_ignored_commenters`` and ``approve_over_stale_block`` are display
+    verdicts computed from the raw record, so every path that puts a pull in
+    front of the user has to apply them: otherwise the same PR reads as
+    "commented" or "changes-pushed" only because of how it was discovered.
+    """
+    shown = [graphql.drop_ignored_commenters(pull, settings.ignored_commenters) for pull in pulls]
+    if settings.approved_overrides_stale_block:
+        shown = [graphql.approve_over_stale_block(pull) for pull in shown]
+    return shown
 
 
 def _merge_suggested_pull(
-    repos: list[dict[str, Any]], key: CheckoutKey, fetched: dict[CheckoutKey, dict[str, Any]]
+    repos: list[dict[str, Any]],
+    key: CheckoutKey,
+    fetched: dict[CheckoutKey, dict[str, Any]],
+    settings: SnapshotSettings,
 ) -> bool:
     """Add the pull a suggestion-linked Session was started for to its repo entry.
 
     Only a repository the Session already checks out is enriched: the plugin does
     not invent a checkout, and a pull request in some other repository has nothing
-    to say about this row. Returns whether a pull was merged, so the caller can
-    count the link in the Session's freshness fingerprint.
+    to say about this row. The host is part of that identity, so a public link
+    never lands on an enterprise entry that happens to name the same
+    ``owner/repo``.
+
+    Returns whether the link applies to this Session, which is not the same as
+    whether it had a pull to show: a failed lookup is an applicable answer with
+    nothing in it, and the caller has to keep counting it, or the Session would
+    read as freshly refreshed while the pull it was started for never resolved.
     """
-    result = fetched.get(key) or {}
-    pulls = result.get("pulls") or []
-    if not pulls:
+    wanted = (key[0], f"{key[1]}/{key[2]}".lower())
+    entry = next(
+        (entry for entry in repos if (entry.get("host"), str(entry.get("repo") or "").lower()) == wanted),
+        None,
+    )
+    if entry is None:
         return False
-    wanted = f"{key[1]}/{key[2]}".lower()
-    for entry in repos:
-        if str(entry.get("repo") or "").lower() != wanted:
-            continue
+    pulls = _display_pulls(fetched.get(key, {}).get("pulls") or [], settings)
+    if pulls:
         known = {pull.get("url") for pull in entry["pulls"]}
         entry["pulls"] = list(entry["pulls"]) + [pull for pull in pulls if pull.get("url") not in known]
-        return True
-    return False
+    return True
 
 
 def _checkout_results(
@@ -2401,7 +2435,7 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
     # The pull request each suggestion-linked Session was started for, keyed by
     # Session id so it can be merged into that Session's own repo entries.
     suggested = {session.get("id"): key for session in sessions if (key := _suggested_pull(session)) is not None}
-    fetched, auth_present = _fetch_all(
+    fetched, linked_fetched, auth_present = _fetch_all(
         destinations,
         env,
         transport,
@@ -2432,23 +2466,19 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
             if key is not None:
                 session_keys.append(key)
                 result = fetched.get(key, {})
-                pulls = [
-                    graphql.drop_ignored_commenters(p, settings.ignored_commenters) for p in result.get("pulls", [])
-                ]
-                if settings.approved_overrides_stale_block:
-                    pulls = [graphql.approve_over_stale_block(p) for p in pulls]
-                entry["pulls"] = pulls
+                entry["pulls"] = _display_pulls(result.get("pulls", []), settings)
                 entry["error"] = result.get("error")
             repos.append(entry)
         linked = suggested.get(session.get("id"))
-        if linked is not None and _merge_suggested_pull(repos, linked, fetched):
-            # Displayed data, so the link belongs in the freshness fingerprint.
+        if linked is not None and _merge_suggested_pull(repos, linked, linked_fetched, settings):
+            # Displayed data, so the link belongs in the freshness fingerprint --
+            # including when its lookup failed and displayed nothing.
             session_keys.append(linked)
         fingerprint = _session_fingerprint(session_keys)
         freshness = _session_freshness(
             session.get("id"),
             fingerprint,
-            [fetched.get(key, {}) for key in fingerprint],
+            [(linked_fetched if key == linked else fetched).get(key, {}) for key in fingerprint],
             refreshed_at,
         )
         out_session = {

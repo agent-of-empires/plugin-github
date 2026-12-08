@@ -2624,7 +2624,7 @@ def test_healthy_host_starts_fetching_while_enterprise_host_is_offline(authentic
             return httpx.Response(200, json={"data": {"repository": _alias_repo(request, {"feature": [_gql_node(7)]})}})
         return httpx.Response(200, json=[_pull(7)])
 
-    results, present = refresh._fetch_all(
+    results, linked, present = refresh._fetch_all(
         {key: [key[1:3]] for key in keys},
         _MultiHostEnv() if authenticated else _NoToken(),
         httpx.MockTransport(handler),
@@ -2633,6 +2633,7 @@ def test_healthy_host_starts_fetching_while_enterprise_host_is_offline(authentic
     assert observed_concurrency == [True]
     assert results[("a.corp", "o", "r", "feature")]["error"]["kind"] == "network"
     assert results[("github.com", "o", "r", "feature")]["pulls"][0]["number"] == 7
+    assert linked == {}
     assert present == {"a.corp": authenticated, "github.com": authenticated}
     assert list(present) == ["a.corp", "github.com"]
     assert list(results) == sorted(keys)
@@ -3995,6 +3996,8 @@ def _numbered_transport(  # noqa: PLR0913 - one knob per failure a fixture needs
     remaining=5000,
     rest_status=None,
     threads_page=None,
+    branch_nodes=None,
+    by_number=None,
 ):
     """Token path for a ``pr-<n>`` checkout: no PR carries the local branch name,
     while the by-number detail query answers ``node`` (``None`` for no PR).
@@ -4003,7 +4006,9 @@ def _numbered_transport(  # noqa: PLR0913 - one knob per failure a fixture needs
     is the detail response's budget report, ``rest_status`` fails the branch-keyed
     REST probe (an origin error), ``threads_page`` answers the follow-up
     review-threads query, and ``stack`` is what the stack endpoint reports for any
-    pull request.
+    pull request. ``branch_nodes`` maps a branch to the PRs its branch-keyed query
+    reports, and ``by_number`` answers the detail query per number, for the cases
+    where one repository holds several PRs at once.
     """
 
     def detail(request):
@@ -4012,12 +4017,13 @@ def _numbered_transport(  # noqa: PLR0913 - one knob per failure a fixture needs
             return httpx.Response(detail_status, json={"message": "boom"})
         if detail_body is not None:
             return httpx.Response(200, json=detail_body)
+        answer = node if by_number is None else by_number.get(_detail_number(request))
         return httpx.Response(
             200,
             json={
                 "data": {
                     "rateLimit": {"cost": 1, "remaining": remaining, "resetAt": "x"},
-                    "repository": {"pullRequest": node},
+                    "repository": {"pullRequest": answer},
                 }
             },
         )
@@ -4040,8 +4046,8 @@ def _numbered_transport(  # noqa: PLR0913 - one knob per failure a fixture needs
                 "data": {
                     "rateLimit": {"cost": 1, "remaining": 5000, "resetAt": "x"},
                     "repository": {
-                        alias: {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}
-                        for alias in _alias_repo(request, {})
+                        alias: {"nodes": conn["nodes"], "pageInfo": {"hasNextPage": False, "endCursor": None}}
+                        for alias, conn in _alias_repo(request, branch_nodes or {}).items()
                     },
                 }
             },
@@ -4167,6 +4173,106 @@ def test_a_link_to_another_repository_adds_no_pull(tmp_path):
         transport=_numbered_transport(_gql_node(number=42), requests),
     )
     assert snap["sessions"][0]["repos"][0]["pulls"] == []
+
+
+def _two_repo_workspace(tmp_path, first_branch):
+    """Two Sessions, each checking out its own worktree of github.com/o/r."""
+    one = tmp_path / "one"
+    one.mkdir()
+    _make_repo(one / "r", branch=first_branch)
+    two = tmp_path / "two"
+    two.mkdir()
+    _make_repo(two / "r", branch="feature")
+    return [
+        {"id": "checkout", "project_path": str(one)},
+        {"id": "linked", "project_path": str(two), "suggestion": _linked()},
+    ]
+
+
+def _repo(snapshot, session_id):
+    return next(session["repos"][0] for session in snapshot["sessions"] if session["session_id"] == session_id)
+
+
+def test_a_suggestion_link_does_not_read_a_pr_named_checkouts_result(tmp_path):
+    """`pr-42` as a local branch and o/r#42 named by a link are two identities
+    spelled the same way: the checkout's own branch match must not stand in for
+    the linked PR, and the link's answer must not stand in for the checkout."""
+    checkout_pull = _gql_node(number=99)
+    checkout_pull["headRefName"] = "pr-42"
+    linked_pull = _gql_node(number=42)
+    linked_pull["headRefName"] = "their/fix"
+    linked_pull["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    snap = refresh.build_snapshot(
+        _two_repo_workspace(tmp_path, "pr-42"),
+        env=_Env(),
+        transport=_numbered_transport(
+            None, [], branch_nodes={"pr-42": [checkout_pull]}, by_number={99: checkout_pull, 42: linked_pull}
+        ),
+    )
+    assert [pull["number"] for pull in _repo(snap, "checkout")["pulls"]] == [99]
+    assert [pull["number"] for pull in _repo(snap, "linked")["pulls"]] == [42]
+
+
+def test_a_link_does_not_answer_for_a_pr_named_checkout(tmp_path):
+    """The link lookup may accept a fork-headed PR; a checkout named `pr-42`
+    cannot prove it owns one, so that answer must not become its row."""
+    fork = _gql_node(number=42)
+    fork["headRefName"] = "their/fix"
+    fork["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    snap = refresh.build_snapshot(
+        _two_repo_workspace(tmp_path, "pr-42"), env=_Env(), transport=_numbered_transport(fork, [])
+    )
+    assert _repo(snap, "checkout")["pulls"] == []
+    assert [pull["number"] for pull in _repo(snap, "linked")["pulls"]] == [42]
+
+
+def test_a_linked_pull_reads_with_the_configured_display_verdicts(tmp_path):
+    """A PR found through a link and the same PR found through a branch must read
+    the same: an ignored bot commenter still downgrades it."""
+    node = _gql_node(number=42, decision=None)
+    node["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    node["reviews"] = {
+        "nodes": [{"state": "COMMENTED", "body": "hi", "author": {"login": "coderabbitai", "__typename": "Bot"}}]
+    }
+    node["reviewThreads"] = {"nodes": []}
+    transport = _numbered_transport(node, [])
+    here = tmp_path / "here"
+    here.mkdir()
+    plain = refresh.build_snapshot(_suggested_session(here, _linked()), env=_Env(), transport=transport)
+    assert _repo(plain, "s1")["pulls"][0]["review_state"] == "commented"
+    there = tmp_path / "there"
+    there.mkdir()
+    quiet = refresh.build_snapshot(
+        _suggested_session(there, _linked()),
+        env=_Env(),
+        transport=transport,
+        settings=refresh.SnapshotSettings(ignored_commenters=graphql.parse_ignored_commenters("coderabbitai")),
+    )
+    assert _repo(quiet, "s1")["pulls"][0]["review_state"] == "waiting"
+
+
+def test_a_linked_pull_only_joins_an_entry_on_its_own_host():
+    """A public link says nothing about an enterprise checkout that happens to
+    name the same ``owner/repo``."""
+    entry = {"host": "a.corp", "repo": "o/r", "pulls": []}
+    key = ("github.com", "o", "r", "pr-42")
+    merged = refresh._merge_suggested_pull(
+        [entry], key, {key: {"pulls": [_pull(42, owner="them")]}}, refresh.DEFAULT_SNAPSHOT_SETTINGS
+    )
+    assert merged is False
+    assert entry["pulls"] == []
+
+
+def test_a_failed_link_lookup_keeps_the_session_stale(tmp_path):
+    """The PR a Session was started for must not read as current just because the
+    branch lookups succeeded: its own lookup never answered."""
+    snap = refresh.build_snapshot(
+        _suggested_session(tmp_path, _linked()),
+        env=_Env(),
+        transport=_numbered_transport(_gql_node(number=42), [], detail_status=502),
+    )
+    assert snap["sessions"][0]["repos"][0]["pulls"] == []
+    assert "freshness" not in snap["sessions"][0]
 
 
 def test_plain_branch_never_queries_by_number(tmp_path):
