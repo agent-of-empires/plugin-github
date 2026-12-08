@@ -18,6 +18,7 @@ import pytest
 from aoe_github_plugin import lookup
 from aoe_github_plugin import graphql
 from aoe_github_plugin import refresh
+from aoe_github_plugin import uistate
 from aoe_github_plugin.auth import TokenEnvironment
 from aoe_github_plugin.hosts import GitHubHost
 from aoe_github_plugin.errors import ApiError
@@ -4080,6 +4081,90 @@ def test_pr_number_branch_without_a_pull_stays_empty(tmp_path):
     requests = []
     snap = refresh.build_snapshot(
         _numbered_session(tmp_path, "pr-9999"), env=_Env(), transport=_numbered_transport(None, requests)
+    )
+    assert snap["sessions"][0]["repos"][0]["pulls"] == []
+
+
+# --- a Session started from one of this plugin's suggestions -------------------------
+
+
+def _suggested_session(tmp_path, suggestion, branch="feature"):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r", branch=branch)
+    return [{"id": "s1", "project_path": str(ws), "suggestion": suggestion}]
+
+
+def _linked(source_url="https://github.com/o/r/pull/42", provider="agent-of-empires.github"):
+    return {"provider_id": provider, "id": "abc", "source_url": source_url}
+
+
+def test_a_suggestion_session_shows_the_pull_it_was_started_for(tmp_path):
+    """A Session started from a review suggestion sits on a branch the PR does not
+    have, and the PR's head is a colleague's fork, so neither branch lookup nor the
+    head-ownership rule of a `pr-<n>` checkout can find it: the link names it."""
+    node = _gql_node(number=42)
+    node["headRefName"] = "their/fix"
+    node["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    requests = []
+    snap = refresh.build_snapshot(
+        _suggested_session(tmp_path, _linked()), env=_Env(), transport=_numbered_transport(node, requests)
+    )
+    repo = snap["sessions"][0]["repos"][0]
+    assert repo["error"] is None
+    assert [pull["number"] for pull in repo["pulls"]] == [42]
+    assert [r for r in _detail_requests(requests) if _detail_number(r) == 42]
+
+
+@pytest.mark.parametrize(
+    "suggestion",
+    [
+        _linked(provider="acme.linear"),
+        _linked(source_url="https://github.com/o/r/issues/42"),
+        _linked(source_url="https://example.com/o/r/pull/42"),
+        {"provider_id": "agent-of-empires.github", "id": "abc"},
+    ],
+)
+def test_only_this_plugins_pull_urls_are_read(tmp_path, suggestion):
+    """Another provider's item, an issue, or a foreign host says nothing about a PR,
+    and costs no query."""
+    requests = []
+    snap = refresh.build_snapshot(
+        _suggested_session(tmp_path, suggestion),
+        env=_Env(),
+        transport=_numbered_transport(_gql_node(number=42), requests),
+    )
+    assert snap["sessions"][0]["repos"][0]["pulls"] == []
+    assert _detail_requests(requests) == []
+
+
+def test_a_suggestion_sessions_pull_reaches_the_session_list_glyphs(tmp_path):
+    """The point of binding the link: the Session's row carries the PR's badge and
+    the words column every other PR-backed Session gets, with no branch of its own
+    to find it by."""
+    node = _gql_node(number=42)
+    node["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    snap = refresh.build_snapshot(
+        _suggested_session(tmp_path, _linked()), env=_Env(), transport=_numbered_transport(node, [])
+    )
+    params = uistate.snapshot_ui_state_params(snap)
+    badge = next(p for p in params if p["slot"] == "row-badge")
+    assert badge["payload"]["href"] == "https://github.com/o/r/pull/42"
+    # Every chip of the row belongs to that PR: the affordance plus its state chips.
+    assert badge["payload"]["items"]
+    assert {item["href"] for item in badge["payload"]["items"]} == {"https://github.com/o/r/pull/42"}
+    column = next(p for p in params if p["slot"] == "row-column")
+    assert column["payload"]["text"]
+
+
+def test_a_link_to_another_repository_adds_no_pull(tmp_path):
+    """The Session's own checkouts are all a linked PR may join; a pull in some
+    other repository is not this row's, so nothing is invented for it."""
+    requests = []
+    snap = refresh.build_snapshot(
+        _suggested_session(tmp_path, _linked(source_url="https://github.com/other/r/pull/42")),
+        env=_Env(),
+        transport=_numbered_transport(_gql_node(number=42), requests),
     )
     assert snap["sessions"][0]["repos"][0]["pulls"] == []
 

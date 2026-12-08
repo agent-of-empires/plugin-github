@@ -141,6 +141,13 @@ MAX_BACKOFF_SECS = 3600.0
 # checkout per window rather than one per refresh.
 NUMBERED_BRANCH_RE = re.compile(r"^pr-(\d+)$")
 NUMBERED_PULL_TTL = 300.0
+# A Session started from one of this plugin's suggestions names the item it was
+# started for on ``sessions.list``. Its checkout sits on whatever branch AoE gave
+# it, which the pull request does not have, so no branch-keyed lookup finds it:
+# the link is resolved by number, the same path a ``pr-<n>`` checkout takes. Only
+# this plugin's own items are read, and only github.com URLs it publishes.
+SUGGESTION_PROVIDER_ID = "agent-of-empires.github"
+PULL_URL_RE = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/pull/(\d+)$")
 
 # (host, destination owner/repo, branch, head owner/repo)
 RepoKey = tuple[str, str, str, str, str, str]
@@ -152,7 +159,7 @@ StackRepoKey = tuple[str, str, str]
 # resolved, for `pr-<n>` checkouts. Both normalize-time booleans are part of the
 # key, like the rich-cache key, so toggling either setting does not keep serving
 # a verdict computed under the old one.
-_NumberedCacheKey = tuple[str, str, int, bool, bool]
+_NumberedCacheKey = tuple[str, str, int, bool, bool, bool]
 _numbered_pull_cache: dict[_NumberedCacheKey, dict[str, Any]] = {}
 
 
@@ -404,6 +411,27 @@ def _remote_repos(path: str, trusted: dict[str, GitHubHost], host: str | None) -
         if repo is not None and repo[0].name == host and repo[1:] not in out:
             out.append(repo[1:])
     return out
+
+
+def _suggested_pull(session: dict[str, Any]) -> CheckoutKey | None:
+    """The pull request a Session was started for, as a number-only checkout key.
+
+    `sessions.list` carries the suggestion a Session came from, with the source
+    the host stamped when it claimed the link. Only this plugin's own items are
+    read: another provider's URL, or one that is not a github.com pull request,
+    says nothing about a PR here. The key's branch is the ``pr-<n>`` spelling the
+    numbered lookup already understands, so the resolution below is the same one
+    a checkout named after its PR gets.
+    """
+    suggestion = session.get("suggestion")
+    if not isinstance(suggestion, dict) or suggestion.get("provider_id") != SUGGESTION_PROVIDER_ID:
+        return None
+    url = suggestion.get("source_url")
+    match = PULL_URL_RE.match(url) if isinstance(url, str) else None
+    if match is None:
+        return None
+    owner, repo, number = match.groups()
+    return ("github.com", owner, repo, f"pr-{number}")
 
 
 def _session_checkouts(session: dict[str, Any], *, ignore_submodules: bool) -> list[tuple[str, str | None]]:
@@ -1320,7 +1348,12 @@ class _NumberedPull:
 
 
 def _numbered_pulls(
-    client: GitHubClient, key: CheckoutKey, *, flags: _NormalizeFlags, force: bool
+    client: GitHubClient,
+    key: CheckoutKey,
+    *,
+    flags: _NormalizeFlags,
+    force: bool,
+    require_own_head: bool = True,
 ) -> _NumberedPull | None:
     """Pulls for a ``pr-<n>`` checkout, resolved by number instead of branch name.
 
@@ -1337,6 +1370,10 @@ def _numbered_pulls(
     lookup could not confirm -- a gated budget, a failed request, a rate-limit
     stop -- is returned marked stale instead of being dropped, so displayed CI
     and review data keeps its provenance.
+
+    ``require_own_head`` is what a branch name cannot prove and a suggestion link
+    does not need: a session started to review someone else's pull request names a
+    PR whose head is their fork, which is not this checkout's own repository.
     """
     number = _pr_number(key[3])
     if number is None:
@@ -1348,6 +1385,7 @@ def _numbered_pulls(
         number,
         flags.required_checks_only,
         flags.ignore_bot_approval_recommendations,
+        require_own_head,
     )
     now = time.monotonic()
     with _cache_lock:
@@ -1360,7 +1398,7 @@ def _numbered_pulls(
     # session's stamp, and hold the next attempt off for a full window. A miss (no
     # such pull, or a head in another repository) is an answer and is cached as
     # one, so an unresolved name is not re-queried on every tick either.
-    entry = None if blocked else _numbered_entry(client, key, number, flags=flags)
+    entry = None if blocked else _numbered_entry(client, key, number, flags=flags, require_own_head=require_own_head)
     if entry is None:
         entry = {
             "pulls": cached["pulls"] if cached is not None else [],
@@ -1374,7 +1412,12 @@ def _numbered_pulls(
 
 
 def _numbered_entry(
-    client: GitHubClient, key: CheckoutKey, number: int, *, flags: _NormalizeFlags
+    client: GitHubClient,
+    key: CheckoutKey,
+    number: int,
+    *,
+    flags: _NormalizeFlags,
+    require_own_head: bool = True,
 ) -> dict[str, Any] | None:
     """One by-number detail query, as the cache entry it proves.
 
@@ -1428,7 +1471,7 @@ def _numbered_entry(
     # says nothing about the head branch, so the ref half of the match is the
     # node's own. An absent PR and a foreign head are both confirmed misses.
     head_key = (owner, repo, str(head.get("ref") or ""), owner, repo) if head is not None else None
-    if not isinstance(node, dict) or head_key is None or not lookup.matches_head(head, head_key):
+    if not isinstance(node, dict) or head_key is None or (require_own_head and not lookup.matches_head(head, head_key)):
         return {"pulls": [], "stack_key": None, "stale": False}
     # Same thread tail the branch-keyed path loads before normalising, or a pull
     # with more than one page of review threads would silently drop the rest of
@@ -1443,7 +1486,13 @@ def _numbered_entry(
     # ``reviewDecision`` is read as ``commented``/``waiting``, which is an absence
     # of data presented as an answer. The usable pull is still worth showing, so
     # keep it but publish it stale -- displayed, never claimed current.
-    return {"pulls": pulls, "stack_key": (host, *head_key), "stale": bool(data.get("errors"))}
+    # A link-named pull may sit on a fork's branch, so its stack key would name the
+    # wrong head: stacks are skipped rather than enriched from a guessed identity.
+    return {
+        "pulls": pulls,
+        "stack_key": (host, *head_key) if require_own_head else None,
+        "stale": bool(data.get("errors")),
+    }
 
 
 def _numbered_result(entry: dict[str, Any]) -> _NumberedPull | None:
@@ -1461,13 +1510,14 @@ def _numbered_result(entry: dict[str, Any]) -> _NumberedPull | None:
     return _NumberedPull(result=_pulls_result(pulls, fresh=not stale, stale=stale), stack_key=entry.get("stack_key"))
 
 
-def _add_numbered_pulls(
+def _add_numbered_pulls(  # noqa: PLR0913 - one seam per caller: checkouts, their results and the identity rule
     client: GitHubClient,
     checkouts: list[CheckoutKey],
     out: dict[CheckoutKey, dict[str, Any]],
     *,
     flags: _NormalizeFlags,
     force: bool,
+    require_own_head: bool = True,
 ) -> None:
     """Fill in the ``pr-<n>`` checkouts the branch-keyed lookups found nothing for.
 
@@ -1478,7 +1528,7 @@ def _add_numbered_pulls(
     for key in checkouts:
         if out.get(key, {}).get("pulls"):
             continue
-        found = _numbered_pulls(client, key, flags=flags, force=force)
+        found = _numbered_pulls(client, key, flags=flags, force=force, require_own_head=require_own_head)
         if found is None:
             continue
         # The branch keys were enriched by ``_attach_stacks`` before this ran, so
@@ -2144,6 +2194,7 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
     force: bool = False,
     flags: _NormalizeFlags = DEFAULT_NORMALIZE_FLAGS,
     trusted: dict[str, GitHubHost],
+    suggested: tuple[CheckoutKey, ...] = (),
 ) -> tuple[dict[CheckoutKey, dict[str, Any]], dict[str, bool]]:
     """Fetch origin and upstream candidates, preserving per-host authentication.
     is ``key -> {"pulls": [...]}`` or ``key -> {"error": {...}}``. With a token,
@@ -2187,6 +2238,16 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
                 # branch-keyed lookups above can match; resolve its number here,
                 # while this host's client is still open.
                 _add_numbered_pulls(client, checkouts, results_by_checkout, flags=flags, force=force)
+                # Suggestions are published with a token, so a Session linked to one
+                # is resolved here too, by the number its link names.
+                _add_numbered_pulls(
+                    client,
+                    [key for key in suggested if key[0] == host_name],
+                    results_by_checkout,
+                    flags=flags,
+                    force=force,
+                    require_own_head=False,
+                )
         return host_name, token is not None, results_by_checkout
 
     with ThreadPoolExecutor(max_workers=min(HOST_FETCH_WORKERS, len(by_host))) as pool:
@@ -2194,6 +2255,30 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
             present[host_name] = has_token
             results.update(out)
     return results, present
+
+
+def _merge_suggested_pull(
+    repos: list[dict[str, Any]], key: CheckoutKey, fetched: dict[CheckoutKey, dict[str, Any]]
+) -> bool:
+    """Add the pull a suggestion-linked Session was started for to its repo entry.
+
+    Only a repository the Session already checks out is enriched: the plugin does
+    not invent a checkout, and a pull request in some other repository has nothing
+    to say about this row. Returns whether a pull was merged, so the caller can
+    count the link in the Session's freshness fingerprint.
+    """
+    result = fetched.get(key) or {}
+    pulls = result.get("pulls") or []
+    if not pulls:
+        return False
+    wanted = f"{key[1]}/{key[2]}".lower()
+    for entry in repos:
+        if str(entry.get("repo") or "").lower() != wanted:
+            continue
+        known = {pull.get("url") for pull in entry["pulls"]}
+        entry["pulls"] = list(entry["pulls"]) + [pull for pull in pulls if pull.get("url") not in known]
+        return True
+    return False
 
 
 def _checkout_results(
@@ -2313,10 +2398,14 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
 
     trusted = trusted if trusted is not None else discover_trusted_hosts(env or SystemEnvironment())
     per_session, ident, destinations = _resolve_checkouts(sessions, settings, trusted, force=force)
+    # The pull request each suggestion-linked Session was started for, keyed by
+    # Session id so it can be merged into that Session's own repo entries.
+    suggested = {session.get("id"): key for session in sessions if (key := _suggested_pull(session)) is not None}
     fetched, auth_present = _fetch_all(
         destinations,
         env,
         transport,
+        suggested=tuple(suggested.values()),
         force=force,
         flags=_NormalizeFlags(
             required_checks_only=settings.required_checks_only,
@@ -2351,6 +2440,10 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
                 entry["pulls"] = pulls
                 entry["error"] = result.get("error")
             repos.append(entry)
+        linked = suggested.get(session.get("id"))
+        if linked is not None and _merge_suggested_pull(repos, linked, fetched):
+            # Displayed data, so the link belongs in the freshness fingerprint.
+            session_keys.append(linked)
         fingerprint = _session_fingerprint(session_keys)
         freshness = _session_freshness(
             session.get("id"),
