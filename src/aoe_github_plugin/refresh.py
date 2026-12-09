@@ -2558,8 +2558,9 @@ def _checkout_results(
             result["error"] = origin["error"]
         # A pull only an upstream fallback returned is stale whatever the origin
         # said, so aggregation keeps that per record rather than per checkout.
-        if cached - answered:
-            result["_cached_urls"] = cached - answered
+        # Always present, even empty: a result that names no cached pull must not
+        # fall back to the row's verdict, which speaks for the origin alone.
+        result["_cached_urls"] = cached - answered
         results[key] = result
     return results
 

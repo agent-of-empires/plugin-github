@@ -4525,6 +4525,23 @@ def test_a_pull_only_an_upstream_fallback_returned_keeps_its_staleness():
     assert result["_cached_urls"] == {"b"}
 
 
+def test_a_stale_origin_names_no_cached_record_when_upstream_answered():
+    """An empty set is a real answer: the origin being stale says nothing about the
+    pull the upstream just returned."""
+    origin = ("github.com", "o", "r", "main")
+    upstream = ("github.com", "up", "r", "main")
+    fetched = {
+        origin: {"pulls": [], "_stale": True},
+        upstream: {"pulls": [{"url": "b"}], "_stale": False},
+    }
+
+    result = refresh._checkout_results({origin: [origin, upstream]}, fetched)[origin]
+    entry = {"pulls": result["pulls"]}
+
+    assert result["_cached_urls"] == set()
+    assert refresh._stale_record_ids(entry, stale=True, cached_urls=result["_cached_urls"]) == set()
+
+
 def test_a_numbered_fallback_names_its_records_as_cached():
     """A failed numbered revalidation keeps its pull, and must say so: otherwise the
     record reads as answered like a fresh lookup."""
