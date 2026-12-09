@@ -2428,6 +2428,40 @@ def _merge_suggested_pull(
     return True
 
 
+def _dedupe_session_pulls(rows: list[tuple[dict[str, Any], set[tuple[str, str]], bool]]) -> None:
+    """One record per pull per Session, the freshest row's copy winning.
+
+    The pane shows a pull once, so two rows carrying the same PR can only fight
+    over which verdict is displayed, and the row order would decide it. A row whose
+    checkout lookup served a cached answer loses to a row that just asked; among
+    equals the first stays, so ordinary ordering is unchanged. A dropped stack
+    member / pointer hands its stack map to the record that stays.
+    """
+    winner: dict[Any, int] = {}
+    served_stale: dict[Any, bool] = {}
+    for index, (entry, _identities, stale) in enumerate(rows):
+        for pull in entry["pulls"]:
+            url = pull.get("url")
+            if url is None:
+                continue
+            if url not in winner or (served_stale[url] and not stale):
+                winner[url] = index
+                served_stale[url] = stale
+    for index, (entry, _identities, _stale) in enumerate(rows):
+        kept: list[dict[str, Any]] = []
+        for pull in entry["pulls"]:
+            url = pull.get("url")
+            if url is None or winner.get(url) == index:
+                kept.append(pull)
+                continue
+            home = rows[winner[url]][0]["pulls"]
+            stayed = next((other for other in home if other.get("url") == url), None)
+            stack = pull.get("stack")
+            if stayed is not None and stack and not stayed.get("stack"):
+                stayed["stack"] = stack
+        entry["pulls"] = kept
+
+
 def _checkout_results(
     by_checkout: dict[CheckoutKey, list[RepoKey]], fetched: dict[RepoKey, dict[str, Any]]
 ) -> dict[CheckoutKey, dict[str, Any]]:
@@ -2619,6 +2653,10 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
             # Displayed data, so the link belongs in the freshness fingerprint --
             # including when its lookup failed and displayed nothing.
             session_keys.append(("link", linked))
+        # Two worktrees of one repository are one pane: a pull shown by both is
+        # kept once, by the row that answered most recently, whichever path put
+        # the copies there.
+        _dedupe_session_pulls(rows)
         fingerprint = _session_fingerprint(session_keys)
         # Each role reads its own result map: a checkout's verdict under a key is
         # this Session's only when it checks that key out, and a link's only when

@@ -4478,6 +4478,20 @@ def test_a_detached_checkout_can_still_resolve_its_link(tmp_path):
     assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [42]
 
 
+def test_duplicate_pulls_across_rows_keep_the_freshest_record():
+    """The pane shows a pull once, so the row order must not decide between an
+    older record and the one a checkout just answered with."""
+    held = {"pulls": [{"url": "u", "title": "older", "stack": ["s"]}], "error": None}
+    fresh = {"pulls": [{"url": "u", "title": "fresh"}], "error": None}
+    rows = [(held, set(), True), (fresh, set(), False)]
+
+    refresh._dedupe_session_pulls(rows)
+
+    assert held["pulls"] == []
+    assert fresh["pulls"][0]["title"] == "fresh"
+    assert fresh["pulls"][0]["stack"] == ["s"], "the stack map stays with the record"
+
+
 def test_a_link_does_not_copy_a_pull_another_worktree_already_shows(tmp_path):
     """Two worktrees of one repository are two rows and one pane: a copy of a pull a
     row already resolved would only shadow it, so the link adds nothing there."""
