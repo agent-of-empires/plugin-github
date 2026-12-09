@@ -4492,6 +4492,33 @@ def test_duplicate_pulls_across_rows_keep_the_freshest_record():
     assert fresh["pulls"][0]["stack"] == ["s"], "the stack map stays with the record"
 
 
+def test_a_direct_record_outranks_a_stack_pointer_across_rows():
+    """A pointer is not a row pull at all, so it never displaces the direct record
+    some other worktree holds -- even when that worktree served a cached answer."""
+    pointer = {"pulls": [{"url": "u", "title": "pointer", "stack_only": True}], "error": None}
+    direct = {"pulls": [{"url": "u", "title": "direct", "stack": ["s"]}], "error": None}
+
+    refresh._dedupe_session_pulls([(pointer, set(), False), (direct, set(), True)])
+
+    assert pointer["pulls"] == []
+    assert direct["pulls"][0]["title"] == "direct"
+    assert direct["pulls"][0]["stack"] == ["s"]
+
+
+def test_stack_transfer_copies_rather_than_rewriting_the_shared_record():
+    """Pull objects come from the caches, so handing over a stack map must not
+    rewrite the record another Session's assembly may be reading."""
+    shared = {"url": "u", "title": "kept"}
+    winner = {"pulls": [shared], "error": None}
+    loser = {"pulls": [{"url": "u", "stack_only": True, "stack": ["s"]}], "error": None}
+
+    refresh._dedupe_session_pulls([(winner, set(), False), (loser, set(), False)])
+
+    assert shared.get("stack") is None
+    assert winner["pulls"][0] is not shared
+    assert winner["pulls"][0]["stack"] == ["s"]
+
+
 def test_a_link_does_not_copy_a_pull_another_worktree_already_shows(tmp_path):
     """Two worktrees of one repository are two rows and one pane: a copy of a pull a
     row already resolved would only shadow it, so the link adds nothing there."""

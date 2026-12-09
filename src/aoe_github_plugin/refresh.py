@@ -2428,25 +2428,38 @@ def _merge_suggested_pull(
     return True
 
 
+def _hand_over_stack(home: list[dict[str, Any]], url: Any, stack: Any) -> None:
+    """Give ``url``'s stack map in ``home`` to a copy of that record."""
+    for position, record in enumerate(home):
+        if record.get("url") != url:
+            continue
+        if stack and not record.get("stack"):
+            home[position] = {**record, "stack": stack}
+        return
+
+
 def _dedupe_session_pulls(rows: list[tuple[dict[str, Any], set[tuple[str, str]], bool]]) -> None:
-    """One record per pull per Session, the freshest row's copy winning.
+    """One record per pull per Session, the best-placed copy winning.
 
     The pane shows a pull once, so two rows carrying the same PR can only fight
-    over which verdict is displayed, and the row order would decide it. A row whose
-    checkout lookup served a cached answer loses to a row that just asked; among
-    equals the first stays, so ordinary ordering is unchanged. A dropped stack
-    member / pointer hands its stack map to the record that stays.
+    over which verdict is displayed, and the row order would decide it. A direct
+    record outranks a stack member's pointer (a pointer is not a row pull at all),
+    and a row that just asked outranks one that served a cached answer; among
+    equals the first stays, so ordinary ordering is unchanged. A dropped record's
+    stack map moves to the one that stays, as a copy: pull objects are shared with
+    the caches, and a Session's assembly may not rewrite another's view.
     """
+    rank: dict[Any, tuple[bool, bool]] = {}
     winner: dict[Any, int] = {}
-    served_stale: dict[Any, bool] = {}
     for index, (entry, _identities, stale) in enumerate(rows):
         for pull in entry["pulls"]:
             url = pull.get("url")
             if url is None:
                 continue
-            if url not in winner or (served_stale[url] and not stale):
+            place = (bool(pull.get("stack_only")), stale)
+            if url not in winner or place < rank[url]:
                 winner[url] = index
-                served_stale[url] = stale
+                rank[url] = place
     for index, (entry, _identities, _stale) in enumerate(rows):
         kept: list[dict[str, Any]] = []
         for pull in entry["pulls"]:
@@ -2454,11 +2467,7 @@ def _dedupe_session_pulls(rows: list[tuple[dict[str, Any], set[tuple[str, str]],
             if url is None or winner.get(url) == index:
                 kept.append(pull)
                 continue
-            home = rows[winner[url]][0]["pulls"]
-            stayed = next((other for other in home if other.get("url") == url), None)
-            stack = pull.get("stack")
-            if stayed is not None and stack and not stayed.get("stack"):
-                stayed["stack"] = stack
+            _hand_over_stack(rows[winner[url]][0]["pulls"], url, pull.get("stack"))
         entry["pulls"] = kept
 
 
