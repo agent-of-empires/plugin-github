@@ -2518,14 +2518,12 @@ def _dedupe_session_pulls(rows: list[_RepoRow]) -> None:
         row.entry["pulls"] = kept
 
 
-def _stale_record_ids(entry: dict[str, Any], *, stale: bool, cached_urls: Any) -> set[int]:
+def _stale_record_ids(entry: dict[str, Any], *, cached_urls: Any) -> set[int]:
     """Which of a row's records are cached answers.
 
-    Either the whole row's, or the pulls only a stale upstream fallback returned
-    while the origin answered.
+    Aggregation names the pulls no source answered fresh, so a checkout whose
+    origin was cached still keeps the records its upstream just returned.
     """
-    if stale:
-        return {id(pull) for pull in entry["pulls"]}
     return {id(pull) for pull in entry["pulls"] if pull.get("url") in (cached_urls or ())}
 
 
@@ -2732,7 +2730,7 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
                     entry,
                     covered[position],
                     stale,
-                    _stale_record_ids(entry, stale=stale, cached_urls=cached_urls),
+                    _stale_record_ids(entry, cached_urls=cached_urls),
                 )
             )
         linked = suggested.get(session.get("id"))

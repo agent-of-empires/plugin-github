@@ -4525,6 +4525,23 @@ def test_a_pull_only_an_upstream_fallback_returned_keeps_its_staleness():
     assert result["_cached_urls"] == {"b"}
 
 
+def test_a_fresh_upstream_record_is_not_marked_cached_by_a_stale_origin():
+    """Per-checkout freshness says the row is stale; per record, only what no source
+    answered fresh is."""
+    origin = ("github.com", "o", "r", "main")
+    upstream = ("github.com", "up", "r", "main")
+    fetched = {
+        origin: {"pulls": [{"url": "a"}], "_stale": True},
+        upstream: {"pulls": [{"url": "b"}], "_stale": False},
+    }
+
+    result = refresh._checkout_results({origin: [origin, upstream]}, fetched)[origin]
+    entry = {"pulls": result["pulls"]}
+    cached = refresh._stale_record_ids(entry, cached_urls=result.get("_cached_urls"))
+
+    assert [pull["url"] for pull in entry["pulls"] if id(pull) in cached] == ["a"]
+
+
 def test_a_stale_promotion_does_not_displace_a_fresh_direct_record():
     """Promoting a stack pointer with a cached link answer leaves a *cached* record
     in a fresh row, so the current CI/review state another row holds still wins."""
