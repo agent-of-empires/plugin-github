@@ -1499,6 +1499,29 @@ def _numbered_entry(
     }
 
 
+def _last_numbered_pulls(key: CheckoutKey, *, flags: _NormalizeFlags) -> list[dict[str, Any]]:
+    """The last pulls a by-number lookup cached for ``key``, without asking again.
+
+    For the case where the lookup cannot run at all (no token): the record is real
+    data the user was already shown, it just cannot be revalidated, so it is served
+    marked stale rather than dropped from the row.
+    """
+    number = _pr_number(key[3])
+    if number is None:
+        return []
+    cache_key = (
+        key[0],
+        f"{key[1]}/{key[2]}",
+        number,
+        flags.required_checks_only,
+        flags.ignore_bot_approval_recommendations,
+        False,
+    )
+    with _cache_lock:
+        cached = _numbered_pull_cache.get(cache_key)
+    return list(cached.get("pulls") or []) if cached is not None else []
+
+
 def _numbered_result(entry: dict[str, Any]) -> _NumberedPull | None:
     """The entry as a per-checkout result, keeping its provenance.
 
@@ -2155,14 +2178,20 @@ def _fetch_rich(
     return out
 
 
-def _session_fingerprint(keys: list[CheckoutKey]) -> tuple[CheckoutKey, ...]:
-    """Stable identity for the GitHub data a session pane displays."""
+def _session_fingerprint(keys: list[tuple[str, CheckoutKey]]) -> tuple[tuple[str, CheckoutKey], ...]:
+    """Stable identity for the GitHub data a session pane displays.
+
+    Each key carries its role (``checkout`` or ``link``). A link can name the same
+    PR a checkout does, and the two are separate dependencies: a stamp earned with
+    only one of them must not be reused for a set that never succeeded, and each
+    result is counted against the dependency it belongs to.
+    """
     return tuple(sorted(set(keys)))
 
 
 def _session_freshness(
     session_id: Any,
-    fingerprint: tuple[CheckoutKey, ...],
+    fingerprint: tuple[Any, ...],
     results: list[dict[str, Any]],
     refreshed_at: str,
 ) -> dict[str, Any] | None:
@@ -2275,8 +2304,13 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
             else:
                 # Without a token a link cannot be looked up at all. That is an
                 # unanswered dependency, not a confirmed miss: recording it keeps
-                # the Session from reading as current on a PR nobody resolved.
-                linked_results = {key: _pulls_result([], fresh=False, stale=True) for key in link_keys}
+                # the Session from reading as current on a PR nobody resolved, and
+                # the last answer the by-number cache holds stays on the row so a
+                # temporary auth failure does not blank it.
+                linked_results = {
+                    key: _pulls_result(_last_numbered_pulls(key, flags=flags), fresh=False, stale=True)
+                    for key in link_keys
+                }
         return host_name, token is not None, results_by_checkout, linked_results
 
     with ThreadPoolExecutor(max_workers=min(HOST_FETCH_WORKERS, len(by_host))) as pool:
@@ -2353,37 +2387,44 @@ def _merge_suggested_pull(
     read as freshly refreshed while the pull it was started for never resolved.
     """
     wanted = _repository_identity(key)
-    row = next((row for row in rows if wanted in row[1]), None)
-    if row is None:
+    covering = [(entry, stale) for entry, identities, stale in rows if wanted in identities]
+    if not covering:
         return False
-    entry, _identities, stale = row
     result = fetched.get(key) or {}
     pulls = _display_pulls(result.get("pulls") or [], settings)
-    if pulls:
-        # The same PR may already be here, as a stack member of another pull (a
-        # pointer the row skips) or as its own checkout's record. Which copy to
-        # keep is decided by freshness: the link has its own cache, so either side
-        # can be the one that answered most recently.
-        linked_by_url = {pull.get("url"): pull for pull in pulls if pull.get("url")}
-        linked_stale = bool(result.get("_stale"))
+    if not pulls:
+        return True
+    linked_by_url = {pull.get("url"): pull for pull in pulls if pull.get("url")}
+    linked_stale = bool(result.get("_stale"))
+    # One record per pull per Session is what the pane keeps, so a pull some row
+    # already shows is never copied to another row: the copy could only shadow it.
+    # Where it is already shown, the fresher copy wins -- the link has its own
+    # cache, so either side can be the older one -- and a stack member is promoted
+    # from a pointer to the direct record the link names.
+    shown = False
+    for entry, stale in covering:
         merged: list[dict[str, Any]] = []
         for pull in entry["pulls"]:
-            direct = linked_by_url.pop(pull.get("url"), None)
+            direct = linked_by_url.get(pull.get("url"))
             if direct is None:
                 merged.append(pull)
                 continue
+            shown = True
             if pull.get("stack_only") or (stale and not linked_stale):
                 stack = pull.get("stack")
                 merged.append({**direct, "stack": stack} if stack else direct)
             else:
                 merged.append(pull)
-        merged.extend(linked_by_url.values())
         entry["pulls"] = merged
-        # With a pull in hand there is real data, so a failed checkout lookup no
-        # longer stands in front of it -- the same rule the numbered path applies.
-        # Its failure still counts in the Session's freshness, which is tracked
-        # separately from what the row displays.
-        entry["error"] = None
+    if not shown:
+        # No row shows it yet: it belongs to the first row covering the link.
+        covering[0][0]["pulls"] = list(covering[0][0]["pulls"]) + list(linked_by_url.values())
+    # With a pull in hand there is real data, so a failed checkout lookup no longer
+    # stands in front of it -- the rule the numbered path applies too. Its failure
+    # still counts in the Session's freshness, which is tracked separately.
+    for entry, _stale in covering:
+        if any(pull.get("url") in linked_by_url for pull in entry["pulls"]):
+            entry["error"] = None
     return True
 
 
@@ -2552,7 +2593,7 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
         repos: list[dict[str, Any]] = []
         rows: list[tuple[dict[str, Any], set[tuple[str, str]], bool]] = []
         covered = _session_repositories(ident, remotes, checkouts)
-        session_keys: list[CheckoutKey] = []
+        session_keys: list[tuple[str, CheckoutKey]] = []
         for position, (checkout, branch) in enumerate(checkouts):
             host_name, repo_str, key = ident[(os.path.realpath(checkout), branch)]
             entry: dict[str, Any] = {
@@ -2566,34 +2607,23 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
             }
             stale = False
             if key is not None:
-                session_keys.append(key)
+                session_keys.append(("checkout", key))
                 result = fetched.get(key, {})
                 entry["pulls"] = _display_pulls(result.get("pulls", []), settings)
                 entry["error"] = result.get("error")
                 stale = bool(result.get("_stale"))
             repos.append(entry)
             rows.append((entry, covered[position], stale))
-        # This Session's own checkouts, as opposed to a link that merely shares a
-        # key with some other Session's checkout.
-        own_keys = set(session_keys)
         linked = suggested.get(session.get("id"))
         if linked is not None and _merge_suggested_pull(rows, linked, linked_fetched, settings):
             # Displayed data, so the link belongs in the freshness fingerprint --
             # including when its lookup failed and displayed nothing.
-            session_keys.append(linked)
+            session_keys.append(("link", linked))
         fingerprint = _session_fingerprint(session_keys)
-        # A fingerprint de-duplicates keys, so one key can stand for a checkout and
-        # for a link at once (a `pr-42` branch and a #42 link). Both verdicts have
-        # to count: the display merges them separately, so neither may hide the
-        # other's staleness behind a shared tuple value. A key this Session only
-        # links to counts the link's own verdict only -- the checkout result under
-        # that key belongs to whichever Session checks it out.
-        freshness_inputs: list[dict[str, Any]] = []
-        for key in fingerprint:
-            if key in own_keys:
-                freshness_inputs.append(fetched.get(key, {}))
-            if key == linked:
-                freshness_inputs.append(linked_fetched.get(key, {}))
+        # Each role reads its own result map: a checkout's verdict under a key is
+        # this Session's only when it checks that key out, and a link's only when
+        # it links it, so one Session never inherits another's failure.
+        freshness_inputs = [(linked_fetched if role == "link" else fetched).get(key, {}) for role, key in fingerprint]
         freshness = _session_freshness(session.get("id"), fingerprint, freshness_inputs, refreshed_at)
         out_session = {
             "session_id": session.get("id"),

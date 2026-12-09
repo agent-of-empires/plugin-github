@@ -4478,6 +4478,44 @@ def test_a_detached_checkout_can_still_resolve_its_link(tmp_path):
     assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [42]
 
 
+def test_a_link_does_not_copy_a_pull_another_worktree_already_shows(tmp_path):
+    """Two worktrees of one repository are two rows and one pane: a copy of a pull a
+    row already resolved would only shadow it, so the link adds nothing there."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "a", branch="feature")
+    _make_repo(ws / "b", branch="fix42")
+    sessions = [{"id": "s1", "project_path": str(ws), "suggestion": _linked()}]
+    by_branch = _gql_node(number=42)
+    by_branch["title"] = "fresh"
+    by_branch["headRefName"] = "fix42"
+    by_link = _gql_node(number=42)
+    by_link["title"] = "older"
+    by_link["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    snap = refresh.build_snapshot(
+        sessions,
+        env=_Env(),
+        transport=_numbered_transport(None, [], branch_nodes={"fix42": [by_branch]}, by_number={42: by_link}),
+    )
+    rows = snap["sessions"][0]["repos"]
+    assert [len(row["pulls"]) for row in rows] == [0, 1]
+    assert rows[1]["pulls"][0]["title"] == "fresh"
+
+
+def test_a_linked_pull_survives_a_lost_token(tmp_path):
+    """An auth failure is not a miss: the last answer stays on the row, marked
+    stale, so the Session neither blanks nor claims it is current."""
+    sessions = _suggested_session(tmp_path, _linked())
+    node = _gql_node(number=42)
+    node["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(node, []))
+
+    snap = refresh.build_snapshot(sessions, env=_NoToken(), transport=_transport([]), force=True)
+
+    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [42]
+    assert snap["sessions"][0]["freshness"]["stale"] is True
+
+
 def test_a_link_without_a_token_claims_no_freshness(tmp_path):
     """Without a token the link cannot be looked up at all, so the Session must not
     read as current on the PR it was started for."""
