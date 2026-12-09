@@ -4525,6 +4525,18 @@ def test_a_pull_only_an_upstream_fallback_returned_keeps_its_staleness():
     assert result["_cached_urls"] == {"b"}
 
 
+def test_a_numbered_fallback_names_its_records_as_cached():
+    """A failed numbered revalidation keeps its pull, and must say so: otherwise the
+    record reads as answered like a fresh lookup."""
+    cached = refresh._numbered_result({"pulls": [{"url": "a"}], "stale": True})
+    answered = refresh._numbered_result({"pulls": [{"url": "a"}], "stale": False})
+
+    assert cached is not None
+    assert cached.result["_cached_urls"] == {"a"}
+    assert answered is not None
+    assert "_cached_urls" not in answered.result
+
+
 def test_a_fresh_upstream_record_is_not_marked_cached_by_a_stale_origin():
     """Per-checkout freshness says the row is stale; per record, only what no source
     answered fresh is."""
@@ -4537,7 +4549,7 @@ def test_a_fresh_upstream_record_is_not_marked_cached_by_a_stale_origin():
 
     result = refresh._checkout_results({origin: [origin, upstream]}, fetched)[origin]
     entry = {"pulls": result["pulls"]}
-    cached = refresh._stale_record_ids(entry, cached_urls=result.get("_cached_urls"))
+    cached = refresh._stale_record_ids(entry, stale=True, cached_urls=result.get("_cached_urls"))
 
     assert [pull["url"] for pull in entry["pulls"] if id(pull) in cached] == ["a"]
 

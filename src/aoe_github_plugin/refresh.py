@@ -1535,7 +1535,12 @@ def _numbered_result(entry: dict[str, Any]) -> _NumberedPull | None:
     stale = bool(entry.get("stale"))
     if not pulls and not stale:
         return None
-    return _NumberedPull(result=_pulls_result(pulls, fresh=not stale, stale=stale), stack_key=entry.get("stack_key"))
+    result = _pulls_result(pulls, fresh=not stale, stale=stale)
+    if stale:
+        # Named the same way an aggregated checkout names its cached pulls, so a
+        # failed revalidation never passes for an answered lookup downstream.
+        result["_cached_urls"] = {pull["url"] for pull in pulls if pull.get("url")}
+    return _NumberedPull(result=result, stack_key=entry.get("stack_key"))
 
 
 def _add_numbered_pulls(  # noqa: PLR0913 - one seam per caller: checkouts, their results and the identity rule
@@ -2518,13 +2523,16 @@ def _dedupe_session_pulls(rows: list[_RepoRow]) -> None:
         row.entry["pulls"] = kept
 
 
-def _stale_record_ids(entry: dict[str, Any], *, cached_urls: Any) -> set[int]:
+def _stale_record_ids(entry: dict[str, Any], *, stale: bool, cached_urls: Any) -> set[int]:
     """Which of a row's records are cached answers.
 
-    Aggregation names the pulls no source answered fresh, so a checkout whose
-    origin was cached still keeps the records its upstream just returned.
+    A result names the pulls no source answered fresh, so a checkout whose origin
+    was cached still keeps the records its upstream just returned. A result that
+    names none falls back to the row's own verdict.
     """
-    return {id(pull) for pull in entry["pulls"] if pull.get("url") in (cached_urls or ())}
+    if cached_urls is None:
+        return {id(pull) for pull in entry["pulls"]} if stale else set()
+    return {id(pull) for pull in entry["pulls"] if pull.get("url") in cached_urls}
 
 
 def _checkout_results(
@@ -2730,7 +2738,7 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
                     entry,
                     covered[position],
                     stale,
-                    _stale_record_ids(entry, cached_urls=cached_urls),
+                    _stale_record_ids(entry, stale=stale, cached_urls=cached_urls),
                 )
             )
         linked = suggested.get(session.get("id"))
