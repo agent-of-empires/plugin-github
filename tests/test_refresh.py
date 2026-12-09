@@ -75,6 +75,15 @@ def _make_submodule(parent, name):
     return parent / name
 
 
+def _configured_remotes(path, trusted, host):
+    """Every remote the checkout configured on ``host``, origin first.
+
+    The autouse patch is origin-only; tests about another configured remote
+    replace just that patch, leaving the shared ``gh`` discovery stub installed.
+    """
+    return [item[1:] for item in remote_owner_repos(path, trusted) if item[0].name == host]
+
+
 @pytest.fixture(autouse=True)
 def _clear_cache(monkeypatch):
     # Polling fixtures model a plain origin-only checkout; test_lookup exercises
@@ -3107,8 +3116,8 @@ def test_remotes_unreadable_falls_back_to_origin(monkeypatch, tmp_path):
     sessions = [{"id": "s1", "project_path": str(ws)}]
     probed: list[str] = []
 
-    # Undo the autouse origin-only patch so refresh asks the real resolver.
-    monkeypatch.undo()
+    # Ask the real resolver instead of the autouse origin-only patch; the read is
+    # what this test breaks, and the shared ``gh`` discovery stub stays installed.
     monkeypatch.setattr(refresh, "_remote_repos", lambda _path, _trusted, _host: [])  # the read that failed
 
     def handler(request):
@@ -4217,8 +4226,9 @@ def test_a_link_to_the_upstream_repository_joins_a_fork_checkout(tmp_path, monke
     ws.mkdir()
     _make_repo(ws / "r", remote="https://github.com/me/fork.git")
     _git(ws / "r", "remote", "add", "upstream", "https://github.com/o/r.git")
-    # Undo the autouse origin-only patch: this test is about a configured upstream.
-    monkeypatch.undo()
+    # Replace the autouse origin-only patch only: this test is about a configured
+    # upstream, and the shared ``gh`` discovery stub has to stay installed.
+    monkeypatch.setattr(refresh, "_remote_repos", _configured_remotes)
     sessions = [{"id": "s1", "project_path": str(ws), "suggestion": _linked()}]
     linked_pull = _gql_node(number=42)
     linked_pull["headRepository"] = {"name": "r", "owner": {"login": "them"}}
@@ -4236,7 +4246,7 @@ def test_a_detached_fork_checkout_still_covers_its_upstream(tmp_path, monkeypatc
     _make_repo(ws / "r", remote="https://github.com/me/fork.git")
     _git(ws / "r", "remote", "add", "upstream", "https://github.com/o/r.git")
     _git(ws / "r", "checkout", "--detach", "HEAD")
-    monkeypatch.undo()
+    monkeypatch.setattr(refresh, "_remote_repos", _configured_remotes)
     sessions = [{"id": "s1", "project_path": str(ws), "suggestion": _linked()}]
     linked_pull = _gql_node(number=42)
     linked_pull["headRepository"] = {"name": "r", "owner": {"login": "them"}}
@@ -4660,13 +4670,17 @@ class _ThreadPageClient:
 
     host = SimpleNamespace(name="github.com")
 
-    def __init__(self, node, page):
+    def __init__(self, node, page, errors=None):
         self.node = node
         self.page = page
+        self.errors = errors
 
     def post_graphql(self, query, variables):
         if "$id: ID!" in query:
-            return {"data": {"rateLimit": {"remaining": 5000}, **self.page}}
+            answer = {"data": {"rateLimit": {"remaining": 5000}, **self.page}}
+            if self.errors is not None:
+                answer["errors"] = self.errors
+            return answer
         return {
             "data": {
                 "rateLimit": {"cost": 1, "remaining": 5000, "resetAt": "x"},
@@ -4683,6 +4697,55 @@ def test_a_thread_page_that_does_not_complete_marks_the_pull_stale():
         "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}},
     }
     client = _ThreadPageClient(node, {"node": {"reviewThreads": {"pageInfo": {"hasNextPage": True}, "nodes": []}}})
+
+    entry = refresh._numbered_entry(
+        client,
+        ("github.com", "o", "r", "pr-42"),
+        42,
+        flags=refresh._NormalizeFlags(required_checks_only=False, ignore_bot_approval_recommendations=False),
+    )
+
+    assert entry is not None
+    assert entry["stale"] is True
+    assert [pull["number"] for pull in entry["pulls"]] == [42]
+
+
+def test_a_thread_page_past_the_cap_marks_the_pull_stale():
+    """The cap bounds the requests, so stopping at it with pages still pending is
+    a truncated thread answer -- not the exhausted connection it used to claim."""
+    node = {
+        **_gql_node(number=42),
+        "reviewThreads": {
+            "nodes": [{"isResolved": True}] * refresh.MAX_REVIEW_THREADS,
+            "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+        },
+    }
+    client = _ThreadPageClient(node, {"node": {"reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []}}})
+
+    entry = refresh._numbered_entry(
+        client,
+        ("github.com", "o", "r", "pr-42"),
+        42,
+        flags=refresh._NormalizeFlags(required_checks_only=False, ignore_bot_approval_recommendations=False),
+    )
+
+    assert entry is not None
+    assert entry["stale"] is True  # capped mid-connection: short of the truth
+    assert [pull["number"] for pull in entry["pulls"]] == [42]
+
+
+def test_a_thread_page_that_answers_with_errors_marks_the_pull_stale():
+    """Usable nodes on an errored page are partial data: they stay on the pull, but
+    they cannot be published as the whole thread answer."""
+    node = {
+        **_gql_node(number=42),
+        "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}},
+    }
+    client = _ThreadPageClient(
+        node,
+        {"node": {"reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": [{"isResolved": False}]}}},
+        errors=[{"message": "threads failed"}],
+    )
 
     entry = refresh._numbered_entry(
         client,
