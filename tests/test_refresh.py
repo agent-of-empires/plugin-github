@@ -3,6 +3,7 @@
 Discovery uses real temp git repos (cheap); GitHub lookups use a MockTransport.
 """
 
+import os
 import json
 import time
 import logging
@@ -4224,6 +4225,37 @@ def test_a_link_to_the_upstream_repository_joins_a_fork_checkout(tmp_path, monke
     repo = snap["sessions"][0]["repos"][0]
     assert repo["repo"] == "me/fork"
     assert [pull["number"] for pull in repo["pulls"]] == [42]
+
+
+def test_a_detached_fork_checkout_still_covers_its_upstream(tmp_path, monkeypatch):
+    """A detached checkout has no branch key, so its coverage cannot come from the
+    keyed destinations: the upstream it configured still has to count."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r", remote="https://github.com/me/fork.git")
+    _git(ws / "r", "remote", "add", "upstream", "https://github.com/o/r.git")
+    _git(ws / "r", "checkout", "--detach", "HEAD")
+    monkeypatch.undo()
+    sessions = [{"id": "s1", "project_path": str(ws), "suggestion": _linked()}]
+    linked_pull = _gql_node(number=42)
+    linked_pull["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    snap = refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(linked_pull, []))
+    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [42]
+
+
+def test_repository_coverage_is_read_per_checkout_not_per_query_key():
+    """Two worktrees of one origin share a query key but can configure different
+    remotes; neither may lend its destinations to the other."""
+    key = ("github.com", "me", "fork", "feature")
+    ident = {
+        (os.path.realpath("/a"), "feature"): ("github.com", "me/fork", key),
+        (os.path.realpath("/b"), "feature"): ("github.com", "me/fork", key),
+    }
+    remotes = {(os.path.realpath("/a"), "feature"): [("o", "r")]}
+    covered = refresh._session_repositories(ident, remotes, [("/a", "feature"), ("/b", "feature")])
+    assert ("github.com", "o/r") in covered[0]
+    assert ("github.com", "o/r") not in covered[1]
+    assert ("github.com", "me/fork") in covered[1]
 
 
 def test_a_stale_checkout_copy_yields_to_the_links_fresh_one(tmp_path):

@@ -2290,22 +2290,25 @@ def _repository_identity(key: CheckoutKey) -> tuple[str, str]:
 
 def _session_repositories(
     ident: dict[tuple[str, str | None], tuple[str | None, str | None, CheckoutKey | None]],
-    destinations: dict[CheckoutKey, list[tuple[str, str]]],
+    remotes: dict[tuple[str, str | None], list[tuple[str, str]]],
     checkouts: list[tuple[str, str | None]],
 ) -> list[set[tuple[str, str]]]:
     """The repositories each of a Session's checkouts covers, origin plus remotes.
 
     One set per checkout, in order: an ordinary upstream lookup already searches a
-    checkout's configured remotes, so a pull request in the upstream is this row's
-    pull request even when the origin is a fork of it. Identities are
-    ``(host, owner/repo)``, so a link can only ever join its own host's entry.
+    checkout's own configured remotes, so a pull request in the upstream is that
+    row's pull request even when the origin is a fork of it. Remotes are read per
+    checkout, not per query key (which unions the worktrees that share it) and not
+    through the branch key (a detached checkout has none), so one worktree never
+    lends its destinations to another and no checkout loses them. Identities are
+    ``(host, owner/repo)``, so a link can only join its own host's entry.
     """
     covered: list[set[tuple[str, str]]] = []
     for checkout, branch in checkouts:
-        host_name, repo_str, key = ident[(os.path.realpath(checkout), branch)]
+        path_key = (os.path.realpath(checkout), branch)
+        host_name, repo_str, _key = ident[path_key]
         identities = {(host_name or "", str(repo_str).lower())} if repo_str else set()
-        if key is not None:
-            identities |= {(host_name or "", f"{owner}/{repo}".lower()) for owner, repo in destinations.get(key, [])}
+        identities |= {(host_name or "", f"{owner}/{repo}".lower()) for owner, repo in remotes.get(path_key, [])}
         covered.append(identities)
     return covered
 
@@ -2420,13 +2423,17 @@ def _resolve_checkouts(
     list[tuple[dict[str, Any], list[tuple[str, str | None]]]],
     dict[tuple[str, str | None], tuple[str | None, str | None, CheckoutKey | None]],
     dict[CheckoutKey, list[tuple[str, str]]],
+    dict[tuple[str, str | None], list[tuple[str, str]]],
 ]:
     """Discover each session's checkouts, then each checkout's identity and remotes.
 
     Returns the per-session checkout pairs, the identity map keyed by
-    ``(realpath, branch)``, and the destinations keyed by query key. Remotes are
-    read per checkout: two worktrees of one origin can declare different ones, so
-    a shared list would search destinations another checkout never configured.
+    ``(realpath, branch)``, the destinations keyed by query key, and the remotes
+    keyed by the same ``(realpath, branch)``. Remotes are read per checkout: two
+    worktrees of one origin can declare different ones, so a shared list would
+    search destinations another checkout never configured, and the per-checkout
+    copy is what the link matching uses (a detached checkout has a key of
+    ``None`` and so appears in no destinations entry).
     """
 
     def _discover(session: dict[str, Any]) -> list[tuple[str, str | None]]:
@@ -2451,6 +2458,7 @@ def _resolve_checkouts(
                 reps.setdefault((os.path.realpath(checkout), branch), checkout)
         resolved: list[_Resolved] = list(pool.map(_checkout, reps.items()))
     ident = {found.path_key: (found.host, found.repo, found.key) for found in resolved}
+    remotes = {found.path_key: found.remotes for found in resolved}
     # Union, not overwrite: two worktrees of one origin share a query key but
     # can declare different remotes. Both are real destinations for that key.
     destinations: dict[CheckoutKey, list[tuple[str, str]]] = {}
@@ -2458,13 +2466,13 @@ def _resolve_checkouts(
         if found.key is not None:
             merged = destinations.setdefault(found.key, [])
             merged.extend(repo for repo in found.remotes if repo not in merged)
-    return per_session, ident, destinations
+    return per_session, ident, destinations, remotes
 
 
 def _suggested_pulls(
     per_session: list[tuple[dict[str, Any], list[tuple[str, str | None]]]],
     ident: dict[tuple[str, str | None], tuple[str | None, str | None, CheckoutKey | None]],
-    destinations: dict[CheckoutKey, list[tuple[str, str]]],
+    remotes: dict[tuple[str, str | None], list[tuple[str, str]]],
 ) -> dict[Any, CheckoutKey]:
     """The pull each suggestion-linked Session was started for, keyed by Session id.
 
@@ -2478,7 +2486,7 @@ def _suggested_pulls(
         if key is None:
             continue
         named = _repository_identity(key)
-        if any(named in covered for covered in _session_repositories(ident, destinations, checkouts)):
+        if any(named in covered for covered in _session_repositories(ident, remotes, checkouts)):
             suggested[session.get("id")] = key
     return suggested
 
@@ -2513,10 +2521,10 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
     """
 
     trusted = trusted if trusted is not None else discover_trusted_hosts(env or SystemEnvironment())
-    per_session, ident, destinations = _resolve_checkouts(sessions, settings, trusted, force=force)
+    per_session, ident, destinations, remotes = _resolve_checkouts(sessions, settings, trusted, force=force)
     # The pull request each suggestion-linked Session was started for, keyed by
     # Session id so it can be merged into that Session's own repo entries.
-    suggested = _suggested_pulls(per_session, ident, destinations)
+    suggested = _suggested_pulls(per_session, ident, remotes)
     fetched, linked_fetched, auth_present = _fetch_all(
         destinations,
         env,
@@ -2534,7 +2542,7 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
     for session, checkouts in per_session:
         repos: list[dict[str, Any]] = []
         rows: list[tuple[dict[str, Any], set[tuple[str, str]], bool]] = []
-        covered = _session_repositories(ident, destinations, checkouts)
+        covered = _session_repositories(ident, remotes, checkouts)
         session_keys: list[CheckoutKey] = []
         for position, (checkout, branch) in enumerate(checkouts):
             host_name, repo_str, key = ident[(os.path.realpath(checkout), branch)]
