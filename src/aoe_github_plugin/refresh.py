@@ -1162,9 +1162,9 @@ def _paginate_threads(client: GitHubClient, pull_node: dict[str, Any]) -> bool:
     ``MAX_REVIEW_THREADS`` and fail-soft: any error keeps the first page rather
     than blanking comments (the next refresh retries the tail).
 
-    Returns whether every page was read: a tail that failed leaves the unresolved
-    count short of the truth, which the caller publishes as stale rather than
-    claiming the pull is current."""
+    Returns whether every thread was read: a failed, errored, or capped tail leaves
+    the unresolved count short of the truth, which the caller publishes as stale
+    rather than claiming the pull is current."""
     host = client.host.name
     threads = pull_node.get("reviewThreads")
     node_id = pull_node.get("id")
@@ -1173,6 +1173,7 @@ def _paginate_threads(client: GitHubClient, pull_node: dict[str, Any]) -> bool:
     nodes = threads["nodes"]
     page = threads.get("pageInfo") or {}
     cursor = page.get("endCursor")
+    whole_pages = True
     try:
         while page.get("hasNextPage") and isinstance(cursor, str) and len(nodes) < MAX_REVIEW_THREADS:
             with _cache_lock:
@@ -1192,11 +1193,20 @@ def _paginate_threads(client: GitHubClient, pull_node: dict[str, Any]) -> bool:
             nodes.extend(more[: MAX_REVIEW_THREADS - len(nodes)])  # never overshoot the cap on a full last page
             page = conn.get("pageInfo") or {}
             cursor = page.get("endCursor")
+            if data.get("errors"):
+                # The usable nodes stay on the pull, but an errored page is only
+                # part of the answer and cannot be published as the whole of it.
+                whole_pages = False
+                break
     except (RateLimitedError, GitHubError) as exc:
         if isinstance(exc, RateLimitedError):
             _set_backoff("graphql", host=host)
         return False
-    return True
+    # The loop also ends at the thread bound with pages still pending, which is a
+    # truncated answer (an unresolved thread can hide past the cap), not an
+    # exhausted connection: only ``hasNextPage: false`` completes the answer.
+    exhausted = not (page.get("hasNextPage") and isinstance(cursor, str))
+    return whole_pages and exhausted
 
 
 def _same_pull_set(basic: list[dict[str, Any]], rich: dict[str, Any] | None) -> bool:
