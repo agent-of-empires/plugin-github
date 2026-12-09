@@ -2383,9 +2383,10 @@ def _place_linked_pull(row: _RepoRow, linked_by_url: dict[Any, dict[str, Any]], 
         shown = True
         if pull.get("stack_only") or (row.served_stale(pull) and not linked_stale):
             stack = pull.get("stack")
-            merged.append({**direct, "stack": stack} if stack else direct)
-            if not linked_stale:
-                row.fresh_urls.add(str(pull.get("url")))
+            placed = {**direct, "stack": stack} if stack else direct
+            merged.append(placed)
+            if linked_stale:
+                row.stale_ids.add(id(placed))
         else:
             merged.append(pull)
     row.entry["pulls"] = merged
@@ -2435,8 +2436,8 @@ def _merge_suggested_pull(
         # No row shows it yet: it belongs to the first row covering the link.
         first = covering[0]
         first.entry["pulls"] = list(first.entry["pulls"]) + list(linked_by_url.values())
-        if not linked_stale:
-            first.fresh_urls |= {str(url) for url in linked_by_url}
+        if linked_stale:
+            first.stale_ids |= {id(pull) for pull in linked_by_url.values()}
     # With a pull in hand there is real data, so a failed checkout lookup no longer
     # stands in front of it -- the rule the numbered path applies too. Its failure
     # still counts in the Session's freshness, which is tracked separately.
@@ -2458,11 +2459,16 @@ class _RepoRow:
     entry: dict[str, Any]
     identities: set[tuple[str, str]]
     stale: bool
-    fresh_urls: set[str] = field(default_factory=set)
+    stale_ids: set[int] = field(default_factory=set)
 
     def served_stale(self, pull: dict[str, Any]) -> bool:
-        """Whether this row's copy of ``pull`` is a cached answer."""
-        return self.stale and pull.get("url") not in self.fresh_urls
+        """Whether this row's copy of ``pull`` is a cached answer.
+
+        Recorded per record, not read off the row: a fresh checkout can return a
+        stack pointer that a stale link answer then promotes, leaving one row
+        holding both a current and a cached pull.
+        """
+        return id(pull) in self.stale_ids
 
 
 def _hand_over_stack(home: list[dict[str, Any]], url: Any, stack: Any) -> None:
@@ -2512,6 +2518,17 @@ def _dedupe_session_pulls(rows: list[_RepoRow]) -> None:
         row.entry["pulls"] = kept
 
 
+def _stale_record_ids(entry: dict[str, Any], *, stale: bool, cached_urls: Any) -> set[int]:
+    """Which of a row's records are cached answers.
+
+    Either the whole row's, or the pulls only a stale upstream fallback returned
+    while the origin answered.
+    """
+    if stale:
+        return {id(pull) for pull in entry["pulls"]}
+    return {id(pull) for pull in entry["pulls"] if pull.get("url") in (cached_urls or ())}
+
+
 def _checkout_results(
     by_checkout: dict[CheckoutKey, list[RepoKey]], fetched: dict[RepoKey, dict[str, Any]]
 ) -> dict[CheckoutKey, dict[str, Any]]:
@@ -2520,12 +2537,23 @@ def _checkout_results(
     for key, candidates in by_checkout.items():
         origin = fetched[candidates[0]]
         pulls = {}
+        cached: set[str] = set()
+        answered: set[str] = set()
         for candidate in candidates:
-            for pull in fetched[candidate].get("pulls", []):
+            source = fetched[candidate]
+            for pull in source.get("pulls", []):
                 pulls[pull["url"]] = pull
+                if source.get("_stale"):
+                    cached.add(pull["url"])
+                else:
+                    answered.add(pull["url"])
         result = _pulls_result(list(pulls.values()), fresh=not origin.get("_stale"), stale=bool(origin.get("_stale")))
         if origin.get("error"):
             result["error"] = origin["error"]
+        # A pull only an upstream fallback returned is stale whatever the origin
+        # said, so aggregation keeps that per record rather than per checkout.
+        if cached - answered:
+            result["_cached_urls"] = cached - answered
         results[key] = result
     return results
 
@@ -2690,14 +2718,23 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
                 "error": None,
             }
             stale = False
+            cached_urls: Any = None
             if key is not None:
                 session_keys.append(("checkout", key))
                 result = fetched.get(key, {})
                 entry["pulls"] = _display_pulls(result.get("pulls", []), settings)
                 entry["error"] = result.get("error")
                 stale = bool(result.get("_stale"))
+                cached_urls = result.get("_cached_urls")
             repos.append(entry)
-            rows.append(_RepoRow(entry, covered[position], stale))
+            rows.append(
+                _RepoRow(
+                    entry,
+                    covered[position],
+                    stale,
+                    _stale_record_ids(entry, stale=stale, cached_urls=cached_urls),
+                )
+            )
         linked = suggested.get(session.get("id"))
         if linked is not None and _merge_suggested_pull(rows, linked, linked_fetched, settings):
             # Displayed data, so the link belongs in the freshness fingerprint --

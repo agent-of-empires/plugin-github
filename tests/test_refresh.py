@@ -4478,8 +4478,8 @@ def test_a_detached_checkout_can_still_resolve_its_link(tmp_path):
     assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [42]
 
 
-def _row(entry, *, stale=False, frozen=frozenset()):
-    return refresh._RepoRow(entry, set(), stale, set(frozen))
+def _row(entry, *, stale=False, stale_ids=frozenset()):
+    return refresh._RepoRow(entry, set(), stale, set(stale_ids))
 
 
 def test_duplicate_pulls_across_rows_keep_the_freshest_record():
@@ -4488,7 +4488,8 @@ def test_duplicate_pulls_across_rows_keep_the_freshest_record():
     held = {"pulls": [{"url": "u", "title": "older", "stack": ["s"]}], "error": None}
     fresh = {"pulls": [{"url": "u", "title": "fresh"}], "error": None}
 
-    refresh._dedupe_session_pulls([_row(held, stale=True), _row(fresh)])
+    rows = [_row(held, stale=True, stale_ids={id(held["pulls"][0])}), _row(fresh)]
+    refresh._dedupe_session_pulls(rows)
 
     assert held["pulls"] == []
     assert fresh["pulls"][0]["title"] == "fresh"
@@ -4501,10 +4502,50 @@ def test_a_freshened_record_in_a_stale_row_still_wins():
     held = {"pulls": [{"url": "u", "title": "older"}], "error": None}
     other = {"pulls": [{"url": "u", "title": "cached"}], "error": None}
 
-    refresh._dedupe_session_pulls([_row(held, stale=True, frozen={"u"}), _row(other, stale=True)])
+    rows = [_row(held, stale=True), _row(other, stale=True, stale_ids={id(other["pulls"][0])})]
+    refresh._dedupe_session_pulls(rows)
 
     assert other["pulls"] == []
     assert held["pulls"][0]["title"] == "older"
+
+
+def test_a_pull_only_an_upstream_fallback_returned_keeps_its_staleness():
+    """The origin answering does not make an upstream remote's cached copy current,
+    so aggregation records which pulls came from the stale side."""
+    origin = ("github.com", "o", "r", "main")
+    upstream = ("github.com", "up", "r", "main")
+    fetched = {
+        origin: {"pulls": [{"url": "a"}], "_stale": False},
+        upstream: {"pulls": [{"url": "b"}], "_stale": True},
+    }
+
+    result = refresh._checkout_results({origin: [origin, upstream]}, fetched)[origin]
+
+    assert result["_stale"] is False
+    assert result["_cached_urls"] == {"b"}
+
+
+def test_a_stale_promotion_does_not_displace_a_fresh_direct_record():
+    """Promoting a stack pointer with a cached link answer leaves a *cached* record
+    in a fresh row, so the current CI/review state another row holds still wins."""
+    promoted = {"pulls": [{"url": "u", "title": "cached"}], "error": None}
+    direct = {"pulls": [{"url": "u", "title": "current"}], "error": None}
+
+    rows = [_row(promoted, stale_ids={id(promoted["pulls"][0])}), _row(direct)]
+    refresh._dedupe_session_pulls(rows)
+
+    assert promoted["pulls"] == []
+    assert direct["pulls"][0]["title"] == "current"
+
+
+def test_a_stale_link_answer_promotes_a_pointer_as_a_cached_record():
+    entry = {"pulls": [{"url": "u", "stack_only": True}], "error": None}
+    row = refresh._RepoRow(entry, {("github.com", "o/r")}, stale=False)
+
+    refresh._place_linked_pull(row, {"u": {"url": "u", "title": "cached"}}, linked_stale=True)
+
+    assert row.entry["pulls"][0]["title"] == "cached"
+    assert row.served_stale(row.entry["pulls"][0]) is True
 
 
 def test_a_direct_record_outranks_a_stack_pointer_across_rows():
