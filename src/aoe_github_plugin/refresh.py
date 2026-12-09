@@ -46,6 +46,7 @@ from pathlib import Path
 from datetime import datetime
 from datetime import timezone
 from collections import defaultdict
+from dataclasses import field
 from dataclasses import dataclass
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -2365,8 +2366,34 @@ def _display_pulls(pulls: list[dict[str, Any]], settings: SnapshotSettings) -> l
     return shown
 
 
+def _place_linked_pull(row: _RepoRow, linked_by_url: dict[Any, dict[str, Any]], *, linked_stale: bool) -> bool:
+    """Put a row's copies of the linked pulls where it can show them.
+
+    A stack member's pointer gives way to the real record, and so does a cached
+    copy when the link answered fresh; a fresh copy of its own is kept. Returns
+    whether the row now shows one of them.
+    """
+    shown = False
+    merged: list[dict[str, Any]] = []
+    for pull in row.entry["pulls"]:
+        direct = linked_by_url.get(pull.get("url"))
+        if direct is None:
+            merged.append(pull)
+            continue
+        shown = True
+        if pull.get("stack_only") or (row.served_stale(pull) and not linked_stale):
+            stack = pull.get("stack")
+            merged.append({**direct, "stack": stack} if stack else direct)
+            if not linked_stale:
+                row.fresh_urls.add(str(pull.get("url")))
+        else:
+            merged.append(pull)
+    row.entry["pulls"] = merged
+    return shown
+
+
 def _merge_suggested_pull(
-    rows: list[tuple[dict[str, Any], set[tuple[str, str]], bool]],
+    rows: list[_RepoRow],
     key: CheckoutKey,
     fetched: dict[CheckoutKey, dict[str, Any]],
     settings: SnapshotSettings,
@@ -2387,7 +2414,7 @@ def _merge_suggested_pull(
     read as freshly refreshed while the pull it was started for never resolved.
     """
     wanted = _repository_identity(key)
-    covering = [(entry, stale) for entry, identities, stale in rows if wanted in identities]
+    covering = [row for row in rows if wanted in row.identities]
     if not covering:
         return False
     result = fetched.get(key) or {}
@@ -2402,43 +2429,57 @@ def _merge_suggested_pull(
     # cache, so either side can be the older one -- and a stack member is promoted
     # from a pointer to the direct record the link names.
     shown = False
-    for entry, stale in covering:
-        merged: list[dict[str, Any]] = []
-        for pull in entry["pulls"]:
-            direct = linked_by_url.get(pull.get("url"))
-            if direct is None:
-                merged.append(pull)
-                continue
-            shown = True
-            if pull.get("stack_only") or (stale and not linked_stale):
-                stack = pull.get("stack")
-                merged.append({**direct, "stack": stack} if stack else direct)
-            else:
-                merged.append(pull)
-        entry["pulls"] = merged
+    for row in covering:
+        shown = _place_linked_pull(row, linked_by_url, linked_stale=linked_stale) or shown
     if not shown:
         # No row shows it yet: it belongs to the first row covering the link.
-        covering[0][0]["pulls"] = list(covering[0][0]["pulls"]) + list(linked_by_url.values())
+        first = covering[0]
+        first.entry["pulls"] = list(first.entry["pulls"]) + list(linked_by_url.values())
+        if not linked_stale:
+            first.fresh_urls |= {str(url) for url in linked_by_url}
     # With a pull in hand there is real data, so a failed checkout lookup no longer
     # stands in front of it -- the rule the numbered path applies too. Its failure
     # still counts in the Session's freshness, which is tracked separately.
-    for entry, _stale in covering:
-        if any(pull.get("url") in linked_by_url for pull in entry["pulls"]):
-            entry["error"] = None
+    for row in covering:
+        if any(pull.get("url") in linked_by_url for pull in row.entry["pulls"]):
+            row.entry["error"] = None
     return True
 
 
+@dataclass
+class _RepoRow:
+    """One repo entry of a Session, with how its pulls were obtained.
+
+    ``stale`` is the row's checkout lookup verdict, and ``fresh_urls`` names the
+    pulls in it that a fresh answer replaced: one row can hold both a cached answer
+    and a pull another lookup just returned, so freshness is per record.
+    """
+
+    entry: dict[str, Any]
+    identities: set[tuple[str, str]]
+    stale: bool
+    fresh_urls: set[str] = field(default_factory=set)
+
+    def served_stale(self, pull: dict[str, Any]) -> bool:
+        """Whether this row's copy of ``pull`` is a cached answer."""
+        return self.stale and pull.get("url") not in self.fresh_urls
+
+
 def _hand_over_stack(home: list[dict[str, Any]], url: Any, stack: Any) -> None:
-    """Give ``url``'s stack map in ``home`` to a copy of that record."""
+    """Give ``url``'s stack map in ``home`` to a copy of that record.
+
+    A stack the record already has wins unless the incoming one is longer: a
+    singleton map says nothing the record does not already know.
+    """
     for position, record in enumerate(home):
         if record.get("url") != url:
             continue
-        if stack and not record.get("stack"):
+        if stack and len(stack) > len(record.get("stack") or []):
             home[position] = {**record, "stack": stack}
         return
 
 
-def _dedupe_session_pulls(rows: list[tuple[dict[str, Any], set[tuple[str, str]], bool]]) -> None:
+def _dedupe_session_pulls(rows: list[_RepoRow]) -> None:
     """One record per pull per Session, the best-placed copy winning.
 
     The pane shows a pull once, so two rows carrying the same PR can only fight
@@ -2451,24 +2492,24 @@ def _dedupe_session_pulls(rows: list[tuple[dict[str, Any], set[tuple[str, str]],
     """
     rank: dict[Any, tuple[bool, bool]] = {}
     winner: dict[Any, int] = {}
-    for index, (entry, _identities, stale) in enumerate(rows):
-        for pull in entry["pulls"]:
+    for index, row in enumerate(rows):
+        for pull in row.entry["pulls"]:
             url = pull.get("url")
             if url is None:
                 continue
-            place = (bool(pull.get("stack_only")), stale)
+            place = (bool(pull.get("stack_only")), row.served_stale(pull))
             if url not in winner or place < rank[url]:
                 winner[url] = index
                 rank[url] = place
-    for index, (entry, _identities, _stale) in enumerate(rows):
+    for index, row in enumerate(rows):
         kept: list[dict[str, Any]] = []
-        for pull in entry["pulls"]:
+        for pull in row.entry["pulls"]:
             url = pull.get("url")
             if url is None or winner.get(url) == index:
                 kept.append(pull)
                 continue
-            _hand_over_stack(rows[winner[url]][0]["pulls"], url, pull.get("stack"))
-        entry["pulls"] = kept
+            _hand_over_stack(rows[winner[url]].entry["pulls"], url, pull.get("stack"))
+        row.entry["pulls"] = kept
 
 
 def _checkout_results(
@@ -2634,7 +2675,7 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
     out_sessions: list[dict[str, Any]] = []
     for session, checkouts in per_session:
         repos: list[dict[str, Any]] = []
-        rows: list[tuple[dict[str, Any], set[tuple[str, str]], bool]] = []
+        rows: list[_RepoRow] = []
         covered = _session_repositories(ident, remotes, checkouts)
         session_keys: list[tuple[str, CheckoutKey]] = []
         for position, (checkout, branch) in enumerate(checkouts):
@@ -2656,7 +2697,7 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
                 entry["error"] = result.get("error")
                 stale = bool(result.get("_stale"))
             repos.append(entry)
-            rows.append((entry, covered[position], stale))
+            rows.append(_RepoRow(entry, covered[position], stale))
         linked = suggested.get(session.get("id"))
         if linked is not None and _merge_suggested_pull(rows, linked, linked_fetched, settings):
             # Displayed data, so the link belongs in the freshness fingerprint --

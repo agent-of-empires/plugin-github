@@ -4395,7 +4395,7 @@ def test_a_linked_pull_only_joins_an_entry_on_its_own_host():
     entry = {"host": "a.corp", "repo": "o/r", "pulls": []}
     key = ("github.com", "o", "r", "pr-42")
     merged = refresh._merge_suggested_pull(
-        [(entry, {("a.corp", "o/r")}, False)],
+        [refresh._RepoRow(entry, {("a.corp", "o/r")}, stale=False)],
         key,
         {key: {"pulls": [_pull(42, owner="them")]}},
         refresh.DEFAULT_SNAPSHOT_SETTINGS,
@@ -4478,18 +4478,33 @@ def test_a_detached_checkout_can_still_resolve_its_link(tmp_path):
     assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [42]
 
 
+def _row(entry, *, stale=False, frozen=frozenset()):
+    return refresh._RepoRow(entry, set(), stale, set(frozen))
+
+
 def test_duplicate_pulls_across_rows_keep_the_freshest_record():
     """The pane shows a pull once, so the row order must not decide between an
     older record and the one a checkout just answered with."""
     held = {"pulls": [{"url": "u", "title": "older", "stack": ["s"]}], "error": None}
     fresh = {"pulls": [{"url": "u", "title": "fresh"}], "error": None}
-    rows = [(held, set(), True), (fresh, set(), False)]
 
-    refresh._dedupe_session_pulls(rows)
+    refresh._dedupe_session_pulls([_row(held, stale=True), _row(fresh)])
 
     assert held["pulls"] == []
     assert fresh["pulls"][0]["title"] == "fresh"
     assert fresh["pulls"][0]["stack"] == ["s"], "the stack map stays with the record"
+
+
+def test_a_freshened_record_in_a_stale_row_still_wins():
+    """A row whose checkout answer was cached can still hold a record a fresh link
+    lookup just replaced, and that record must not lose to the cached one."""
+    held = {"pulls": [{"url": "u", "title": "older"}], "error": None}
+    other = {"pulls": [{"url": "u", "title": "cached"}], "error": None}
+
+    refresh._dedupe_session_pulls([_row(held, stale=True, frozen={"u"}), _row(other, stale=True)])
+
+    assert other["pulls"] == []
+    assert held["pulls"][0]["title"] == "older"
 
 
 def test_a_direct_record_outranks_a_stack_pointer_across_rows():
@@ -4498,7 +4513,7 @@ def test_a_direct_record_outranks_a_stack_pointer_across_rows():
     pointer = {"pulls": [{"url": "u", "title": "pointer", "stack_only": True}], "error": None}
     direct = {"pulls": [{"url": "u", "title": "direct", "stack": ["s"]}], "error": None}
 
-    refresh._dedupe_session_pulls([(pointer, set(), False), (direct, set(), True)])
+    refresh._dedupe_session_pulls([_row(pointer), _row(direct, stale=True)])
 
     assert pointer["pulls"] == []
     assert direct["pulls"][0]["title"] == "direct"
@@ -4512,11 +4527,22 @@ def test_stack_transfer_copies_rather_than_rewriting_the_shared_record():
     winner = {"pulls": [shared], "error": None}
     loser = {"pulls": [{"url": "u", "stack_only": True, "stack": ["s"]}], "error": None}
 
-    refresh._dedupe_session_pulls([(winner, set(), False), (loser, set(), False)])
+    refresh._dedupe_session_pulls([_row(winner), _row(loser)])
 
     assert shared.get("stack") is None
     assert winner["pulls"][0] is not shared
     assert winner["pulls"][0]["stack"] == ["s"]
+
+
+def test_a_singleton_stack_does_not_replace_a_longer_one():
+    """A stack map that only names the pull itself says nothing the record does not
+    already know, so it must not overwrite a real stack."""
+    kept = {"pulls": [{"url": "u", "stack": ["self", "parent"]}], "error": None}
+    dropped = {"pulls": [{"url": "u", "stack_only": True, "stack": ["self"]}], "error": None}
+
+    refresh._dedupe_session_pulls([_row(kept), _row(dropped)])
+
+    assert kept["pulls"][0]["stack"] == ["self", "parent"]
 
 
 def test_a_link_does_not_copy_a_pull_another_worktree_already_shows(tmp_path):
