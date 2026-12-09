@@ -1459,19 +1459,23 @@ def _numbered_entry(
         )
         return None
     head = lookup.graphql_head(node) if isinstance(node, dict) else None
-    if head is not None and head.get("repo") is None and data.get("errors"):
-        # A field error can null ``headRepository`` on a node that did come back.
-        # Without it ownership is unprovable, and recording that as a confirmed
-        # miss would erase a pull we already know about and cache the erasure for
-        # a full window. A null head repository with no error is a real answer
-        # (the head fork is gone), so only the errored shape is unresolved.
-        return None
     # The number must name a PR whose head is this checkout's own repository: a
     # prefix of a fork's PR is not this checkout's PR, and the local branch name
     # says nothing about the head branch, so the ref half of the match is the
-    # node's own. An absent PR and a foreign head are both confirmed misses.
+    # node's own. An absent PR and a foreign head are both confirmed misses. A link
+    # owns nothing here -- it names its pull -- so none of this tests its answer.
     head_key = (owner, repo, str(head.get("ref") or ""), owner, repo) if head is not None else None
-    if not isinstance(node, dict) or head_key is None or (require_own_head and not lookup.matches_head(head, head_key)):
+    if not isinstance(node, dict) or (
+        require_own_head and (head_key is None or not lookup.matches_head(head, head_key))
+    ):
+        if require_own_head and isinstance(node, dict) and data.get("errors") and head is not None:
+            # A field error can null ``headRepository`` on a node that did come
+            # back. Without it ownership is unprovable, and recording that as a
+            # confirmed miss would erase a pull we already know about and cache the
+            # erasure for a full window. A null head repository with no error is a
+            # real answer (the head fork is gone), so only the errored shape is
+            # unresolved.
+            return None
         return {"pulls": [], "stack_key": None, "stale": False}
     # Same thread tail the branch-keyed path loads before normalising, or a pull
     # with more than one page of review threads would silently drop the rest of
@@ -1490,7 +1494,7 @@ def _numbered_entry(
     # wrong head: stacks are skipped rather than enriched from a guessed identity.
     return {
         "pulls": pulls,
-        "stack_key": (host, *head_key) if require_own_head else None,
+        "stack_key": (host, *head_key) if require_own_head and head_key is not None else None,
         "stale": bool(data.get("errors")),
     }
 
@@ -2375,6 +2379,11 @@ def _merge_suggested_pull(
                 merged.append(pull)
         merged.extend(linked_by_url.values())
         entry["pulls"] = merged
+        # With a pull in hand there is real data, so a failed checkout lookup no
+        # longer stands in front of it -- the same rule the numbered path applies.
+        # Its failure still counts in the Session's freshness, which is tracked
+        # separately from what the row displays.
+        entry["error"] = None
     return True
 
 

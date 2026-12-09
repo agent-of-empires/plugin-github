@@ -4445,6 +4445,27 @@ def test_a_pr_that_is_a_stack_member_shows_directly_once_it_is_linked(tmp_path):
     assert pulls[42]["stack"]
 
 
+def test_a_link_shows_a_pull_whose_head_repository_failed_to_load(tmp_path):
+    """A link names its pull instead of owning it, so an errored ``headRepository``
+    is no reason to throw away an otherwise usable answer."""
+    node = _gql_node(number=42)
+    node["headRefName"] = "their/fix"
+    node["headRepository"] = None
+    body = {
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 5000, "resetAt": "x"},
+            "repository": {"pullRequest": node},
+        },
+        "errors": [{"message": "headRepository: timeout"}],
+    }
+    snap = refresh.build_snapshot(
+        _suggested_session(tmp_path, _linked()), env=_Env(), transport=_numbered_transport(None, [], detail_body=body)
+    )
+    repo = snap["sessions"][0]["repos"][0]
+    assert [pull["number"] for pull in repo["pulls"]] == [42]
+    assert "freshness" not in snap["sessions"][0]  # partial data is shown, not claimed
+
+
 def test_a_detached_checkout_can_still_resolve_its_link(tmp_path):
     """A detached checkout has a repository but no branch key, so it contributes no
     branch destination; the link is resolved by the repository it names."""
@@ -4476,7 +4497,11 @@ def test_a_pr_named_checkout_keeps_its_own_verdict_beside_its_link(tmp_path):
     fork = _gql_node(number=42)
     fork["headRepository"] = {"name": "r", "owner": {"login": "them"}}
     snap = refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(fork, [], rest_status=500))
-    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [42]
+    repo = snap["sessions"][0]["repos"][0]
+    assert [pull["number"] for pull in repo["pulls"]] == [42]
+    # The resolved pull is what the row shows; the failed checkout lookup only
+    # keeps the Session from claiming its data is current.
+    assert repo["error"] is None
     assert "freshness" not in snap["sessions"][0]
 
 
