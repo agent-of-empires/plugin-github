@@ -9,6 +9,7 @@ import time
 import logging
 import threading
 import subprocess
+from types import SimpleNamespace
 from datetime import datetime
 from datetime import timezone
 from datetime import timedelta
@@ -4632,6 +4633,81 @@ def test_a_singleton_stack_does_not_replace_a_longer_one():
     assert kept["pulls"][0]["stack"] == ["self", "parent"]
 
 
+def test_an_unrelated_field_error_does_not_hide_a_foreign_head(tmp_path):
+    """Ownership is decided by the head the answer carried: a field error on
+    something else must not turn a confirmed foreign pull into an unresolved one."""
+    foreign = {**_gql_node(number=42), "headRepository": {"name": "r", "owner": {"login": "stranger"}}}
+    body = {
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 5000, "resetAt": "x"},
+            "repository": {"pullRequest": foreign},
+        },
+        "errors": [{"message": "Field 'mergeable' doesn't exist"}],
+    }
+
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-42"), env=_Env(), transport=_numbered_transport(None, [], detail_body=body)
+    )
+
+    row = snap["sessions"][0]["repos"][0]
+    assert row["pulls"] == []
+    assert row["error"] is None
+    assert (snap["sessions"][0].get("freshness") or {}).get("stale") is not True
+
+
+class _ThreadPageClient:
+    """A client whose detail query answers, but whose thread pages stop early."""
+
+    host = SimpleNamespace(name="github.com")
+
+    def __init__(self, node, page):
+        self.node = node
+        self.page = page
+
+    def post_graphql(self, query, variables):
+        if "$id: ID!" in query:
+            return {"data": {"rateLimit": {"remaining": 5000}, **self.page}}
+        return {
+            "data": {
+                "rateLimit": {"cost": 1, "remaining": 5000, "resetAt": "x"},
+                "repository": {"pullRequest": self.node},
+            }
+        }
+
+
+def test_a_thread_page_that_does_not_complete_marks_the_pull_stale():
+    """A pull's unresolved count comes from every thread page, so a page that never
+    arrived cannot be published as a current answer."""
+    node = {
+        **_gql_node(number=42),
+        "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}},
+    }
+    client = _ThreadPageClient(node, {"node": {"reviewThreads": {"pageInfo": {"hasNextPage": True}, "nodes": []}}})
+
+    entry = refresh._numbered_entry(
+        client,
+        ("github.com", "o", "r", "pr-42"),
+        42,
+        flags=refresh._NormalizeFlags(required_checks_only=False, ignore_bot_approval_recommendations=False),
+    )
+
+    assert entry is not None
+    assert entry["stale"] is True
+    assert [pull["number"] for pull in entry["pulls"]] == [42]
+
+
+def test_an_equal_copy_on_a_clean_row_is_the_one_kept():
+    """A row with an error is skipped by the badge, so keeping its copy would drop
+    the pull out of the status even though a clean row holds the same one."""
+    errored = {"pulls": [{"url": "u", "title": "same"}], "error": "boom"}
+    clean = {"pulls": [{"url": "u", "title": "same"}], "error": None}
+
+    refresh._dedupe_session_pulls([_row(errored), _row(clean)])
+
+    assert errored["pulls"] == []
+    assert len(clean["pulls"]) == 1
+
+
 def test_a_link_does_not_copy_a_pull_another_worktree_already_shows(tmp_path):
     """Two worktrees of one repository are two rows and one pane: a copy of a pull a
     row already resolved would only shadow it, so the link adds nothing there."""
@@ -4651,9 +4727,9 @@ def test_a_link_does_not_copy_a_pull_another_worktree_already_shows(tmp_path):
         env=_Env(),
         transport=_numbered_transport(None, [], branch_nodes={"fix42": [by_branch]}, by_number={42: by_link}),
     )
-    rows = snap["sessions"][0]["repos"]
-    assert [len(row["pulls"]) for row in rows] == [0, 1]
-    assert rows[1]["pulls"][0]["title"] == "fresh"
+    rows = {row["name"]: row for row in snap["sessions"][0]["repos"]}
+    assert len(rows["a"]["pulls"]) == 0
+    assert rows["b"]["pulls"][0]["title"] == "fresh"
 
 
 def test_a_linked_pull_survives_a_lost_token(tmp_path):

@@ -1146,46 +1146,57 @@ def _error_aliases(data: dict[str, Any]) -> set[str]:
     return out
 
 
-def _paginate_threads(client: GitHubClient, pull_node: dict[str, Any]) -> None:
+def _head_names_a_repository(head: Any) -> bool:
+    """Whether a head carries a readable repository identity to judge ownership by."""
+    repo = head.get("repo") if isinstance(head, dict) else None
+    if not isinstance(repo, dict):
+        return False
+    owner = repo.get("owner")
+    return bool(repo.get("name")) and isinstance(owner, dict) and bool(owner.get("login"))
+
+
+def _paginate_threads(client: GitHubClient, pull_node: dict[str, Any]) -> bool:
     """When a PR's first reviewThreads page did not cover them all (#28), fetch
     the rest by the node id and append the raw thread nodes onto ``pull_node`` IN
     PLACE, so the normalizer counts every unresolved comment. Bounded by
     ``MAX_REVIEW_THREADS`` and fail-soft: any error keeps the first page rather
-    than blanking comments (the next refresh retries the tail)."""
+    than blanking comments (the next refresh retries the tail).
+
+    Returns whether every page was read: a tail that failed leaves the unresolved
+    count short of the truth, which the caller publishes as stale rather than
+    claiming the pull is current."""
     host = client.host.name
     threads = pull_node.get("reviewThreads")
     node_id = pull_node.get("id")
-    if not isinstance(threads, dict) or not isinstance(node_id, str):
-        return
-    nodes = threads.get("nodes")
-    if not isinstance(nodes, list):
-        return
+    if not isinstance(threads, dict) or not isinstance(node_id, str) or not isinstance(threads.get("nodes"), list):
+        return True
+    nodes = threads["nodes"]
     page = threads.get("pageInfo") or {}
     cursor = page.get("endCursor")
     try:
         while page.get("hasNextPage") and isinstance(cursor, str) and len(nodes) < MAX_REVIEW_THREADS:
             with _cache_lock:
                 if time.monotonic() < _backoff[host]["graphql"]["until"]:
-                    return  # the GraphQL gate tripped (e.g. the batched query armed it); stop here
+                    return False  # the GraphQL gate tripped (e.g. the batched query armed it); stop here
             data = client.post_graphql(graphql.THREADS_PAGE_QUERY, {"id": node_id, "cursor": cursor})
             _observe_rate_limit(
                 ((data.get("data") or {}).get("rateLimit") or {}), host=host, kind="threads", repo="-", aliases=1
             )
             if _graphql_rate_limited(data):
                 _set_backoff("graphql", ((data.get("data") or {}).get("rateLimit") or {}).get("resetAt"), host=host)
-                return
+                return False
             conn = ((data.get("data") or {}).get("node") or {}).get("reviewThreads") or {}
             more = [n for n in (conn.get("nodes") or []) if isinstance(n, dict)]
             if not more:
-                break
+                return False
             nodes.extend(more[: MAX_REVIEW_THREADS - len(nodes)])  # never overshoot the cap on a full last page
             page = conn.get("pageInfo") or {}
             cursor = page.get("endCursor")
-    except RateLimitedError:
-        _set_backoff("graphql", host=host)
-        return
-    except GitHubError:
-        return
+    except (RateLimitedError, GitHubError) as exc:
+        if isinstance(exc, RateLimitedError):
+            _set_backoff("graphql", host=host)
+        return False
+    return True
 
 
 def _same_pull_set(basic: list[dict[str, Any]], rich: dict[str, Any] | None) -> bool:
@@ -1469,19 +1480,20 @@ def _numbered_entry(
     if not isinstance(node, dict) or (
         require_own_head and (head_key is None or not lookup.matches_head(head, head_key))
     ):
-        if require_own_head and isinstance(node, dict) and data.get("errors") and head is not None:
+        if require_own_head and isinstance(node, dict) and data.get("errors") and not _head_names_a_repository(head):
             # A field error can null ``headRepository`` on a node that did come
             # back. Without it ownership is unprovable, and recording that as a
             # confirmed miss would erase a pull we already know about and cache the
             # erasure for a full window. A null head repository with no error is a
-            # real answer (the head fork is gone), so only the errored shape is
-            # unresolved.
+            # real answer (the head fork is gone), and a head that survived an
+            # unrelated field error still disproves ownership, so only the
+            # unreadable shape is unresolved.
             return None
         return {"pulls": [], "stack_key": None, "stale": False}
     # Same thread tail the branch-keyed path loads before normalising, or a pull
     # with more than one page of review threads would silently drop the rest of
     # its unresolved comments simply because it was found by number.
-    _paginate_threads(client, node)
+    threads_complete = _paginate_threads(client, node)
     pulls = graphql.normalize_connection(
         {"nodes": [node], "pageInfo": {"hasNextPage": False, "endCursor": None}},
         required_checks_only=flags.required_checks_only,
@@ -1496,7 +1508,7 @@ def _numbered_entry(
     return {
         "pulls": pulls,
         "stack_key": (host, *head_key) if require_own_head and head_key is not None else None,
-        "stale": bool(data.get("errors")),
+        "stale": bool(data.get("errors")) or not threads_complete,
     }
 
 
@@ -2501,14 +2513,16 @@ def _dedupe_session_pulls(rows: list[_RepoRow]) -> None:
     stack map moves to the one that stays, as a copy: pull objects are shared with
     the caches, and a Session's assembly may not rewrite another's view.
     """
-    rank: dict[Any, tuple[bool, bool]] = {}
+    rank: dict[Any, tuple[bool, bool, bool]] = {}
     winner: dict[Any, int] = {}
     for index, row in enumerate(rows):
         for pull in row.entry["pulls"]:
             url = pull.get("url")
             if url is None:
                 continue
-            place = (bool(pull.get("stack_only")), row.served_stale(pull))
+            # A row carrying an error is skipped by the badge and status, so an
+            # equal copy on a clean row is the one worth keeping.
+            place = (bool(pull.get("stack_only")), row.served_stale(pull), bool(row.entry.get("error")))
             if url not in winner or place < rank[url]:
                 winner[url] = index
                 rank[url] = place
