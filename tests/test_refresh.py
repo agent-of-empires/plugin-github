@@ -1886,6 +1886,92 @@ def test_thread_pagination_stops_and_backs_off_on_rate_limit(tmp_path):
     assert refresh._backoff["github.com"]["graphql"]["until"] > time.monotonic()
 
 
+def test_a_short_thread_tail_keeps_the_pull_but_not_a_current_stamp(tmp_path):
+    """The unresolved count comes from every thread page, so a tail that never
+    arrived leaves the pull on the row yet must not be published as current."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r")
+    sessions = [{"id": "s1", "project_path": str(ws)}]
+    base = _gql_node(number=7)
+    base["reviewThreads"] = {
+        "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+        "nodes": [_thread("a.py", "first")],
+    }
+
+    def handler(request):
+        if _is_graphql(request):
+            if _graphql_kind(request) == "discover":
+                return _owned(7)
+            query = json.loads(request.content.decode())["query"]
+            if "$id: ID!" in query:  # the tail page never arrives
+                return httpx.Response(502)
+            body = {
+                "data": {
+                    "rateLimit": {"remaining": 5000, "resetAt": "x"},
+                    "repository": _alias_repo(request, {"feature": [base]}),
+                }
+            }
+            return httpx.Response(200, json=body)
+        return httpx.Response(200, headers={"ETag": 'W/"v1"'}, json=[_pull()])
+
+    snap = refresh.build_snapshot(sessions, env=_Env(), transport=httpx.MockTransport(handler))
+
+    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [7]
+    # A short tail undercounts unresolved comments, so no current stamp is claimed.
+    assert snap["sessions"][0].get("freshness") is None
+
+
+def test_an_errored_thread_page_still_reads_the_pages_after_it(tmp_path):
+    """A field error on one page is partial data, not the end of the connection:
+    the later pages still hold comments the row has to count."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r")
+    sessions = [{"id": "s1", "project_path": str(ws)}]
+    base = _gql_node(number=7)
+    base["reviewThreads"] = {
+        "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+        "nodes": [_thread("a.py", "first")],
+    }
+    pages = []
+
+    def handler(request):
+        if _is_graphql(request):
+            if _graphql_kind(request) == "discover":
+                return _owned(7)
+            query = json.loads(request.content.decode())["query"]
+            if "$id: ID!" in query:
+                pages.append(1)
+                tail = {
+                    "rateLimit": {"remaining": 5000, "resetAt": "x"},
+                    "node": {
+                        "reviewThreads": {
+                            "pageInfo": {"hasNextPage": len(pages) == 1, "endCursor": "c2"},
+                            "nodes": [_thread(f"{len(pages)}.py", "more")],
+                        }
+                    },
+                }
+                if len(pages) == 1:  # this page errors but still offers the next
+                    return httpx.Response(200, json={"data": tail, "errors": [{"message": "boom"}]})
+                return httpx.Response(200, json={"data": tail})
+            body = {
+                "data": {
+                    "rateLimit": {"remaining": 5000, "resetAt": "x"},
+                    "repository": _alias_repo(request, {"feature": [base]}),
+                }
+            }
+            return httpx.Response(200, json=body)
+        return httpx.Response(200, headers={"ETag": 'W/"v1"'}, json=[_pull()])
+
+    snap = refresh.build_snapshot(sessions, env=_Env(), transport=httpx.MockTransport(handler))
+    comments = snap["sessions"][0]["repos"][0]["pulls"][0]["comments"]
+
+    assert [c["path"] for c in comments["items"]] == ["a.py", "1.py", "2.py"]
+    # Part of the answer was errored, so it still cannot claim to be current.
+    assert snap["sessions"][0].get("freshness") is None
+
+
 def test_graphql_backoff_does_not_block_rest_probe(tmp_path):
     # The core of #62: with only the GraphQL budget exhausted, the cheap REST
     # probe must still run and discover the branch's open PR. GraphQL must not be
@@ -4731,6 +4817,27 @@ def test_a_thread_page_past_the_cap_marks_the_pull_stale():
 
     assert entry is not None
     assert entry["stale"] is True  # capped mid-connection: short of the truth
+    assert [pull["number"] for pull in entry["pulls"]] == [42]
+
+
+def test_a_pending_thread_page_with_no_cursor_marks_the_pull_stale():
+    """A connection that claims another page we have no cursor for is truncated,
+    not exhausted, so the pull it produces cannot be published as current."""
+    node = {
+        **_gql_node(number=42),
+        "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": None}},
+    }
+    client = _ThreadPageClient(node, {"node": {"reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []}}})
+
+    entry = refresh._numbered_entry(
+        client,
+        ("github.com", "o", "r", "pr-42"),
+        42,
+        flags=refresh._NormalizeFlags(required_checks_only=False, ignore_bot_approval_recommendations=False),
+    )
+
+    assert entry is not None
+    assert entry["stale"] is True
     assert [pull["number"] for pull in entry["pulls"]] == [42]
 
 

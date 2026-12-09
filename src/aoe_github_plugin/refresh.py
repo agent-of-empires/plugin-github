@@ -1191,22 +1191,35 @@ def _paginate_threads(client: GitHubClient, pull_node: dict[str, Any]) -> bool:
             if not more:
                 return False
             nodes.extend(more[: MAX_REVIEW_THREADS - len(nodes)])  # never overshoot the cap on a full last page
+            if data.get("errors"):
+                # The usable nodes stay on the pull and later pages are still
+                # worth reading, but a field error here makes the whole answer
+                # partial even when the remaining pages arrive.
+                whole_pages = False
             page = conn.get("pageInfo") or {}
             cursor = page.get("endCursor")
-            if data.get("errors"):
-                # The usable nodes stay on the pull, but an errored page is only
-                # part of the answer and cannot be published as the whole of it.
-                whole_pages = False
-                break
     except (RateLimitedError, GitHubError) as exc:
         if isinstance(exc, RateLimitedError):
             _set_backoff("graphql", host=host)
         return False
-    # The loop also ends at the thread bound with pages still pending, which is a
-    # truncated answer (an unresolved thread can hide past the cap), not an
-    # exhausted connection: only ``hasNextPage: false`` completes the answer.
-    exhausted = not (page.get("hasNextPage") and isinstance(cursor, str))
-    return whole_pages and exhausted
+    # The loop also ends at the thread bound with pages still pending, and can end
+    # with a pending page it has no usable cursor for. Both are truncated answers
+    # (an unresolved thread can hide past the cap), not an exhausted connection:
+    # only a page that no longer claims a successor completes the answer.
+    return whole_pages and not page.get("hasNextPage")
+
+
+def _paginate_all_threads(client: GitHubClient, conn: dict[str, Any]) -> bool:
+    """Read every review-thread page for each PR on a page.
+
+    ``False`` means at least one PR's thread answer came back short, so the
+    unresolved counts on this page cannot be published as current.
+    """
+    complete = True
+    for node in conn.get("nodes") or []:
+        if isinstance(node, dict) and not _paginate_threads(client, node):
+            complete = False
+    return complete
 
 
 def _same_pull_set(basic: list[dict[str, Any]], rich: dict[str, Any] | None) -> bool:
@@ -1903,24 +1916,26 @@ def _apply_aliases(
             continue
         # Compute the ownership-filtered signature before thread pagination.
         digest = graphql.digest_signature(conn)
-        for node in conn.get("nodes") or []:
-            if isinstance(node, dict):
-                _paginate_threads(client, node)
+        threads_complete = _paginate_all_threads(client, conn)
         pulls = graphql.normalize_connection(
             conn,
             required_checks_only=flags.required_checks_only,
             ignore_bot_approval_recommendations=flags.ignore_bot_approval_recommendations,
         )
         with _cache_lock:
-            _graphql_cache[cache_key] = {
-                "pulls": pulls,
-                "digest": digest,
-                "fetched_at": now,
-                "validated_at": now,
-            }
+            if threads_complete:
+                _graphql_cache[cache_key] = {
+                    "pulls": pulls,
+                    "digest": digest,
+                    "fetched_at": now,
+                    "validated_at": now,
+                }
             _retry_cooldown.pop(cache_key, None)
             _truncated_until.pop(cache_key, None)
-        out[key] = _pulls_result(pulls, fresh=True)
+        # A short thread tail undercounts unresolved comments, so the answer is
+        # shown but neither cached nor published as current: the next tick
+        # re-reads it rather than serving the partial count for a full window.
+        out[key] = _pulls_result(pulls, fresh=threads_complete, stale=not threads_complete)
     return out
 
 
