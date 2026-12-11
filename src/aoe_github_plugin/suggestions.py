@@ -943,13 +943,22 @@ _AUTHORED_DELIVERABLE = {
 }
 
 
+def _authored_read_and_deliverable(criteria: list[str]) -> tuple[str, str]:
+    """What an own-PR prompt reads first and does, over every criterion it matched."""
+    unique = list(dict.fromkeys(criteria))
+    return (
+        "; ".join(_AUTHORED_READ[criterion] for criterion in unique),
+        _and_join([_AUTHORED_DELIVERABLE[criterion] for criterion in unique]),
+    )
+
+
 def _authored_prompt(url: str, matched: list[tuple[str, str]]) -> str:
     """One prompt for a PR of the user's that matched several authored criteria at once."""
     criteria = [criterion for criterion, _ in matched]
-    deliverables = _and_join([_AUTHORED_DELIVERABLE[criterion] for criterion in criteria])
+    reads, deliverables = _authored_read_and_deliverable(criteria)
     return _draft_prompt(
         f"On {url}, this PR is yours: " + "; ".join(_AUTHORED_PROMPT[criterion] for criterion in criteria) + ".",
-        "; ".join(_AUTHORED_READ[criterion] for criterion in criteria),
+        reads,
         "write a plan that covers "
         f"{deliverables}, make the changes it calls for in the working tree and run this repo's checks",
         OWN_PR_BOUNDARY,
@@ -1194,6 +1203,165 @@ def check_backoff(enabled: set[str]) -> None:
         raise RuntimeError("GitHub rate limited; retrying after the budget resets")
 
 
+# Which side of a review a PR criterion is on. A stack is grouped only within one side, so a
+# single card's draft prompt keeps one boundary: your own PRs (the work happens) or someone
+# else's (the review is a proposal). Issue and mention items never form a stack.
+_STACK_SIDES: dict[str, str] = {
+    **dict.fromkeys(AUTHORED_CRITERIA, "authored"),
+    "review_requested": "review",
+    "re_review": "review",
+}
+
+
+def _stack_link(item: dict[str, Any]) -> tuple[str, str, str] | None:
+    """``(repository, head branch, base branch)`` for a PR item; nothing for any other kind.
+
+    Every PR item carries both branches as variables, so a stack is read straight off the
+    search results: no extra request, and no dependency on GitHub's stack endpoint.
+    """
+    if item.get("criterion") not in _STACK_SIDES:
+        return None
+    variables = item.get("variables") or {}
+    repo, branch, base = variables.get("repo"), variables.get("branch"), variables.get("base_branch")
+    if not isinstance(repo, str) or not isinstance(branch, str) or not isinstance(base, str):
+        return None
+    if not repo or not branch or not base:
+        return None
+    return repo, branch, base
+
+
+def _stack_roots(links: list[tuple[str, str, str] | None]) -> list[int]:
+    """Union-find over the base/head branch links: each item's stack root."""
+    parent = list(range(len(links)))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    heads: dict[tuple[str, str], list[int]] = {}
+    for index, link in enumerate(links):
+        if link is not None:
+            heads.setdefault((link[0], link[1]), []).append(index)
+    for index, link in enumerate(links):
+        if link is None:
+            continue
+        for base_index in heads.get((link[0], link[2]), []):
+            if base_index != index:
+                parent[find(base_index)] = find(index)
+    return [find(index) for index in range(len(links))]
+
+
+def _stack_groups(items: list[dict[str, Any]]) -> list[list[int]]:
+    """Each group of two or more stacked PR items, by item index, best-ranked first.
+
+    A stack is a run of pull requests in one repository where one PR's base branch is
+    another's head branch. PRs stacked on each other are one piece of work, so they become
+    one suggestion instead of one each. Sibling PRs off the same base share a group too.
+    """
+    links = [_stack_link(item) for item in items]
+    roots = _stack_roots(links)
+    grouped: dict[int, list[int]] = {}
+    for index, link in enumerate(links):
+        if link is not None:
+            grouped.setdefault(roots[index], []).append(index)
+    stack_groups: list[list[int]] = []
+    for indices in grouped.values():
+        by_side: dict[str, list[int]] = {}
+        for index in indices:
+            by_side.setdefault(_STACK_SIDES[items[index]["criterion"]], []).append(index)
+        stack_groups.extend(side_indices for side_indices in by_side.values() if len(side_indices) > 1)
+    return stack_groups
+
+
+def _stack_order(items: list[dict[str, Any]], indices: list[int]) -> list[int]:
+    """``indices`` from the base branch upward, keeping the rank order within a level."""
+    links = {index: _stack_link(items[index]) for index in indices}
+    by_head: dict[str, int] = {}
+    for index, link in links.items():
+        if link is not None:
+            by_head[link[1]] = index
+    depths: dict[int, int] = {}
+
+    def depth(index: int, seen: frozenset[int]) -> int:
+        if index in depths:
+            return depths[index]
+        # A real stack has no cycle; one must never loop the refresh, so stop at a repeat.
+        if index in seen:
+            return 0
+        link = links[index]
+        # Every index here came from _stack_groups, which keeps linked items only.
+        parent = by_head.get(link[2]) if link is not None else None
+        value = 0 if parent is None else 1 + depth(parent, seen | {index})
+        depths[index] = value
+        return value
+
+    return sorted(indices, key=lambda index: depth(index, frozenset()))
+
+
+def _stack_reason(items: list[dict[str, Any]], order: list[int], anchor: dict[str, Any]) -> str:
+    """The anchor's own reason, prefixed by every PR the card covers, base upward."""
+    refs = " -> ".join("#" + items[index]["source_ref"].rsplit("#", 1)[1] for index in order)
+    return clamp(f"Stack of {len(order)} PRs: {refs}; {anchor['reason']}", STRING_BYTES)
+
+
+def _stack_prompt(items: list[dict[str, Any]], order: list[int], anchor_index: int) -> str:
+    """One draft prompt for the whole stack, its PRs named from the base branch upward."""
+    anchor = items[anchor_index]
+    urls = [items[index]["source_url"] for index in order]
+    if _STACK_SIDES[anchor["criterion"]] == "authored":
+        reads, deliverables = _authored_read_and_deliverable([items[index]["criterion"] for index in order])
+        return _draft_prompt(
+            f"On {anchor['source_url']}, this PR is yours and is one of {len(urls)} stacked PRs, "
+            f"from the base upward: {', '.join(urls)}.",
+            reads,
+            "write a plan that covers "
+            f"{deliverables}, make the changes it calls for in the working tree and run this repo's checks",
+            OWN_PR_BOUNDARY,
+        )
+    return _draft_prompt(
+        f"Review the stack of {len(urls)} PRs, from the base upward: {', '.join(urls)}.",
+        "each PR's description, its diff and the existing review threads, in stack order",
+        "write your findings as one draft review per PR that still needs one, "
+        "citing the file and line each point concerns",
+        REVIEW_BOUNDARY,
+    )
+
+
+def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One item per stack, at the stack's best-ranked position; every other item unchanged.
+
+    The item keeps the best-ranked member's identity, criterion and variables (the host
+    checks them against the source's declaration), and its reason and draft prompt name
+    every PR in the stack.
+    """
+    groups = _stack_groups(items)
+    if not groups:
+        return items
+    merged_at: dict[int, dict[str, Any]] = {}
+    covered: set[int] = set()
+    for indices in groups:
+        anchor_index = min(indices)
+        order = _stack_order(items, indices)
+        anchor = items[anchor_index]
+        prompt = _stack_prompt(items, order, anchor_index)
+        merged_at[anchor_index] = {
+            **anchor,
+            "reason": _stack_reason(items, order, anchor),
+            "draft": {
+                **anchor["draft"],
+                "prompt": f"{UNTRUSTED} {clamp(prompt, PROMPT_BYTES - len(UNTRUSTED) - 1)}",
+            },
+        }
+        covered.update(index for index in indices if index != anchor_index)
+    merged: list[dict[str, Any]] = []
+    for index, item in enumerate(items):
+        if index not in covered:
+            merged.append(merged_at.get(index, item))
+    return merged
+
+
 def _rank(  # noqa: PLR0913 - keyword-only scope plumbing
     items: list[dict[str, Any]],
     *,
@@ -1204,7 +1372,7 @@ def _rank(  # noqa: PLR0913 - keyword-only scope plumbing
     ignored: set[str],
     limit: int,
 ) -> list[dict[str, Any]]:
-    """Scope-filter, rank by criterion then recency, dedupe by source and cut to ``limit``.
+    """Scope-filter, rank by criterion then recency, merge stacks, dedupe by source and cut to ``limit``.
 
     ``new_issues`` is filtered by its own scope (the general pair when it has none);
     an empty scope means unrestricted, which is also the project-repositories path.
@@ -1224,7 +1392,8 @@ def _rank(  # noqa: PLR0913 - keyword-only scope plumbing
     unique: dict[str, dict[str, Any]] = {}
     for item in items:
         unique.setdefault(item["source_url"], item)
-    return list(unique.values())[:limit]
+    # Stacks collapse before the cut, so a stack costs one of the limit's slots, not one per PR.
+    return _merge_stacks(list(unique.values()))[:limit]
 
 
 def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing

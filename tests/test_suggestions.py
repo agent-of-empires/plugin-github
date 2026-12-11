@@ -1087,6 +1087,122 @@ def test_fetch_applies_limit(monkeypatch):
     assert len(items) == 2
 
 
+# --- stacked pull requests ---------------------------------------------------------
+
+
+def _failing(head="head"):
+    return {
+        "nodes": [
+            {
+                "commit": {
+                    "oid": head,
+                    "statusCheckRollup": {
+                        "contexts": {"nodes": [_check_run("lint", "FAILURE")], "pageInfo": PAGE_DONE}
+                    },
+                }
+            }
+        ]
+    }
+
+
+def _stacked_pair(**base):
+    """Two PRs where the second is stacked on the first's head branch."""
+    bottom = _pr(number=42, url="https://github.com/acme/widgets/pull/42", headRefName="part-1", **base)
+    top = _pr(
+        number=43,
+        url="https://github.com/acme/widgets/pull/43",
+        headRefName="part-2",
+        baseRefName="part-1",
+        **base,
+    )
+    return bottom, top
+
+
+def test_stacked_own_prs_publish_one_item_covering_the_whole_stack(monkeypatch):
+    bottom = _authored_pr(
+        number=42, url="https://github.com/acme/widgets/pull/42", headRefName="part-1", commits=_failing()
+    )
+    top = _authored_pr(
+        number=43,
+        url="https://github.com/acme/widgets/pull/43",
+        headRefName="part-2",
+        baseRefName="part-1",
+        commits=_failing("head2"),
+    )
+    client = FakeClient({" author:@me": [bottom, top]})
+    items = _fetch_items(monkeypatch, client, enabled={"ci_failed"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1
+    item = items[0]
+    # The best-ranked member's identity and criterion, and the whole stack in its prose.
+    assert item["source_ref"] == "acme/widgets#42"
+    assert item["criterion"] == "ci_failed"
+    assert item["reason"] == "Stack of 2 PRs: #42 -> #43; Failing checks: lint"
+    prompt = item["draft"]["prompt"]
+    assert prompt.startswith(suggestions.UNTRUSTED)
+    assert prompt.index("https://github.com/acme/widgets/pull/42") < prompt.index(
+        "https://github.com/acme/widgets/pull/43"
+    )
+    assert suggestions.OWN_PR_BOUNDARY in prompt
+
+
+def test_stacked_review_requests_publish_one_item_covering_the_whole_stack(monkeypatch):
+    bottom, top = _stacked_pair()
+    client = FakeClient({" review-requested:@me": [bottom, top]})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1
+    item = items[0]
+    assert item["reason"] == "Stack of 2 PRs: #42 -> #43; Review requested"
+    prompt = item["draft"]["prompt"]
+    assert "Review the stack of 2 PRs" in prompt
+    assert suggestions.REVIEW_BOUNDARY in prompt
+
+
+def test_a_stack_split_across_sides_keeps_one_item_per_side(monkeypatch):
+    own = _authored_pr(
+        number=42, url="https://github.com/acme/widgets/pull/42", headRefName="part-1", commits=_failing()
+    )
+    requested = _pr(
+        number=43, url="https://github.com/acme/widgets/pull/43", headRefName="part-2", baseRefName="part-1"
+    )
+    client = FakeClient({" author:@me": [own], " review-requested:@me": [requested]})
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"ci_failed", "review_requested"},
+        repos_raw="",
+        orgs_raw="",
+    )
+    assert sorted(item["source_ref"] for item in items) == ["acme/widgets#42", "acme/widgets#43"]
+
+
+def test_branch_names_that_match_across_repositories_do_not_form_a_stack(monkeypatch):
+    left = _pr(number=1, url="https://github.com/acme/widgets/pull/1", headRefName="part-1")
+    right = _pr(
+        number=2,
+        url="https://github.com/acme/gadgets/pull/2",
+        repository={"nameWithOwner": "acme/gadgets"},
+        headRefName="part-2",
+        baseRefName="part-1",
+    )
+    client = FakeClient({" review-requested:@me": [left, right]})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert sorted(item["source_ref"] for item in items) == ["acme/gadgets#2", "acme/widgets#1"]
+
+
+def test_a_stack_takes_one_slot_of_the_limit(monkeypatch):
+    bottom, top = _stacked_pair()
+    client = FakeClient({" review-requested:@me": [bottom, top]})
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested"},
+        repos_raw="",
+        orgs_raw="",
+        limit_raw=1,
+    )
+    assert [item["source_ref"] for item in items] == ["acme/widgets#42"]
+
+
 # --- state revalidation -------------------------------------------------------------
 
 
