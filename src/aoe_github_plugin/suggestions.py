@@ -661,25 +661,13 @@ def _identity(node: dict[str, Any]) -> tuple[str, int] | None:
     return repo, number
 
 
-def _state_targets(item: dict[str, Any]) -> list[tuple[str, int]]:
-    """``(owner/repo, number)`` for every source an item represents, before ``short_ref`` trims it.
-
-    A stack card represents each of its members, so all of their refs are revalidated, not
-    only the one the card is keyed by.
-    """
-    refs: list[Any] = [item.get("source_ref")]
-    info = item.get(STACK_KEY)
-    members = info.get("members") if isinstance(info, dict) else None
-    if isinstance(members, list):
-        refs.extend(members)
-    targets: list[tuple[str, int]] = []
-    for ref in refs:
-        if not isinstance(ref, str) or "#" not in ref:
-            continue
-        repo, _, number = ref.rpartition("#")
-        if repo and number.isdigit():
-            targets.append((repo, int(number)))
-    return targets
+def _state_target(item: dict[str, Any]) -> tuple[str, int] | None:
+    """``(owner/repo, number)`` for an item, read from its ref before ``short_ref`` trims it."""
+    ref = item.get("source_ref")
+    if not isinstance(ref, str) or "#" not in ref:
+        return None
+    repo, _, number = ref.rpartition("#")
+    return (repo, int(number)) if repo and number.isdigit() else None
 
 
 def _state_query(targets: list[tuple[str, int]]) -> str:
@@ -720,22 +708,26 @@ def _open_states(client: GitHubClient, targets: list[tuple[str, int]]) -> dict[t
 
 
 def _drop_not_open(client: GitHubClient, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep only the items every source they represent is still open for.
+    """Keep only the items GitHub still reports as open.
 
     Every criterion's search is scoped ``is:open``, but that only holds for the moment that
     search ran: a cached or rate-limited refresh can republish an item that has merged or
-    closed since, so each item is revalidated before it is published. A stack card is
-    revalidated on all of its members and dropped whole if one of them is gone: the stack is
-    then no longer what the card describes, and the next refresh republishes whatever is
-    still stacked. The lookups ride the existing GraphQL budget (``_data`` records the spend
-    and trips the shared gate), and an item whose state cannot be read is no longer
-    actionable either.
+    closed since, so each item is revalidated before it is published. Stack members are
+    still separate items here and each is checked, so a merged member drops on its own and
+    leaves its stack's open PRs published. The lookups ride the existing GraphQL budget
+    (``_data`` records the spend and trips the shared gate), and an item whose state cannot
+    be read is no longer actionable either.
     """
-    targets = list(dict.fromkeys(target for item in items for target in _state_targets(item)))
+    targets = list(dict.fromkeys(target for target in map(_state_target, items) if target is not None))
     if not targets:
         return items
     states = _open_states(client, targets)
-    return [item for item in items if all(states.get(target) == "OPEN" for target in _state_targets(item))]
+    kept: list[dict[str, Any]] = []
+    for item in items:
+        target = _state_target(item)
+        if target is None or states.get(target) == "OPEN":
+            kept.append(item)
+    return kept
 
 
 def _pr_variables(pr: dict[str, Any]) -> dict[str, str]:
@@ -1443,8 +1435,8 @@ def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     The item keeps the best-ranked member's identity, criterion and variables (the host
     checks them against the source's declaration), and its reason and draft prompt name
-    every PR in the stack. It also records the members it covers, so each one is
-    revalidated before the card is published.
+    every PR in the stack. It runs after revalidation, so the members it merges are the
+    ones GitHub still reports as open.
     """
     groups = _stack_groups(items)
     if not groups:
@@ -1456,18 +1448,12 @@ def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         order = _stack_order(items, indices)
         anchor = items[anchor_index]
         prompt = _stack_prompt(items, order, anchor_index)
-        info = anchor.get(STACK_KEY)
         merged_at[anchor_index] = {
             **anchor,
             "reason": _stack_reason(items, order, anchor),
             "draft": {
                 **anchor["draft"],
                 "prompt": f"{UNTRUSTED} {clamp(prompt, PROMPT_BYTES - len(UNTRUSTED) - 1)}",
-            },
-            # The card represents every member, so every member's state is revalidated.
-            STACK_KEY: {
-                **(info if isinstance(info, dict) else {}),
-                "members": [items[index]["source_ref"] for index in indices],
             },
         }
         covered.update(index for index in indices if index != anchor_index)
@@ -1488,7 +1474,7 @@ def _rank(  # noqa: PLR0913 - keyword-only scope plumbing
     ignored: set[str],
     limit: int,
 ) -> list[dict[str, Any]]:
-    """Scope-filter, rank by criterion then recency, merge stacks, dedupe by source and cut to ``limit``.
+    """Scope-filter, rank by criterion then recency, dedupe by source and cut to ``limit`` stack slots.
 
     ``new_issues`` is filtered by its own scope (the general pair when it has none);
     an empty scope means unrestricted, which is also the project-repositories path.
@@ -1508,8 +1494,27 @@ def _rank(  # noqa: PLR0913 - keyword-only scope plumbing
     unique: dict[str, dict[str, Any]] = {}
     for item in items:
         unique.setdefault(item["source_url"], item)
-    # Stacks collapse before the cut, so a stack costs one of the limit's slots, not one per PR.
-    return _merge_stacks(list(unique.values()))[:limit]
+    # A stack costs one of the limit's slots, so the cut counts stack groups, not PRs. The
+    # members stay separate: each is revalidated on its own and the survivors merge after.
+    return _cut_slots(list(unique.values()), limit)
+
+
+def _cut_slots(items: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """The items inside ``limit`` suggestion slots, every member of a kept stack included."""
+    group: dict[int, int] = {}
+    for indices in _stack_groups(items):
+        for index in indices:
+            group[index] = min(indices)
+    slots: dict[int, None] = {}
+    kept: list[dict[str, Any]] = []
+    for index, item in enumerate(items):
+        slot = group.get(index, index)
+        if slot not in slots:
+            if len(slots) >= limit:
+                continue
+            slots[slot] = None
+        kept.append(item)
+    return kept
 
 
 def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
@@ -1571,17 +1576,20 @@ def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
                 suppress_decided_reviews=suppress_decided_reviews_raw is True,
             )
             # Ranked and cut first, so the revalidation spend is bounded by the published set.
-            kept = _drop_not_open(
-                client,
-                _rank(
-                    items,
-                    repos=repos,
-                    orgs=orgs,
-                    issue_repos=issue_repos,
-                    issue_orgs=issue_orgs,
-                    ignored=ignored,
-                    limit=limit,
-                ),
+            # Stacks merge after revalidation, so a member that merged meanwhile drops alone.
+            kept = _merge_stacks(
+                _drop_not_open(
+                    client,
+                    _rank(
+                        items,
+                        repos=repos,
+                        orgs=orgs,
+                        issue_repos=issue_repos,
+                        issue_orgs=issue_orgs,
+                        ignored=ignored,
+                        limit=limit,
+                    ),
+                )
             )
     except RateLimitedError as exc:
         # A GraphQL rate-limit envelope already armed the gate with its exact reset; never shorten it.

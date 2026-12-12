@@ -1281,11 +1281,13 @@ def test_a_stacked_review_card_keeps_a_members_re_review_obligation(monkeypatch)
     assert "whether each earlier point is addressed" in prompt
 
 
-def test_a_stack_with_a_member_that_is_no_longer_open_publishes_nothing(monkeypatch):
+def test_a_stack_member_that_is_no_longer_open_leaves_its_companions_published(monkeypatch):
     bottom, top = _stacked_pair()
     client = FakeClient({" review-requested:@me": [bottom, top]}, states={"acme/widgets#43": "MERGED"})
     items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
-    assert items == []
+    # The merged member drops on its own; the open one is still suggested, without it.
+    assert [item["source_ref"] for item in items] == ["acme/widgets#42"]
+    assert items[0]["reason"] == "Review requested"
 
 
 def test_a_side_split_stack_stays_base_upward(monkeypatch):

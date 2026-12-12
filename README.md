@@ -102,9 +102,9 @@ its `reason` lists the stack's PRs from the base branch upward and its draft
 prompt carries every member's requirement in that order, shortening the URL list
 rather than the draft-only boundary if the stack is too large to name in full. A
 stack costs one slot of `suggestion_limit`, and every member is revalidated
-before the snapshot is sent, so a card with a member that merged or closed
-meanwhile is dropped for that refresh. Only PRs that matched an enabled
-criterion are grouped: a PR with nothing to raise is not a member, so a missing
+before the stack is assembled, so a member that merged or closed meanwhile drops
+out alone and the rest still publish. Only PRs that matched an enabled criterion
+are grouped: a PR with nothing to raise is not a member, so a missing
 intermediate PR splits what would otherwise be one card.
 
 Scope: `suggestion_repositories` (comma-separated `owner/repo`) and
