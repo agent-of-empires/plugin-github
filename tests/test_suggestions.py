@@ -1288,6 +1288,36 @@ def test_a_stack_with_a_member_that_is_no_longer_open_publishes_nothing(monkeypa
     assert items == []
 
 
+def test_a_side_split_stack_stays_base_upward(monkeypatch):
+    # A review request sits between two of the user's own PRs: the card still orders both.
+    own_bottom = _authored_pr(
+        number=42, url="https://github.com/acme/widgets/pull/42", headRefName="part-1", commits=_failing()
+    )
+    requested = _pr(
+        number=43, url="https://github.com/acme/widgets/pull/43", headRefName="part-2", baseRefName="part-1"
+    )
+    own_top = _authored_pr(
+        number=44,
+        url="https://github.com/acme/widgets/pull/44",
+        headRefName="part-3",
+        baseRefName="part-2",
+        updatedAt="2026-10-22T10:00:00Z",
+        commits=_failing("head3"),
+    )
+    client = FakeClient({" author:@me": [own_bottom, own_top], " review-requested:@me": [requested]})
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"ci_failed", "review_requested"},
+        repos_raw="",
+        orgs_raw="",
+    )
+    card = next(item for item in items if item["reason"].startswith("Stack of"))
+    assert card["reason"] == "Stack of 2 PRs: #42 -> #44; Failing checks: lint"
+    listed = card["draft"]["prompt"].split("from the base upward: ", 1)[1]
+    assert listed.index("pull/42") < listed.index("pull/44")
+
+
 def test_a_stack_too_large_to_name_in_full_keeps_its_boundary():
     urls = [f"https://github.com/acme/widgets/pull/{number}" for number in range(1, 501)]
     subject = "Review the stack of 500 PRs, from the base upward: " + suggestions._stack_urls(urls, 2000) + "."

@@ -1333,12 +1333,17 @@ def _stack_groups(items: list[dict[str, Any]]) -> list[list[int]]:
 
 
 def _stack_order(items: list[dict[str, Any]], indices: list[int]) -> list[int]:
-    """``indices`` from the base branch upward, keeping the rank order within a level."""
-    links = {index: _stack_link(items[index]) for index in indices}
-    by_head: dict[str, int] = {}
+    """``indices`` from the base branch upward, keeping the rank order within a level.
+
+    ``items`` is every candidate, not just the members being ordered: after a side split a
+    member's direct parent can be on the other side of the review, so depth is walked over
+    the whole set even though only ``indices`` are ordered.
+    """
+    links = {index: _stack_link(item) for index, item in enumerate(items)}
+    by_head: dict[tuple[str, str], int] = {}
     for index, link in links.items():
         if link is not None and link[0] == link[1]:
-            by_head[link[2]] = index
+            by_head[(link[0], link[2])] = index
     depths: dict[int, int] = {}
 
     def depth(index: int, seen: frozenset[int]) -> int:
@@ -1348,8 +1353,7 @@ def _stack_order(items: list[dict[str, Any]], indices: list[int]) -> list[int]:
         if index in seen:
             return 0
         link = links[index]
-        # Every index here came from _stack_groups, which keeps linked items only.
-        parent = by_head.get(link[3]) if link is not None else None
+        parent = by_head.get((link[0], link[3])) if link is not None else None
         value = 0 if parent is None else 1 + depth(parent, seen | {index})
         depths[index] = value
         return value
