@@ -140,6 +140,16 @@ omits the field instead of sending an empty string. The manifest declares
 refuses the manifest, and the payload still withholds the login if the declared
 level is ever lower, because one item carrying `author` fails the whole
 `suggestions.set` batch below 33.
+A Session started from one of these suggestions carries the pull request it was
+started for in the Session list: AoE stamps the item's source on the Session
+(`suggestion.source_url` in `sessions.list`), and the plugin resolves that PR by
+number. A review-request suggestion starts a Session on a branch the PR does not
+have, and the PR's head is often the author's fork, so no branch lookup finds it;
+the link is the only handle. Once bound, the row gets the badge, status column
+and filter values every other PR-backed Session has. Only this plugin's own
+items count, and only when the PR is in a repository the Session already checks
+out. Binding needs a token, which publishing suggestions already requires.
+
 A long allowlist is split across several searches, each within GitHub's 256-character query limit.
 
 Discovery runs at startup, on the host's `suggestions.refresh`, and on the

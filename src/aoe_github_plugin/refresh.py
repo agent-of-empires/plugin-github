@@ -46,6 +46,7 @@ from pathlib import Path
 from datetime import datetime
 from datetime import timezone
 from collections import defaultdict
+from dataclasses import field
 from dataclasses import dataclass
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -141,6 +142,13 @@ MAX_BACKOFF_SECS = 3600.0
 # checkout per window rather than one per refresh.
 NUMBERED_BRANCH_RE = re.compile(r"^pr-(\d+)$")
 NUMBERED_PULL_TTL = 300.0
+# A Session started from one of this plugin's suggestions names the item it was
+# started for on ``sessions.list``. Its checkout sits on whatever branch AoE gave
+# it, which the pull request does not have, so no branch-keyed lookup finds it:
+# the link is resolved by number, the same path a ``pr-<n>`` checkout takes. Only
+# this plugin's own items are read, and only github.com URLs it publishes.
+SUGGESTION_PROVIDER_ID = "agent-of-empires.github"
+PULL_URL_RE = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/pull/(\d+)$")
 
 # (host, destination owner/repo, branch, head owner/repo)
 RepoKey = tuple[str, str, str, str, str, str]
@@ -152,7 +160,7 @@ StackRepoKey = tuple[str, str, str]
 # resolved, for `pr-<n>` checkouts. Both normalize-time booleans are part of the
 # key, like the rich-cache key, so toggling either setting does not keep serving
 # a verdict computed under the old one.
-_NumberedCacheKey = tuple[str, str, int, bool, bool]
+_NumberedCacheKey = tuple[str, str, int, bool, bool, bool]
 _numbered_pull_cache: dict[_NumberedCacheKey, dict[str, Any]] = {}
 
 
@@ -235,6 +243,12 @@ _retry_cooldown: dict[RichCacheKey, float] = {}
 # truncate again and burns shared GraphQL budget for a result that is discarded.
 GRAPHQL_TRUNCATED_RETRY = 1800.0
 _truncated_until: dict[RichCacheKey, float] = {}
+# Per-key deadline (monotonic) marking a rich entry whose last full fetch read
+# only part of the review threads. The entry itself is still the last GOOD
+# answer, so it keeps being served -- but a REST 304 must not read it as
+# revalidated: the partial tick was a new answer it failed to publish, and only
+# another complete fetch may clear the marker (#174).
+_needs_full: dict[RichCacheKey, float] = {}
 # Why an owned set stayed unproven. ``TRUNCATION_BOUNDED`` is a page certain to
 # truncate the same way (discovery exhausted its page bound against this tick's
 # fresh REST probe), so the full query cools for ``GRAPHQL_TRUNCATED_RETRY``.
@@ -404,6 +418,27 @@ def _remote_repos(path: str, trusted: dict[str, GitHubHost], host: str | None) -
         if repo is not None and repo[0].name == host and repo[1:] not in out:
             out.append(repo[1:])
     return out
+
+
+def _suggested_pull(session: dict[str, Any]) -> CheckoutKey | None:
+    """The pull request a Session was started for, as a number-only checkout key.
+
+    `sessions.list` carries the suggestion a Session came from, with the source
+    the host stamped when it claimed the link. Only this plugin's own items are
+    read: another provider's URL, or one that is not a github.com pull request,
+    says nothing about a PR here. The key's branch is the ``pr-<n>`` spelling the
+    numbered lookup already understands, so the resolution below is the same one
+    a checkout named after its PR gets.
+    """
+    suggestion = session.get("suggestion")
+    if not isinstance(suggestion, dict) or suggestion.get("provider_id") != SUGGESTION_PROVIDER_ID:
+        return None
+    url = suggestion.get("source_url")
+    match = PULL_URL_RE.match(url) if isinstance(url, str) else None
+    if match is None:
+        return None
+    owner, repo, number = match.groups()
+    return ("github.com", owner, repo, f"pr-{number}")
 
 
 def _session_checkouts(session: dict[str, Any], *, ignore_submodules: bool) -> list[tuple[str, str | None]]:
@@ -1117,46 +1152,83 @@ def _error_aliases(data: dict[str, Any]) -> set[str]:
     return out
 
 
-def _paginate_threads(client: GitHubClient, pull_node: dict[str, Any]) -> None:
+def _head_names_a_repository(head: Any) -> bool:
+    """Whether a head carries a readable repository identity to judge ownership by."""
+    repo = head.get("repo") if isinstance(head, dict) else None
+    if not isinstance(repo, dict):
+        return False
+    owner = repo.get("owner")
+    return bool(repo.get("name")) and isinstance(owner, dict) and bool(owner.get("login"))
+
+
+def _paginate_threads(client: GitHubClient, pull_node: dict[str, Any]) -> bool:
     """When a PR's first reviewThreads page did not cover them all (#28), fetch
     the rest by the node id and append the raw thread nodes onto ``pull_node`` IN
     PLACE, so the normalizer counts every unresolved comment. Bounded by
     ``MAX_REVIEW_THREADS`` and fail-soft: any error keeps the first page rather
-    than blanking comments (the next refresh retries the tail)."""
+    than blanking comments (the next refresh retries the tail).
+
+    Returns whether every thread was read: a failed, errored, capped, or
+    unreadable tail leaves the unresolved count short of the truth, which the
+    caller publishes as stale rather than claiming the pull is current."""
     host = client.host.name
     threads = pull_node.get("reviewThreads")
     node_id = pull_node.get("id")
-    if not isinstance(threads, dict) or not isinstance(node_id, str):
-        return
-    nodes = threads.get("nodes")
-    if not isinstance(nodes, list):
-        return
+    if not isinstance(threads, dict) or not isinstance(node_id, str) or not isinstance(threads.get("nodes"), list):
+        return True
+    nodes = threads["nodes"]
     page = threads.get("pageInfo") or {}
     cursor = page.get("endCursor")
+    whole_pages = True
     try:
         while page.get("hasNextPage") and isinstance(cursor, str) and len(nodes) < MAX_REVIEW_THREADS:
             with _cache_lock:
                 if time.monotonic() < _backoff[host]["graphql"]["until"]:
-                    return  # the GraphQL gate tripped (e.g. the batched query armed it); stop here
+                    return False  # the GraphQL gate tripped (e.g. the batched query armed it); stop here
             data = client.post_graphql(graphql.THREADS_PAGE_QUERY, {"id": node_id, "cursor": cursor})
             _observe_rate_limit(
                 ((data.get("data") or {}).get("rateLimit") or {}), host=host, kind="threads", repo="-", aliases=1
             )
             if _graphql_rate_limited(data):
                 _set_backoff("graphql", ((data.get("data") or {}).get("rateLimit") or {}).get("resetAt"), host=host)
-                return
+                return False
             conn = ((data.get("data") or {}).get("node") or {}).get("reviewThreads") or {}
             more = [n for n in (conn.get("nodes") or []) if isinstance(n, dict)]
             if not more:
-                break
+                return False
             nodes.extend(more[: MAX_REVIEW_THREADS - len(nodes)])  # never overshoot the cap on a full last page
+            if data.get("errors"):
+                # The usable nodes stay on the pull and later pages are still
+                # worth reading, but a field error here makes the whole answer
+                # partial even when the remaining pages arrive.
+                whole_pages = False
             page = conn.get("pageInfo") or {}
             cursor = page.get("endCursor")
-    except RateLimitedError:
-        _set_backoff("graphql", host=host)
-        return
-    except GitHubError:
-        return
+    except (RateLimitedError, GitHubError) as exc:
+        if isinstance(exc, RateLimitedError):
+            _set_backoff("graphql", host=host)
+        return False
+    # The loop also ends at the thread bound with pages still pending, and can end
+    # with a pending page it has no usable cursor for. Both are truncated answers
+    # (an unresolved thread can hide past the cap), not an exhausted connection:
+    # only a page that states ``hasNextPage: false`` completes the answer, the
+    # same test ``_needs_discovery`` applies. A ``pageInfo`` that is missing (a
+    # field error can null it) never says the page is final, so it cannot be read
+    # as exhaustion.
+    return whole_pages and page.get("hasNextPage") is False
+
+
+def _paginate_all_threads(client: GitHubClient, conn: dict[str, Any]) -> bool:
+    """Read every review-thread page for each PR on a page.
+
+    ``False`` means at least one PR's thread answer came back short, so the
+    unresolved counts on this page cannot be published as current.
+    """
+    complete = True
+    for node in conn.get("nodes") or []:
+        if isinstance(node, dict) and not _paginate_threads(client, node):
+            complete = False
+    return complete
 
 
 def _same_pull_set(basic: list[dict[str, Any]], rich: dict[str, Any] | None) -> bool:
@@ -1320,7 +1392,12 @@ class _NumberedPull:
 
 
 def _numbered_pulls(
-    client: GitHubClient, key: CheckoutKey, *, flags: _NormalizeFlags, force: bool
+    client: GitHubClient,
+    key: CheckoutKey,
+    *,
+    flags: _NormalizeFlags,
+    force: bool,
+    require_own_head: bool = True,
 ) -> _NumberedPull | None:
     """Pulls for a ``pr-<n>`` checkout, resolved by number instead of branch name.
 
@@ -1337,6 +1414,10 @@ def _numbered_pulls(
     lookup could not confirm -- a gated budget, a failed request, a rate-limit
     stop -- is returned marked stale instead of being dropped, so displayed CI
     and review data keeps its provenance.
+
+    ``require_own_head`` is what a branch name cannot prove and a suggestion link
+    does not need: a session started to review someone else's pull request names a
+    PR whose head is their fork, which is not this checkout's own repository.
     """
     number = _pr_number(key[3])
     if number is None:
@@ -1348,6 +1429,7 @@ def _numbered_pulls(
         number,
         flags.required_checks_only,
         flags.ignore_bot_approval_recommendations,
+        require_own_head,
     )
     now = time.monotonic()
     with _cache_lock:
@@ -1360,7 +1442,7 @@ def _numbered_pulls(
     # session's stamp, and hold the next attempt off for a full window. A miss (no
     # such pull, or a head in another repository) is an answer and is cached as
     # one, so an unresolved name is not re-queried on every tick either.
-    entry = None if blocked else _numbered_entry(client, key, number, flags=flags)
+    entry = None if blocked else _numbered_entry(client, key, number, flags=flags, require_own_head=require_own_head)
     if entry is None:
         entry = {
             "pulls": cached["pulls"] if cached is not None else [],
@@ -1374,7 +1456,12 @@ def _numbered_pulls(
 
 
 def _numbered_entry(
-    client: GitHubClient, key: CheckoutKey, number: int, *, flags: _NormalizeFlags
+    client: GitHubClient,
+    key: CheckoutKey,
+    number: int,
+    *,
+    flags: _NormalizeFlags,
+    require_own_head: bool = True,
 ) -> dict[str, Any] | None:
     """One by-number detail query, as the cache entry it proves.
 
@@ -1416,24 +1503,29 @@ def _numbered_entry(
         )
         return None
     head = lookup.graphql_head(node) if isinstance(node, dict) else None
-    if head is not None and head.get("repo") is None and data.get("errors"):
-        # A field error can null ``headRepository`` on a node that did come back.
-        # Without it ownership is unprovable, and recording that as a confirmed
-        # miss would erase a pull we already know about and cache the erasure for
-        # a full window. A null head repository with no error is a real answer
-        # (the head fork is gone), so only the errored shape is unresolved.
-        return None
     # The number must name a PR whose head is this checkout's own repository: a
     # prefix of a fork's PR is not this checkout's PR, and the local branch name
     # says nothing about the head branch, so the ref half of the match is the
-    # node's own. An absent PR and a foreign head are both confirmed misses.
+    # node's own. An absent PR and a foreign head are both confirmed misses. A link
+    # owns nothing here -- it names its pull -- so none of this tests its answer.
     head_key = (owner, repo, str(head.get("ref") or ""), owner, repo) if head is not None else None
-    if not isinstance(node, dict) or head_key is None or not lookup.matches_head(head, head_key):
+    if not isinstance(node, dict) or (
+        require_own_head and (head_key is None or not lookup.matches_head(head, head_key))
+    ):
+        if require_own_head and isinstance(node, dict) and data.get("errors") and not _head_names_a_repository(head):
+            # A field error can null ``headRepository`` on a node that did come
+            # back. Without it ownership is unprovable, and recording that as a
+            # confirmed miss would erase a pull we already know about and cache the
+            # erasure for a full window. A null head repository with no error is a
+            # real answer (the head fork is gone), and a head that survived an
+            # unrelated field error still disproves ownership, so only the
+            # unreadable shape is unresolved.
+            return None
         return {"pulls": [], "stack_key": None, "stale": False}
     # Same thread tail the branch-keyed path loads before normalising, or a pull
     # with more than one page of review threads would silently drop the rest of
     # its unresolved comments simply because it was found by number.
-    _paginate_threads(client, node)
+    threads_complete = _paginate_threads(client, node)
     pulls = graphql.normalize_connection(
         {"nodes": [node], "pageInfo": {"hasNextPage": False, "endCursor": None}},
         required_checks_only=flags.required_checks_only,
@@ -1443,7 +1535,36 @@ def _numbered_entry(
     # ``reviewDecision`` is read as ``commented``/``waiting``, which is an absence
     # of data presented as an answer. The usable pull is still worth showing, so
     # keep it but publish it stale -- displayed, never claimed current.
-    return {"pulls": pulls, "stack_key": (host, *head_key), "stale": bool(data.get("errors"))}
+    # A link-named pull may sit on a fork's branch, so its stack key would name the
+    # wrong head: stacks are skipped rather than enriched from a guessed identity.
+    return {
+        "pulls": pulls,
+        "stack_key": (host, *head_key) if require_own_head and head_key is not None else None,
+        "stale": bool(data.get("errors")) or not threads_complete,
+    }
+
+
+def _last_numbered_pulls(key: CheckoutKey, *, flags: _NormalizeFlags) -> list[dict[str, Any]]:
+    """The last pulls a by-number lookup cached for ``key``, without asking again.
+
+    For the case where the lookup cannot run at all (no token): the record is real
+    data the user was already shown, it just cannot be revalidated, so it is served
+    marked stale rather than dropped from the row.
+    """
+    number = _pr_number(key[3])
+    if number is None:
+        return []
+    cache_key = (
+        key[0],
+        f"{key[1]}/{key[2]}",
+        number,
+        flags.required_checks_only,
+        flags.ignore_bot_approval_recommendations,
+        False,
+    )
+    with _cache_lock:
+        cached = _numbered_pull_cache.get(cache_key)
+    return list(cached.get("pulls") or []) if cached is not None else []
 
 
 def _numbered_result(entry: dict[str, Any]) -> _NumberedPull | None:
@@ -1458,16 +1579,22 @@ def _numbered_result(entry: dict[str, Any]) -> _NumberedPull | None:
     stale = bool(entry.get("stale"))
     if not pulls and not stale:
         return None
-    return _NumberedPull(result=_pulls_result(pulls, fresh=not stale, stale=stale), stack_key=entry.get("stack_key"))
+    result = _pulls_result(pulls, fresh=not stale, stale=stale)
+    if stale:
+        # Named the same way an aggregated checkout names its cached pulls, so a
+        # failed revalidation never passes for an answered lookup downstream.
+        result["_cached_urls"] = {pull["url"] for pull in pulls if pull.get("url")}
+    return _NumberedPull(result=result, stack_key=entry.get("stack_key"))
 
 
-def _add_numbered_pulls(
+def _add_numbered_pulls(  # noqa: PLR0913 - one seam per caller: checkouts, their results and the identity rule
     client: GitHubClient,
     checkouts: list[CheckoutKey],
     out: dict[CheckoutKey, dict[str, Any]],
     *,
     flags: _NormalizeFlags,
     force: bool,
+    require_own_head: bool = True,
 ) -> None:
     """Fill in the ``pr-<n>`` checkouts the branch-keyed lookups found nothing for.
 
@@ -1478,7 +1605,7 @@ def _add_numbered_pulls(
     for key in checkouts:
         if out.get(key, {}).get("pulls"):
             continue
-        found = _numbered_pulls(client, key, flags=flags, force=force)
+        found = _numbered_pulls(client, key, flags=flags, force=force, require_own_head=require_own_head)
         if found is None:
             continue
         # The branch keys were enriched by ``_attach_stacks`` before this ran, so
@@ -1798,25 +1925,64 @@ def _apply_aliases(
             continue
         # Compute the ownership-filtered signature before thread pagination.
         digest = graphql.digest_signature(conn)
-        for node in conn.get("nodes") or []:
-            if isinstance(node, dict):
-                _paginate_threads(client, node)
+        threads_complete = _paginate_all_threads(client, conn)
         pulls = graphql.normalize_connection(
             conn,
             required_checks_only=flags.required_checks_only,
             ignore_bot_approval_recommendations=flags.ignore_bot_approval_recommendations,
         )
-        with _cache_lock:
+        # A short thread tail undercounts unresolved comments, so the answer is
+        # shown but neither cached nor published as current; a complete read
+        # replaces the cache, a short one only marks the key for a full re-read.
+        _record_full_answer(
+            key,
+            pending,
+            cache_key,
+            pulls=pulls,
+            digest=digest,
+            complete=threads_complete,
+            now=now,
+        )
+        out[key] = _pulls_result(pulls, fresh=threads_complete, stale=not threads_complete)
+    return out
+
+
+def _record_full_answer(  # noqa: PLR0913 - the answer plus the two caches it settles
+    key: RepoKey,
+    pending: dict[RepoKey, dict[str, Any]],
+    cache_key: RichCacheKey,
+    *,
+    pulls: list[dict[str, Any]],
+    digest: str | None,
+    complete: bool,
+    now: float,
+) -> None:
+    """Book-keep one alias's full answer.
+
+    A complete read becomes the new last-good cache and clears every retry
+    marker. A short review-thread read undercounts unresolved comments, so it is
+    shown but neither cached nor published as current (#174): the older entry
+    stays as the last GOOD answer, but ``_needs_full`` records that only a
+    complete fetch may revalidate it. Otherwise a later REST 304 -- which proves
+    the open-PR set, not the thread counts -- would serve that older entry as
+    current and advance the session's stamp. The cooldown bounds the retries to
+    one per window instead of one per tick.
+    """
+    with _cache_lock:
+        if complete:
             _graphql_cache[cache_key] = {
                 "pulls": pulls,
                 "digest": digest,
                 "fetched_at": now,
                 "validated_at": now,
             }
+            _needs_full.pop(cache_key, None)
             _retry_cooldown.pop(cache_key, None)
             _truncated_until.pop(cache_key, None)
-        out[key] = _pulls_result(pulls, fresh=True)
-    return out
+        else:
+            _needs_full[cache_key] = now
+    if not complete:
+        _arm_retry_cooldown([key], pending, now, reason="thread pages did not complete")
 
 
 def _fetch_chunk(
@@ -2057,10 +2223,20 @@ def _fetch_rich(
         with _cache_lock:
             cooling = now < _retry_cooldown.get(cache_key, 0.0)
             truncated = now < _truncated_until.get(cache_key, 0.0)
+            needs_full = cache_key in _needs_full
         if not force and cooling:
             # A recent non-rate failure for this key: serve what we have and
             # spend nothing until the cooldown lapses (#71). A forced refresh
             # bypasses it, since the user asked for a live attempt.
+            out[key] = _fallback_pulls(entry)
+        elif needs_full and (force or not truncated):
+            # An earlier full fetch read only part of the review threads. Until a
+            # complete one lands, no cheap path may claim the retained entry is
+            # current: a 304 confirms the open-PR set, not the unresolved counts.
+            full_pending[key] = entry
+        elif needs_full:
+            # A full query is known to truncate here, so it would be spent and
+            # discarded. Serve the last-good pulls, still marked stale.
             out[key] = _fallback_pulls(entry)
         elif not force and truncated and rich is not None and _same_pull_set(basic, rich):
             # The REST probe's current open-PR set equals the set the rich entry
@@ -2101,14 +2277,20 @@ def _fetch_rich(
     return out
 
 
-def _session_fingerprint(keys: list[CheckoutKey]) -> tuple[CheckoutKey, ...]:
-    """Stable identity for the GitHub data a session pane displays."""
+def _session_fingerprint(keys: list[tuple[str, CheckoutKey]]) -> tuple[tuple[str, CheckoutKey], ...]:
+    """Stable identity for the GitHub data a session pane displays.
+
+    Each key carries its role (``checkout`` or ``link``). A link can name the same
+    PR a checkout does, and the two are separate dependencies: a stamp earned with
+    only one of them must not be reused for a set that never succeeded, and each
+    result is counted against the dependency it belongs to.
+    """
     return tuple(sorted(set(keys)))
 
 
 def _session_freshness(
     session_id: Any,
-    fingerprint: tuple[CheckoutKey, ...],
+    fingerprint: tuple[Any, ...],
     results: list[dict[str, Any]],
     refreshed_at: str,
 ) -> dict[str, Any] | None:
@@ -2144,27 +2326,41 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
     force: bool = False,
     flags: _NormalizeFlags = DEFAULT_NORMALIZE_FLAGS,
     trusted: dict[str, GitHubHost],
-) -> tuple[dict[CheckoutKey, dict[str, Any]], dict[str, bool]]:
+    suggested: tuple[CheckoutKey, ...] = (),
+) -> tuple[dict[CheckoutKey, dict[str, Any]], dict[CheckoutKey, dict[str, Any]], dict[str, bool]]:
     """Fetch origin and upstream candidates, preserving per-host authentication.
     is ``key -> {"pulls": [...]}`` or ``key -> {"error": {...}}``. With a token,
     keys go through the REST-conditional-gated rich path and same-repo branches
     that need GraphQL share one batched query (``_fetch_rich``); without one we
     keep the basic REST open-PR path and report ``token_present_by_host[host]=False`` so the UI
-    can show the "token needed" banner. ``force`` (a manual refresh) bypasses the
+    can show the "token needed" banner. Results of the ``suggested`` link lookups
+    come back in their own map, never mixed into ``results``: a link key is
+    spelled like a ``pr-<n>`` checkout key, but it is a different identity with a
+    different ownership rule, and sharing one entry would let either answer stand
+    in for the other. ``force`` (a manual refresh) bypasses the
     staleness gate on the token path. REST probes fan out on a small bounded
     pool (#70); a separate bounded pool fetches independent host groups
     concurrently. GraphQL stays serialized within each host to respect its
     secondary limits. Results are collected in sorted host order;
     none of this touches stdin or host RPCs."""
     results: dict[CheckoutKey, dict[str, Any]] = {}
+    linked: dict[CheckoutKey, dict[str, Any]] = {}
     present: dict[str, bool] = {}
     by_host: dict[str, list[CheckoutKey]] = defaultdict(list)
     for key in sorted(destinations):
         by_host[key[0]].append(key)
+    # A link names its PR by number, so its host needs a group even when this tick
+    # has no branch-keyed destination there: a Session whose only checkout is
+    # detached (or otherwise branchless) still has a repository to enrich.
+    for key in suggested:
+        if key[0] in trusted:
+            by_host.setdefault(key[0], [])
     if not by_host:
-        return results, present
+        return results, linked, present
 
-    def fetch_host(item: tuple[str, list[CheckoutKey]]) -> tuple[str, bool, dict[CheckoutKey, dict[str, Any]]]:
+    def fetch_host(
+        item: tuple[str, list[CheckoutKey]],
+    ) -> tuple[str, bool, dict[CheckoutKey, dict[str, Any]], dict[CheckoutKey, dict[str, Any]]]:
         host_name, checkouts = item
         token = _resolve_optional_token(env, trusted[host_name])
         by_checkout: dict[CheckoutKey, list[RepoKey]] = {}
@@ -2182,18 +2378,256 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
                         zip(ordered, pool.map(lambda key: _fetch_one_basic(client, key), ordered), strict=True)
                     )
             results_by_checkout = _checkout_results(by_checkout, fetched)
+            # One lookup per distinct link, not per Session: several Sessions may
+            # name the same PR, and a forced refresh would otherwise repeat the
+            # same (possibly failing) request for each of them.
+            link_keys = sorted({key for key in suggested if key[0] == host_name})
+            linked_results: dict[CheckoutKey, dict[str, Any]] = {}
             if token is not None:
                 # A checkout named after its PR (``pr-<n>``) has no branch the
                 # branch-keyed lookups above can match; resolve its number here,
                 # while this host's client is still open.
                 _add_numbered_pulls(client, checkouts, results_by_checkout, flags=flags, force=force)
-        return host_name, token is not None, results_by_checkout
+                # Suggestions are published with a token, so a Session linked to one
+                # is resolved here too, by the number its link names -- into its own
+                # map, so a checkout on a branch of that same spelling cannot answer
+                # for it (and a fork-headed link answer cannot answer for one).
+                _add_numbered_pulls(
+                    client,
+                    link_keys,
+                    linked_results,
+                    flags=flags,
+                    force=force,
+                    require_own_head=False,
+                )
+            else:
+                # Without a token a link cannot be looked up at all. That is an
+                # unanswered dependency, not a confirmed miss: recording it keeps
+                # the Session from reading as current on a PR nobody resolved, and
+                # the last answer the by-number cache holds stays on the row so a
+                # temporary auth failure does not blank it.
+                linked_results = {
+                    key: _pulls_result(_last_numbered_pulls(key, flags=flags), fresh=False, stale=True)
+                    for key in link_keys
+                }
+        return host_name, token is not None, results_by_checkout, linked_results
 
     with ThreadPoolExecutor(max_workers=min(HOST_FETCH_WORKERS, len(by_host))) as pool:
-        for host_name, has_token, out in pool.map(fetch_host, sorted(by_host.items())):
+        for host_name, has_token, out, links in pool.map(fetch_host, sorted(by_host.items())):
             present[host_name] = has_token
             results.update(out)
-    return results, present
+            linked.update(links)
+    return results, linked, present
+
+
+def _repository_identity(key: CheckoutKey) -> tuple[str, str]:
+    """A link key as the ``(host, owner/repo)`` identity a repository entry carries."""
+    return key[0], f"{key[1]}/{key[2]}".lower()
+
+
+def _session_repositories(
+    ident: dict[tuple[str, str | None], tuple[str | None, str | None, CheckoutKey | None]],
+    remotes: dict[tuple[str, str | None], list[tuple[str, str]]],
+    checkouts: list[tuple[str, str | None]],
+) -> list[set[tuple[str, str]]]:
+    """The repositories each of a Session's checkouts covers, origin plus remotes.
+
+    One set per checkout, in order: an ordinary upstream lookup already searches a
+    checkout's own configured remotes, so a pull request in the upstream is that
+    row's pull request even when the origin is a fork of it. Remotes are read per
+    checkout, not per query key (which unions the worktrees that share it) and not
+    through the branch key (a detached checkout has none), so one worktree never
+    lends its destinations to another and no checkout loses them. Identities are
+    ``(host, owner/repo)``, so a link can only join its own host's entry.
+    """
+    covered: list[set[tuple[str, str]]] = []
+    for checkout, branch in checkouts:
+        path_key = (os.path.realpath(checkout), branch)
+        host_name, repo_str, _key = ident[path_key]
+        identities = {(host_name or "", str(repo_str).lower())} if repo_str else set()
+        identities |= {(host_name or "", f"{owner}/{repo}".lower()) for owner, repo in remotes.get(path_key, [])}
+        covered.append(identities)
+    return covered
+
+
+def _display_pulls(pulls: list[dict[str, Any]], settings: SnapshotSettings) -> list[dict[str, Any]]:
+    """Pulls shaped the way the pane reads them, not the way they were cached.
+
+    ``drop_ignored_commenters`` and ``approve_over_stale_block`` are display
+    verdicts computed from the raw record, so every path that puts a pull in
+    front of the user has to apply them: otherwise the same PR reads as
+    "commented" or "changes-pushed" only because of how it was discovered.
+    """
+    shown = [graphql.drop_ignored_commenters(pull, settings.ignored_commenters) for pull in pulls]
+    if settings.approved_overrides_stale_block:
+        shown = [graphql.approve_over_stale_block(pull) for pull in shown]
+    return shown
+
+
+def _place_linked_pull(row: _RepoRow, linked_by_url: dict[Any, dict[str, Any]], *, linked_stale: bool) -> bool:
+    """Put a row's copies of the linked pulls where it can show them.
+
+    A stack member's pointer gives way to the real record, and so does a cached
+    copy when the link answered fresh; a fresh copy of its own is kept. Returns
+    whether the row now shows one of them.
+    """
+    shown = False
+    merged: list[dict[str, Any]] = []
+    for pull in row.entry["pulls"]:
+        direct = linked_by_url.get(pull.get("url"))
+        if direct is None:
+            merged.append(pull)
+            continue
+        shown = True
+        if pull.get("stack_only") or (row.served_stale(pull) and not linked_stale):
+            stack = pull.get("stack")
+            placed = {**direct, "stack": stack} if stack else direct
+            merged.append(placed)
+            if linked_stale:
+                row.stale_ids.add(id(placed))
+        else:
+            merged.append(pull)
+    row.entry["pulls"] = merged
+    return shown
+
+
+def _merge_suggested_pull(
+    rows: list[_RepoRow],
+    key: CheckoutKey,
+    fetched: dict[CheckoutKey, dict[str, Any]],
+    settings: SnapshotSettings,
+) -> bool:
+    """Add the pull a suggestion-linked Session was started for to its repo entry.
+
+    ``rows`` pairs each repo entry with the identities it covers (origin and
+    configured remotes, see ``_session_repositories``) and whether its checkout
+    lookup served a cached answer. Only a repository the Session already covers is
+    enriched: the plugin does not invent a checkout, and a pull request in some
+    other repository has nothing to say about this row. The host is part of that
+    identity, so a public link never lands on an enterprise entry that happens to
+    name the same ``owner/repo``.
+
+    Returns whether the link applies to this Session, which is not the same as
+    whether it had a pull to show: a failed lookup is an applicable answer with
+    nothing in it, and the caller has to keep counting it, or the Session would
+    read as freshly refreshed while the pull it was started for never resolved.
+    """
+    wanted = _repository_identity(key)
+    covering = [row for row in rows if wanted in row.identities]
+    if not covering:
+        return False
+    result = fetched.get(key) or {}
+    pulls = _display_pulls(result.get("pulls") or [], settings)
+    if not pulls:
+        return True
+    linked_by_url = {pull.get("url"): pull for pull in pulls if pull.get("url")}
+    linked_stale = bool(result.get("_stale"))
+    # One record per pull per Session is what the pane keeps, so a pull some row
+    # already shows is never copied to another row: the copy could only shadow it.
+    # Where it is already shown, the fresher copy wins -- the link has its own
+    # cache, so either side can be the older one -- and a stack member is promoted
+    # from a pointer to the direct record the link names.
+    shown = False
+    for row in covering:
+        shown = _place_linked_pull(row, linked_by_url, linked_stale=linked_stale) or shown
+    if not shown:
+        # No row shows it yet: it belongs to the first row covering the link.
+        first = covering[0]
+        first.entry["pulls"] = list(first.entry["pulls"]) + list(linked_by_url.values())
+        if linked_stale:
+            first.stale_ids |= {id(pull) for pull in linked_by_url.values()}
+    # With a pull in hand there is real data, so a failed checkout lookup no longer
+    # stands in front of it -- the rule the numbered path applies too. Its failure
+    # still counts in the Session's freshness, which is tracked separately.
+    for row in covering:
+        if any(pull.get("url") in linked_by_url for pull in row.entry["pulls"]):
+            row.entry["error"] = None
+    return True
+
+
+@dataclass
+class _RepoRow:
+    """One repo entry of a Session, with how its pulls were obtained.
+
+    ``stale`` is the row's checkout lookup verdict, and ``fresh_urls`` names the
+    pulls in it that a fresh answer replaced: one row can hold both a cached answer
+    and a pull another lookup just returned, so freshness is per record.
+    """
+
+    entry: dict[str, Any]
+    identities: set[tuple[str, str]]
+    stale: bool
+    stale_ids: set[int] = field(default_factory=set)
+
+    def served_stale(self, pull: dict[str, Any]) -> bool:
+        """Whether this row's copy of ``pull`` is a cached answer.
+
+        Recorded per record, not read off the row: a fresh checkout can return a
+        stack pointer that a stale link answer then promotes, leaving one row
+        holding both a current and a cached pull.
+        """
+        return id(pull) in self.stale_ids
+
+
+def _hand_over_stack(home: list[dict[str, Any]], url: Any, stack: Any) -> None:
+    """Give ``url``'s stack map in ``home`` to a copy of that record.
+
+    A stack the record already has wins unless the incoming one is longer: a
+    singleton map says nothing the record does not already know.
+    """
+    for position, record in enumerate(home):
+        if record.get("url") != url:
+            continue
+        if stack and len(stack) > len(record.get("stack") or []):
+            home[position] = {**record, "stack": stack}
+        return
+
+
+def _dedupe_session_pulls(rows: list[_RepoRow]) -> None:
+    """One record per pull per Session, the best-placed copy winning.
+
+    The pane shows a pull once, so two rows carrying the same PR can only fight
+    over which verdict is displayed, and the row order would decide it. A direct
+    record outranks a stack member's pointer (a pointer is not a row pull at all),
+    and a row that just asked outranks one that served a cached answer; among
+    equals the first stays, so ordinary ordering is unchanged. A dropped record's
+    stack map moves to the one that stays, as a copy: pull objects are shared with
+    the caches, and a Session's assembly may not rewrite another's view.
+    """
+    rank: dict[Any, tuple[bool, bool, bool]] = {}
+    winner: dict[Any, int] = {}
+    for index, row in enumerate(rows):
+        for pull in row.entry["pulls"]:
+            url = pull.get("url")
+            if url is None:
+                continue
+            # A row carrying an error is skipped by the badge and status, so an
+            # equal copy on a clean row is the one worth keeping.
+            place = (bool(pull.get("stack_only")), row.served_stale(pull), bool(row.entry.get("error")))
+            if url not in winner or place < rank[url]:
+                winner[url] = index
+                rank[url] = place
+    for index, row in enumerate(rows):
+        kept: list[dict[str, Any]] = []
+        for pull in row.entry["pulls"]:
+            url = pull.get("url")
+            if url is None or winner.get(url) == index:
+                kept.append(pull)
+                continue
+            _hand_over_stack(rows[winner[url]].entry["pulls"], url, pull.get("stack"))
+        row.entry["pulls"] = kept
+
+
+def _stale_record_ids(entry: dict[str, Any], *, stale: bool, cached_urls: Any) -> set[int]:
+    """Which of a row's records are cached answers.
+
+    A result names the pulls no source answered fresh, so a checkout whose origin
+    was cached still keeps the records its upstream just returned. A result that
+    names none falls back to the row's own verdict.
+    """
+    if cached_urls is None:
+        return {id(pull) for pull in entry["pulls"]} if stale else set()
+    return {id(pull) for pull in entry["pulls"] if pull.get("url") in cached_urls}
 
 
 def _checkout_results(
@@ -2204,12 +2638,24 @@ def _checkout_results(
     for key, candidates in by_checkout.items():
         origin = fetched[candidates[0]]
         pulls = {}
+        cached: set[str] = set()
+        answered: set[str] = set()
         for candidate in candidates:
-            for pull in fetched[candidate].get("pulls", []):
+            source = fetched[candidate]
+            for pull in source.get("pulls", []):
                 pulls[pull["url"]] = pull
+                if source.get("_stale"):
+                    cached.add(pull["url"])
+                else:
+                    answered.add(pull["url"])
         result = _pulls_result(list(pulls.values()), fresh=not origin.get("_stale"), stale=bool(origin.get("_stale")))
         if origin.get("error"):
             result["error"] = origin["error"]
+        # A pull only an upstream fallback returned is stale whatever the origin
+        # said, so aggregation keeps that per record rather than per checkout.
+        # Always present, even empty: a result that names no cached pull must not
+        # fall back to the row's verdict, which speaks for the origin alone.
+        result["_cached_urls"] = cached - answered
         results[key] = result
     return results
 
@@ -2241,13 +2687,17 @@ def _resolve_checkouts(
     list[tuple[dict[str, Any], list[tuple[str, str | None]]]],
     dict[tuple[str, str | None], tuple[str | None, str | None, CheckoutKey | None]],
     dict[CheckoutKey, list[tuple[str, str]]],
+    dict[tuple[str, str | None], list[tuple[str, str]]],
 ]:
     """Discover each session's checkouts, then each checkout's identity and remotes.
 
     Returns the per-session checkout pairs, the identity map keyed by
-    ``(realpath, branch)``, and the destinations keyed by query key. Remotes are
-    read per checkout: two worktrees of one origin can declare different ones, so
-    a shared list would search destinations another checkout never configured.
+    ``(realpath, branch)``, the destinations keyed by query key, and the remotes
+    keyed by the same ``(realpath, branch)``. Remotes are read per checkout: two
+    worktrees of one origin can declare different ones, so a shared list would
+    search destinations another checkout never configured, and the per-checkout
+    copy is what the link matching uses (a detached checkout has a key of
+    ``None`` and so appears in no destinations entry).
     """
 
     def _discover(session: dict[str, Any]) -> list[tuple[str, str | None]]:
@@ -2272,6 +2722,7 @@ def _resolve_checkouts(
                 reps.setdefault((os.path.realpath(checkout), branch), checkout)
         resolved: list[_Resolved] = list(pool.map(_checkout, reps.items()))
     ident = {found.path_key: (found.host, found.repo, found.key) for found in resolved}
+    remotes = {found.path_key: found.remotes for found in resolved}
     # Union, not overwrite: two worktrees of one origin share a query key but
     # can declare different remotes. Both are real destinations for that key.
     destinations: dict[CheckoutKey, list[tuple[str, str]]] = {}
@@ -2279,7 +2730,29 @@ def _resolve_checkouts(
         if found.key is not None:
             merged = destinations.setdefault(found.key, [])
             merged.extend(repo for repo in found.remotes if repo not in merged)
-    return per_session, ident, destinations
+    return per_session, ident, destinations, remotes
+
+
+def _suggested_pulls(
+    per_session: list[tuple[dict[str, Any], list[tuple[str, str | None]]]],
+    ident: dict[tuple[str, str | None], tuple[str | None, str | None, CheckoutKey | None]],
+    remotes: dict[tuple[str, str | None], list[tuple[str, str]]],
+) -> dict[Any, CheckoutKey]:
+    """The pull each suggestion-linked Session was started for, keyed by Session id.
+
+    A link is only worth a lookup when the Session covers that repository (its
+    origin or a configured remote): another repository's PR cannot be shown on
+    that row, so fetching it would spend a request for nothing.
+    """
+    suggested: dict[Any, CheckoutKey] = {}
+    for session, checkouts in per_session:
+        key = _suggested_pull(session)
+        if key is None:
+            continue
+        named = _repository_identity(key)
+        if any(named in covered for covered in _session_repositories(ident, remotes, checkouts)):
+            suggested[session.get("id")] = key
+    return suggested
 
 
 def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and settings seams
@@ -2312,11 +2785,15 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
     """
 
     trusted = trusted if trusted is not None else discover_trusted_hosts(env or SystemEnvironment())
-    per_session, ident, destinations = _resolve_checkouts(sessions, settings, trusted, force=force)
-    fetched, auth_present = _fetch_all(
+    per_session, ident, destinations, remotes = _resolve_checkouts(sessions, settings, trusted, force=force)
+    # The pull request each suggestion-linked Session was started for, keyed by
+    # Session id so it can be merged into that Session's own repo entries.
+    suggested = _suggested_pulls(per_session, ident, remotes)
+    fetched, linked_fetched, auth_present = _fetch_all(
         destinations,
         env,
         transport,
+        suggested=tuple(suggested.values()),
         force=force,
         flags=_NormalizeFlags(
             required_checks_only=settings.required_checks_only,
@@ -2328,8 +2805,10 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
     out_sessions: list[dict[str, Any]] = []
     for session, checkouts in per_session:
         repos: list[dict[str, Any]] = []
-        session_keys: list[CheckoutKey] = []
-        for checkout, branch in checkouts:
+        rows: list[_RepoRow] = []
+        covered = _session_repositories(ident, remotes, checkouts)
+        session_keys: list[tuple[str, CheckoutKey]] = []
+        for position, (checkout, branch) in enumerate(checkouts):
             host_name, repo_str, key = ident[(os.path.realpath(checkout), branch)]
             entry: dict[str, Any] = {
                 "path": checkout,
@@ -2340,24 +2819,39 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
                 "pulls": [],
                 "error": None,
             }
+            stale = False
+            cached_urls: Any = None
             if key is not None:
-                session_keys.append(key)
+                session_keys.append(("checkout", key))
                 result = fetched.get(key, {})
-                pulls = [
-                    graphql.drop_ignored_commenters(p, settings.ignored_commenters) for p in result.get("pulls", [])
-                ]
-                if settings.approved_overrides_stale_block:
-                    pulls = [graphql.approve_over_stale_block(p) for p in pulls]
-                entry["pulls"] = pulls
+                entry["pulls"] = _display_pulls(result.get("pulls", []), settings)
                 entry["error"] = result.get("error")
+                stale = bool(result.get("_stale"))
+                cached_urls = result.get("_cached_urls")
             repos.append(entry)
+            rows.append(
+                _RepoRow(
+                    entry,
+                    covered[position],
+                    stale,
+                    _stale_record_ids(entry, stale=stale, cached_urls=cached_urls),
+                )
+            )
+        linked = suggested.get(session.get("id"))
+        if linked is not None and _merge_suggested_pull(rows, linked, linked_fetched, settings):
+            # Displayed data, so the link belongs in the freshness fingerprint --
+            # including when its lookup failed and displayed nothing.
+            session_keys.append(("link", linked))
+        # Two worktrees of one repository are one pane: a pull shown by both is
+        # kept once, by the row that answered most recently, whichever path put
+        # the copies there.
+        _dedupe_session_pulls(rows)
         fingerprint = _session_fingerprint(session_keys)
-        freshness = _session_freshness(
-            session.get("id"),
-            fingerprint,
-            [fetched.get(key, {}) for key in fingerprint],
-            refreshed_at,
-        )
+        # Each role reads its own result map: a checkout's verdict under a key is
+        # this Session's only when it checks that key out, and a link's only when
+        # it links it, so one Session never inherits another's failure.
+        freshness_inputs = [(linked_fetched if role == "link" else fetched).get(key, {}) for role, key in fingerprint]
+        freshness = _session_freshness(session.get("id"), fingerprint, freshness_inputs, refreshed_at)
         out_session = {
             "session_id": session.get("id"),
             "title": session.get("title") or "",
