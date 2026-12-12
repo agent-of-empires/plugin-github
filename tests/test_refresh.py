@@ -569,6 +569,9 @@ def _gql_node(number=7, state="OPEN", merged=False, draft=False, decision="APPRO
         },
         "reviews": {"nodes": []},
         "reviewThreads": {
+            # The real queries always select pageInfo, so a final page is what a
+            # fixture with one page of threads means.
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
             "nodes": [
                 {
                     "isResolved": False,
@@ -576,7 +579,7 @@ def _gql_node(number=7, state="OPEN", merged=False, draft=False, decision="APPRO
                     "line": 3,
                     "comments": {"nodes": [{"author": {"login": "al"}, "bodyText": "fix this", "url": "https://c/1"}]},
                 }
-            ]
+            ],
         },
     }
 
@@ -4826,6 +4829,27 @@ def test_a_pending_thread_page_with_no_cursor_marks_the_pull_stale():
     node = {
         **_gql_node(number=42),
         "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": None}},
+    }
+    client = _ThreadPageClient(node, {"node": {"reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []}}})
+
+    entry = refresh._numbered_entry(
+        client,
+        ("github.com", "o", "r", "pr-42"),
+        42,
+        flags=refresh._NormalizeFlags(required_checks_only=False, ignore_bot_approval_recommendations=False),
+    )
+
+    assert entry is not None
+    assert entry["stale"] is True
+    assert [pull["number"] for pull in entry["pulls"]] == [42]
+
+
+def test_a_thread_page_without_a_page_info_marks_the_pull_stale():
+    """An answer whose ``pageInfo`` never arrived says nothing about whether more
+    threads exist, so it cannot be read as an exhausted connection."""
+    node = {
+        **_gql_node(number=42),
+        "reviewThreads": {"nodes": []},
     }
     client = _ThreadPageClient(node, {"node": {"reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []}}})
 

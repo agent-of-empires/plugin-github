@@ -1162,9 +1162,9 @@ def _paginate_threads(client: GitHubClient, pull_node: dict[str, Any]) -> bool:
     ``MAX_REVIEW_THREADS`` and fail-soft: any error keeps the first page rather
     than blanking comments (the next refresh retries the tail).
 
-    Returns whether every thread was read: a failed, errored, or capped tail leaves
-    the unresolved count short of the truth, which the caller publishes as stale
-    rather than claiming the pull is current."""
+    Returns whether every thread was read: a failed, errored, capped, or
+    unreadable tail leaves the unresolved count short of the truth, which the
+    caller publishes as stale rather than claiming the pull is current."""
     host = client.host.name
     threads = pull_node.get("reviewThreads")
     node_id = pull_node.get("id")
@@ -1205,8 +1205,11 @@ def _paginate_threads(client: GitHubClient, pull_node: dict[str, Any]) -> bool:
     # The loop also ends at the thread bound with pages still pending, and can end
     # with a pending page it has no usable cursor for. Both are truncated answers
     # (an unresolved thread can hide past the cap), not an exhausted connection:
-    # only a page that no longer claims a successor completes the answer.
-    return whole_pages and not page.get("hasNextPage")
+    # only a page that states ``hasNextPage: false`` completes the answer, the
+    # same test ``_needs_discovery`` applies. A ``pageInfo`` that is missing (a
+    # field error can null it) never says the page is final, so it cannot be read
+    # as exhaustion.
+    return whole_pages and page.get("hasNextPage") is False
 
 
 def _paginate_all_threads(client: GitHubClient, conn: dict[str, Any]) -> bool:
