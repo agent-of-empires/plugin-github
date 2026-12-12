@@ -89,6 +89,25 @@ by source URL. Every item carries `variables` for the host's prompt templates
 manifest lists them per criterion, and an authored-PR variable that did not
 match is an empty string.
 
+Stacked pull requests publish as one item per stack instead of one per PR: a
+stack is a run of suggested PRs in one repository where one PR's base branch is
+another's head branch in that same repository, so the branches the searches
+already return are all grouping needs (no extra request). A lower PR's head branch
+must be the repository's own, since a fork's branch of the same name is not it;
+the upper PR may come from a fork, because its base names a branch the repository
+really has. Grouping happens within one side of the review, your
+own PRs together and the PRs you are reviewing together, so one card's draft
+prompt keeps one boundary. The item keeps the best-ranked member's identity,
+criterion and variables (the host checks those against the source's declaration);
+its `reason` lists the stack's PRs from the base branch upward and its draft
+prompt carries every member's requirement in that order, shortening the URL list
+rather than the draft-only boundary if the stack is too large to name in full. A
+stack costs one slot of `suggestion_limit`, and every member is revalidated
+before the stack is assembled, so a member that merged or closed meanwhile drops
+out alone and the rest still publish. Only PRs that matched an enabled criterion
+are grouped: a PR with nothing to raise is not a member, so a missing
+intermediate PR splits what would otherwise be one card.
+
 Scope: `suggestion_repositories` (comma-separated `owner/repo`) and
 `suggestion_organizations` restrict the personal criteria, i.e. every criterion
 except `new_issues`; empty means everything the token can see. The two lists are

@@ -155,6 +155,7 @@ _CONTEXT_FIELDS = f"""nodes {{
 _PR_FIELDS = """
         id number title body url updatedAt headRefName baseRefName
         repository { nameWithOwner }
+        headRepository { nameWithOwner }
         author { login }
         reviews(first: 100) {
           nodes { author { login } state commit { oid } }
@@ -711,9 +712,11 @@ def _drop_not_open(client: GitHubClient, items: list[dict[str, Any]]) -> list[di
 
     Every criterion's search is scoped ``is:open``, but that only holds for the moment that
     search ran: a cached or rate-limited refresh can republish an item that has merged or
-    closed since, so each item is revalidated before it is published. The lookups ride the
-    existing GraphQL budget (``_data`` records the spend and trips the shared gate), and an
-    item whose state cannot be read is no longer actionable either.
+    closed since, so each item is revalidated before it is published. Stack members are
+    still separate items here and each is checked, so a merged member drops on its own and
+    leaves its stack's open PRs published. The lookups ride the existing GraphQL budget
+    (``_data`` records the spend and trips the shared gate), and an item whose state cannot
+    be read is no longer actionable either.
     """
     targets = list(dict.fromkeys(target for target in map(_state_target, items) if target is not None))
     if not targets:
@@ -761,6 +764,7 @@ def _item(  # noqa: PLR0913 - one call site per criterion, keyword-only
     variables: dict[str, str],
     draft_title: str,
     prompt: str,
+    stack: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     url = clamp(f"https://github.com/{repo}/{'pull' if kind == 'pr' else 'issues'}/{number}", STRING_BYTES)
     all_variables = {
@@ -795,6 +799,10 @@ def _item(  # noqa: PLR0913 - one call site per criterion, keyword-only
     author = variables.get("author", "") if DECLARED_API_VERSION >= AUTHOR_API_VERSION else ""
     if author:
         item["author"] = clamp(author, STRING_BYTES)
+    # Branch lineage and prompt kinds for stack grouping, held privately: the host rejects a
+    # key it does not know, so this is dropped before the item is published.
+    if stack is not None:
+        item[STACK_KEY] = stack
     return item
 
 
@@ -880,6 +888,7 @@ def _review_side(
                 variables=_pr_variables(pr),
                 draft_title=_draft_title(title),
                 prompt=_prompt_for("review_requested", f"https://github.com/{repo}/pull/{number}"),
+                stack=_stack_info(pr, repo, ["review_requested"]),
             )
     if "re_review" in enabled:
         login = viewer()
@@ -902,6 +911,7 @@ def _review_side(
                 continue
             repo, number = identity
             title = str(pr.get("title") or f"{repo}#{number}")
+            kind = "re_review_dismissed" if dismissed else "re_review"
             items[pr["url"]] = _item(
                 "re_review",
                 repo=repo,
@@ -913,10 +923,8 @@ def _review_side(
                 reason=_re_review_reason(dismissed=dismissed, pushed=pushed),
                 variables={**_pr_variables(complete), "reviewed_commit_sha": str(reviewed_oid or "")},
                 draft_title=_draft_title(title),
-                prompt=_prompt_for(
-                    "re_review_dismissed" if dismissed else "re_review",
-                    f"https://github.com/{repo}/pull/{number}",
-                ),
+                prompt=_prompt_for(kind, f"https://github.com/{repo}/pull/{number}"),
+                stack=_stack_info(complete, repo, [kind]),
             )
     return list(items.values())
 
@@ -943,13 +951,22 @@ _AUTHORED_DELIVERABLE = {
 }
 
 
+def _authored_read_and_deliverable(criteria: list[str]) -> tuple[str, str]:
+    """What an own-PR prompt reads first and does, over every criterion it matched."""
+    unique = list(dict.fromkeys(criteria))
+    return (
+        "; ".join(_AUTHORED_READ[criterion] for criterion in unique),
+        _and_join([_AUTHORED_DELIVERABLE[criterion] for criterion in unique]),
+    )
+
+
 def _authored_prompt(url: str, matched: list[tuple[str, str]]) -> str:
     """One prompt for a PR of the user's that matched several authored criteria at once."""
     criteria = [criterion for criterion, _ in matched]
-    deliverables = _and_join([_AUTHORED_DELIVERABLE[criterion] for criterion in criteria])
+    reads, deliverables = _authored_read_and_deliverable(criteria)
     return _draft_prompt(
         f"On {url}, this PR is yours: " + "; ".join(_AUTHORED_PROMPT[criterion] for criterion in criteria) + ".",
-        "; ".join(_AUTHORED_READ[criterion] for criterion in criteria),
+        reads,
         "write a plan that covers "
         f"{deliverables}, make the changes it calls for in the working tree and run this repo's checks",
         OWN_PR_BOUNDARY,
@@ -1012,6 +1029,7 @@ def _authored(
                 variables={**_pr_variables(complete), **extra},
                 draft_title=_draft_title(title),
                 prompt=_authored_prompt(f"https://github.com/{repo}/pull/{number}", matched),
+                stack=_stack_info(complete, repo, [criterion for criterion, _ in matched]),
             )
         )
     return items
@@ -1194,6 +1212,258 @@ def check_backoff(enabled: set[str]) -> None:
         raise RuntimeError("GitHub rate limited; retrying after the budget resets")
 
 
+# Which side of a review a PR criterion is on. A stack is grouped only within one side, so a
+# single card's draft prompt keeps one boundary: your own PRs (the work happens) or someone
+# else's (the review is a proposal). Issue and mention items never form a stack.
+_STACK_SIDES: dict[str, str] = {
+    **dict.fromkeys(AUTHORED_CRITERIA, "authored"),
+    "review_requested": "review",
+    "re_review": "review",
+}
+# Per-item stack data (lineage, prompt kinds, the members a card covers). Private: the host
+# rejects a key it does not know, so fetch_suggestions drops it before publishing.
+STACK_KEY = "stack"
+# The per-PR deliverable a review stack asks for, kept per prompt kind so a member's own
+# obligation (a fresh review, a re-review after commits, a re-review after a dismissal) survives.
+_STACK_REVIEW_DELIVERABLE: dict[str, str] = {
+    "review_requested": (
+        "write your findings as one draft review per requested PR, citing the file and line each point concerns"
+    ),
+    "re_review": (
+        "write your findings as one draft review per PR that still needs one, "
+        "saying what changed and whether each earlier point is addressed"
+    ),
+    "re_review_dismissed": (
+        "write your findings as one draft review per PR that still needs one, "
+        "saying whether each earlier point is still addressed"
+    ),
+}
+
+
+def _stack_info(pr: dict[str, Any], repo: str, kinds: list[str]) -> dict[str, Any]:
+    """A PR's branch lineage and the prompt kinds it matched, read by stack grouping.
+
+    ``repo`` is the destination repository; ``head_repo`` is where the head branch lives,
+    which is a fork for a cross-repository PR. A branch name only identifies a stack member
+    when its head branch is in the destination repository: a fork's ``part-1`` is not the
+    destination's ``part-1``, so two unrelated forks cannot look stacked.
+    """
+    head = pr.get("headRepository")
+    return {
+        "repo": repo,
+        "head_repo": str((head or {}).get("nameWithOwner") or "") if isinstance(head, dict) else "",
+        "branch": str(pr.get("headRefName") or ""),
+        "base": str(pr.get("baseRefName") or ""),
+        "kinds": list(kinds),
+    }
+
+
+def _stack_link(item: dict[str, Any]) -> tuple[str, str, str, str] | None:
+    """``(repository, head repository, head branch, base branch)`` for a PR item.
+
+    Every PR item carries its lineage in its private stack data, so a stack is read straight
+    off the search results: no extra request, and no dependency on GitHub's stack endpoint.
+    """
+    info = item.get(STACK_KEY)
+    if not isinstance(info, dict):
+        return None
+    repo, head_repo = info.get("repo"), info.get("head_repo")
+    branch, base = info.get("branch"), info.get("base")
+    if not isinstance(repo, str) or not isinstance(head_repo, str):
+        return None
+    if not isinstance(branch, str) or not isinstance(base, str):
+        return None
+    if not repo or not head_repo or not branch or not base:
+        return None
+    return repo, head_repo, branch, base
+
+
+def _stack_roots(links: list[tuple[str, str, str, str] | None]) -> list[int]:
+    """Union-find over the base/head branch links: each item's stack root."""
+    parent = list(range(len(links)))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    heads: dict[tuple[str, str], list[int]] = {}
+    for index, link in enumerate(links):
+        # Only a head branch in the destination repository can be another PR's base.
+        if link is not None and link[0] == link[1]:
+            heads.setdefault((link[0], link[2]), []).append(index)
+    for index, link in enumerate(links):
+        if link is None:
+            continue
+        for base_index in heads.get((link[0], link[3]), []):
+            if base_index != index:
+                parent[find(base_index)] = find(index)
+    return [find(index) for index in range(len(links))]
+
+
+def _stack_groups(items: list[dict[str, Any]]) -> list[list[int]]:
+    """Each group of two or more stacked PR items, by item index, best-ranked first.
+
+    A stack is a run of pull requests in one repository where one PR's base branch is
+    another's head branch. PRs stacked on each other are one piece of work, so they become
+    one suggestion instead of one each. Sibling PRs off the same base share a group too.
+    """
+    links = [_stack_link(item) for item in items]
+    roots = _stack_roots(links)
+    grouped: dict[int, list[int]] = {}
+    for index, link in enumerate(links):
+        if link is not None:
+            grouped.setdefault(roots[index], []).append(index)
+    stack_groups: list[list[int]] = []
+    for indices in grouped.values():
+        by_side: dict[str, list[int]] = {}
+        for index in indices:
+            by_side.setdefault(_STACK_SIDES[items[index]["criterion"]], []).append(index)
+        stack_groups.extend(side_indices for side_indices in by_side.values() if len(side_indices) > 1)
+    return stack_groups
+
+
+def _stack_order(items: list[dict[str, Any]], indices: list[int]) -> list[int]:
+    """``indices`` from the base branch upward, keeping the rank order within a level.
+
+    ``items`` is every candidate, not just the members being ordered: after a side split a
+    member's direct parent can be on the other side of the review, so depth is walked over
+    the whole set even though only ``indices`` are ordered.
+    """
+    links = {index: _stack_link(item) for index, item in enumerate(items)}
+    by_head: dict[tuple[str, str], int] = {}
+    for index, link in links.items():
+        if link is not None and link[0] == link[1]:
+            by_head[(link[0], link[2])] = index
+    depths: dict[int, int] = {}
+
+    def depth(index: int, seen: frozenset[int]) -> int:
+        if index in depths:
+            return depths[index]
+        # A real stack has no cycle; one must never loop the refresh, so stop at a repeat.
+        if index in seen:
+            return 0
+        link = links[index]
+        parent = by_head.get((link[0], link[3])) if link is not None else None
+        value = 0 if parent is None else 1 + depth(parent, seen | {index})
+        depths[index] = value
+        return value
+
+    return sorted(indices, key=lambda index: depth(index, frozenset()))
+
+
+def _stack_reason(items: list[dict[str, Any]], order: list[int], anchor: dict[str, Any]) -> str:
+    """The anchor's own reason, prefixed by every PR the card covers, base upward."""
+    refs = " -> ".join("#" + items[index]["source_ref"].rsplit("#", 1)[1] for index in order)
+    return clamp(f"Stack of {len(order)} PRs: {refs}; {anchor['reason']}", STRING_BYTES)
+
+
+def _stack_kinds(items: list[dict[str, Any]], order: list[int]) -> list[str]:
+    """Every prompt kind the stack's members matched, in stack order and deduplicated."""
+    kinds: list[str] = []
+    for index in order:
+        info = items[index].get(STACK_KEY)
+        members = info.get("kinds") if isinstance(info, dict) else None
+        if isinstance(members, list):
+            kinds.extend(kind for kind in members if isinstance(kind, str) and kind not in kinds)
+    return kinds
+
+
+def _stack_subject_budget(read: str, deliverable: str, boundary: str) -> int:
+    """Bytes the subject may use once the read, deliverable and boundary are accounted for."""
+    fixed = _draft_prompt("", read, deliverable, boundary)
+    return PROMPT_BYTES - len(UNTRUSTED) - 1 - len(fixed.encode())
+
+
+def _stack_urls(urls: list[str], budget: int) -> str:
+    """The stack's URLs, or as many whole ones as fit ``budget`` bytes plus the rest's count.
+
+    A 500-PR stack can name more URLs than a prompt holds. Shortening the list, never the
+    deliverable or the boundary, keeps the draft-only restrictions in the prompt.
+    """
+    named: list[str] = []
+    for url in urls:
+        rest = len(urls) - len(named) - 1
+        candidate = ", ".join([*named, url]) + (f" (and {rest} more)" if rest else "")
+        if len(candidate.encode()) > budget and named:
+            break
+        named.append(url)
+    rest = len(urls) - len(named)
+    text = ", ".join(named)
+    return f"{text} (and {rest} more)" if rest else text
+
+
+def _fitted(subject: str, read: str, deliverable: str, boundary: str) -> str:
+    """The draft prompt, shortening its subject rather than its deliverable or boundary."""
+    return _draft_prompt(
+        clamp(subject, max(_stack_subject_budget(read, deliverable, boundary), 1)), read, deliverable, boundary
+    )
+
+
+def _stack_prompt(items: list[dict[str, Any]], order: list[int], anchor_index: int) -> str:
+    """One draft prompt for the whole stack, its PRs named from the base branch upward.
+
+    The read and the deliverable cover every member's own requirement, not just the
+    criterion each member was ranked under, and the URL list is the only part shortened
+    on a stack too large to name in full.
+    """
+    anchor = items[anchor_index]
+    urls = [items[index]["source_url"] for index in order]
+    kinds = _stack_kinds(items, order)
+    if _STACK_SIDES[anchor["criterion"]] == "authored":
+        reads, deliverables = _authored_read_and_deliverable(kinds)
+        deliverable = (
+            f"write a plan that covers {deliverables}, "
+            "make the changes it calls for in the working tree and run this repo's checks"
+        )
+        head = (
+            f"On {anchor['source_url']}, this PR is yours and is one of {len(urls)} stacked PRs, from the base upward: "
+        )
+        boundary = OWN_PR_BOUNDARY
+    else:
+        reads = "; ".join(dict.fromkeys(_PROMPTS[kind][1] for kind in kinds))
+        deliverable = _and_join(list(dict.fromkeys(_STACK_REVIEW_DELIVERABLE[kind] for kind in kinds)))
+        head = f"Review the stack of {len(urls)} PRs, from the base upward: "
+        boundary = REVIEW_BOUNDARY
+    budget = _stack_subject_budget(reads, deliverable, boundary) - len((head + ".").encode())
+    return _fitted(head + _stack_urls(urls, budget) + ".", reads, deliverable, boundary)
+
+
+def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One item per stack, at the stack's best-ranked position; every other item unchanged.
+
+    The item keeps the best-ranked member's identity, criterion and variables (the host
+    checks them against the source's declaration), and its reason and draft prompt name
+    every PR in the stack. It runs after revalidation, so the members it merges are the
+    ones GitHub still reports as open.
+    """
+    groups = _stack_groups(items)
+    if not groups:
+        return items
+    merged_at: dict[int, dict[str, Any]] = {}
+    covered: set[int] = set()
+    for indices in groups:
+        anchor_index = min(indices)
+        order = _stack_order(items, indices)
+        anchor = items[anchor_index]
+        prompt = _stack_prompt(items, order, anchor_index)
+        merged_at[anchor_index] = {
+            **anchor,
+            "reason": _stack_reason(items, order, anchor),
+            "draft": {
+                **anchor["draft"],
+                "prompt": f"{UNTRUSTED} {clamp(prompt, PROMPT_BYTES - len(UNTRUSTED) - 1)}",
+            },
+        }
+        covered.update(index for index in indices if index != anchor_index)
+    merged: list[dict[str, Any]] = []
+    for index, item in enumerate(items):
+        if index not in covered:
+            merged.append(merged_at.get(index, item))
+    return merged
+
+
 def _rank(  # noqa: PLR0913 - keyword-only scope plumbing
     items: list[dict[str, Any]],
     *,
@@ -1204,7 +1474,7 @@ def _rank(  # noqa: PLR0913 - keyword-only scope plumbing
     ignored: set[str],
     limit: int,
 ) -> list[dict[str, Any]]:
-    """Scope-filter, rank by criterion then recency, dedupe by source and cut to ``limit``.
+    """Scope-filter, rank by criterion then recency, dedupe by source and cut to ``limit`` stack slots.
 
     ``new_issues`` is filtered by its own scope (the general pair when it has none);
     an empty scope means unrestricted, which is also the project-repositories path.
@@ -1224,7 +1494,27 @@ def _rank(  # noqa: PLR0913 - keyword-only scope plumbing
     unique: dict[str, dict[str, Any]] = {}
     for item in items:
         unique.setdefault(item["source_url"], item)
-    return list(unique.values())[:limit]
+    # A stack costs one of the limit's slots, so the cut counts stack groups, not PRs. The
+    # members stay separate: each is revalidated on its own and the survivors merge after.
+    return _cut_slots(list(unique.values()), limit)
+
+
+def _cut_slots(items: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """The items inside ``limit`` suggestion slots, every member of a kept stack included."""
+    group: dict[int, int] = {}
+    for indices in _stack_groups(items):
+        for index in indices:
+            group[index] = min(indices)
+    slots: dict[int, None] = {}
+    kept: list[dict[str, Any]] = []
+    for index, item in enumerate(items):
+        slot = group.get(index, index)
+        if slot not in slots:
+            if len(slots) >= limit:
+                continue
+            slots[slot] = None
+        kept.append(item)
+    return kept
 
 
 def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
@@ -1286,24 +1576,30 @@ def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
                 suppress_decided_reviews=suppress_decided_reviews_raw is True,
             )
             # Ranked and cut first, so the revalidation spend is bounded by the published set.
-            kept = _drop_not_open(
-                client,
-                _rank(
-                    items,
-                    repos=repos,
-                    orgs=orgs,
-                    issue_repos=issue_repos,
-                    issue_orgs=issue_orgs,
-                    ignored=ignored,
-                    limit=limit,
-                ),
-            )
+            # Stacks merge after revalidation, so a member that merged meanwhile drops alone.
+            kept = _merge_stacks(
+                _drop_not_open(
+                    client,
+                    _rank(
+                        items,
+                        repos=repos,
+                        orgs=orgs,
+                        issue_repos=issue_repos,
+                        issue_orgs=issue_orgs,
+                        ignored=ignored,
+                        limit=limit,
+                    ),
+                )
+                # A member that dropped out can split a card into two, so the cut runs again.
+            )[:limit]
     except RateLimitedError as exc:
         # A GraphQL rate-limit envelope already armed the gate with its exact reset; never shorten it.
         if time.monotonic() >= refresh.backoff_until("graphql"):
             refresh.arm_backoff("graphql")
         raise RuntimeError(str(exc)) from exc
     for item in kept:
+        # Grouping data has done its job; the host rejects a key it does not know.
+        item.pop(STACK_KEY, None)
         item["source_ref"] = short_ref(item["source_ref"], *ref_parts)
     return kept
 
