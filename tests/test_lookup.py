@@ -64,7 +64,9 @@ def _node(destination, head_repo, number, branch="feature"):
         "merged": False,
         "headRefName": branch,
         "headRepository": {"name": name, "owner": {"login": owner}},
-        "reviewThreads": {"nodes": [], "totalCount": 0},
+        # The real documents always select pageInfo, so a fixture with no threads
+        # means a final page rather than a missing one.
+        "reviewThreads": {"nodes": [], "totalCount": 0, "pageInfo": {"hasNextPage": False, "endCursor": None}},
     }
 
 
