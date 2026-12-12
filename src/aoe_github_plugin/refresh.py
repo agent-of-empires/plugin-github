@@ -243,6 +243,12 @@ _retry_cooldown: dict[RichCacheKey, float] = {}
 # truncate again and burns shared GraphQL budget for a result that is discarded.
 GRAPHQL_TRUNCATED_RETRY = 1800.0
 _truncated_until: dict[RichCacheKey, float] = {}
+# Per-key deadline (monotonic) marking a rich entry whose last full fetch read
+# only part of the review threads. The entry itself is still the last GOOD
+# answer, so it keeps being served -- but a REST 304 must not read it as
+# revalidated: the partial tick was a new answer it failed to publish, and only
+# another complete fetch may clear the marker (#174).
+_needs_full: dict[RichCacheKey, float] = {}
 # Why an owned set stayed unproven. ``TRUNCATION_BOUNDED`` is a page certain to
 # truncate the same way (discovery exhausted its page bound against this tick's
 # fresh REST probe), so the full query cools for ``GRAPHQL_TRUNCATED_RETRY``.
@@ -1925,21 +1931,58 @@ def _apply_aliases(
             required_checks_only=flags.required_checks_only,
             ignore_bot_approval_recommendations=flags.ignore_bot_approval_recommendations,
         )
-        with _cache_lock:
-            if threads_complete:
-                _graphql_cache[cache_key] = {
-                    "pulls": pulls,
-                    "digest": digest,
-                    "fetched_at": now,
-                    "validated_at": now,
-                }
-            _retry_cooldown.pop(cache_key, None)
-            _truncated_until.pop(cache_key, None)
         # A short thread tail undercounts unresolved comments, so the answer is
-        # shown but neither cached nor published as current: the next tick
-        # re-reads it rather than serving the partial count for a full window.
+        # shown but neither cached nor published as current; a complete read
+        # replaces the cache, a short one only marks the key for a full re-read.
+        _record_full_answer(
+            key,
+            pending,
+            cache_key,
+            pulls=pulls,
+            digest=digest,
+            complete=threads_complete,
+            now=now,
+        )
         out[key] = _pulls_result(pulls, fresh=threads_complete, stale=not threads_complete)
     return out
+
+
+def _record_full_answer(  # noqa: PLR0913 - the answer plus the two caches it settles
+    key: RepoKey,
+    pending: dict[RepoKey, dict[str, Any]],
+    cache_key: RichCacheKey,
+    *,
+    pulls: list[dict[str, Any]],
+    digest: str | None,
+    complete: bool,
+    now: float,
+) -> None:
+    """Book-keep one alias's full answer.
+
+    A complete read becomes the new last-good cache and clears every retry
+    marker. A short review-thread read undercounts unresolved comments, so it is
+    shown but neither cached nor published as current (#174): the older entry
+    stays as the last GOOD answer, but ``_needs_full`` records that only a
+    complete fetch may revalidate it. Otherwise a later REST 304 -- which proves
+    the open-PR set, not the thread counts -- would serve that older entry as
+    current and advance the session's stamp. The cooldown bounds the retries to
+    one per window instead of one per tick.
+    """
+    with _cache_lock:
+        if complete:
+            _graphql_cache[cache_key] = {
+                "pulls": pulls,
+                "digest": digest,
+                "fetched_at": now,
+                "validated_at": now,
+            }
+            _needs_full.pop(cache_key, None)
+            _retry_cooldown.pop(cache_key, None)
+            _truncated_until.pop(cache_key, None)
+        else:
+            _needs_full[cache_key] = now
+    if not complete:
+        _arm_retry_cooldown([key], pending, now, reason="thread pages did not complete")
 
 
 def _fetch_chunk(
@@ -2180,10 +2223,20 @@ def _fetch_rich(
         with _cache_lock:
             cooling = now < _retry_cooldown.get(cache_key, 0.0)
             truncated = now < _truncated_until.get(cache_key, 0.0)
+            needs_full = cache_key in _needs_full
         if not force and cooling:
             # A recent non-rate failure for this key: serve what we have and
             # spend nothing until the cooldown lapses (#71). A forced refresh
             # bypasses it, since the user asked for a live attempt.
+            out[key] = _fallback_pulls(entry)
+        elif needs_full and (force or not truncated):
+            # An earlier full fetch read only part of the review threads. Until a
+            # complete one lands, no cheap path may claim the retained entry is
+            # current: a 304 confirms the open-PR set, not the unresolved counts.
+            full_pending[key] = entry
+        elif needs_full:
+            # A full query is known to truncate here, so it would be spent and
+            # discarded. Serve the last-good pulls, still marked stale.
             out[key] = _fallback_pulls(entry)
         elif not force and truncated and rich is not None and _same_pull_set(basic, rich):
             # The REST probe's current open-PR set equals the set the rich entry

@@ -110,6 +110,7 @@ def _clear_cache(monkeypatch):
         refresh._graphql_budget["github.com"].update({"remaining": None, "valid_until": None})
         refresh._retry_cooldown.clear()
         refresh._truncated_until.clear()
+        refresh._needs_full.clear()
         refresh._numbered_pull_cache.clear()
 
     _reset()
@@ -833,6 +834,70 @@ def test_force_refetches_graphql_on_304(tmp_path):
     )
     assert len(gql) == 1
     assert snap["sessions"][0]["repos"][0]["pulls"][0]["number"] == 8
+
+
+def test_a_failed_thread_revalidation_is_not_recovered_by_a_rest_304(tmp_path):
+    """A full fetch whose thread tail never arrived is a NEW answer that could not
+    be published, so the older cache it leaves behind is not revalidated data: a
+    later REST 304 (which confirms only the open-PR set) must not serve it as
+    current, and only a complete fetch may clear that state."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r")
+    sessions = [{"id": "s1", "project_path": str(ws)}]
+    # Seed a complete rich answer, with its own freshness stamp.
+    seeded = refresh.build_snapshot(sessions, env=_Env(), transport=_rich_transport([_gql_node(number=7)]))
+    stamp = seeded["sessions"][0]["freshness"]["refreshed_at"]
+    assert seeded["sessions"][0]["freshness"]["stale"] is False
+
+    gql = []
+
+    def handler(request):
+        if _is_graphql(request):
+            variables = json.loads(request.content.decode()).get("variables", {})
+            if "cursor" in variables:
+                # The thread continuation never answers: the pull is shown, but
+                # its unresolved count is short of the truth.
+                return httpx.Response(200, json={"data": {"node": None}})
+            if _graphql_kind(request) in {"discover", "detail"}:
+                return _passthrough(request, [_gql_node(number=7)])
+            if gql is not None:
+                gql.append(request)
+            short = {
+                **_gql_node(number=7),
+                "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}},
+            }
+            body = {
+                "data": {
+                    "rateLimit": {"cost": 1, "remaining": 5000, "resetAt": "x"},
+                    "repository": _alias_repo(request, {"feature": [short]}),
+                }
+            }
+            return httpx.Response(200, json=body)
+        if request.headers.get("If-None-Match") == 'W/"v1"':
+            return httpx.Response(304)
+        return httpx.Response(200, headers={"ETag": 'W/"v1"'}, json=[_pull(number=7)])
+
+    transport = httpx.MockTransport(handler)
+    # A forced refresh spends the full query, whose thread tail fails.
+    failed = refresh.build_snapshot(sessions, env=_Env(), transport=transport, force=True)
+    assert [_is_full_query(r) for r in gql] == [True]
+    assert failed["sessions"][0]["freshness"]["stale"] is True
+    assert failed["sessions"][0]["freshness"]["refreshed_at"] == stamp
+
+    # Steady state: REST answers 304 and the cache still looks fresh, so before
+    # this fix the retained entry was served as current and the stamp advanced
+    # with no GraphQL request at all.
+    steady = refresh.build_snapshot(sessions, env=_Env(), transport=transport)
+    assert steady["sessions"][0]["freshness"]["stale"] is True
+    assert steady["sessions"][0]["freshness"]["refreshed_at"] == stamp
+
+    # Once the retry cooldown lapses the pending revalidation is spent, not
+    # forgotten: the 304 still cannot stand in for a complete thread read.
+    refresh._retry_cooldown.clear()
+    retried = refresh.build_snapshot(sessions, env=_Env(), transport=transport)
+    assert [_is_full_query(r) for r in gql] == [True, True]
+    assert retried["sessions"][0]["freshness"]["stale"] is True
 
 
 def test_required_check_mode_uses_separate_rich_cache(tmp_path):
