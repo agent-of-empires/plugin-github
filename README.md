@@ -90,16 +90,22 @@ manifest lists them per criterion, and an authored-PR variable that did not
 match is an empty string.
 
 Stacked pull requests publish as one item per stack instead of one per PR: a
-stack is a run of PRs in one repository where one PR's base branch is another's
-head branch, so the branches the searches already return are all grouping needs
-(no extra request). Grouping happens within one side of the review, your own PRs
-together and the PRs you are reviewing together, so one card's draft prompt
-keeps one boundary. The item keeps the best-ranked member's identity, criterion and
-variables (the host checks those against the source's declaration); its `reason`
-lists every PR in the stack from the base branch upward and its draft prompt
-asks for the whole stack in that order. A stack costs one slot of
-`suggestion_limit`, and only the published item's own source is revalidated
-before the snapshot is sent.
+stack is a run of suggested PRs in one repository where one PR's base branch is
+another's head branch in that same repository, so the branches the searches
+already return are all grouping needs (no extra request). A PR whose head branch
+lives in a fork never joins a stack, since a fork's branch name is not the
+destination repository's. Grouping happens within one side of the review, your
+own PRs together and the PRs you are reviewing together, so one card's draft
+prompt keeps one boundary. The item keeps the best-ranked member's identity,
+criterion and variables (the host checks those against the source's declaration);
+its `reason` lists the stack's PRs from the base branch upward and its draft
+prompt carries every member's requirement in that order, shortening the URL list
+rather than the draft-only boundary if the stack is too large to name in full. A
+stack costs one slot of `suggestion_limit`, and every member is revalidated
+before the snapshot is sent, so a card with a member that merged or closed
+meanwhile is dropped for that refresh. Only PRs that matched an enabled
+criterion are grouped: a PR with nothing to raise is not a member, so a missing
+intermediate PR splits what would otherwise be one card.
 
 Scope: `suggestion_repositories` (comma-separated `owner/repo`) and
 `suggestion_organizations` restrict the personal criteria, i.e. every criterion
