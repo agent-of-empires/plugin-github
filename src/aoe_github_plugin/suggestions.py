@@ -1590,7 +1590,8 @@ def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
                         limit=limit,
                     ),
                 )
-            )
+                # A member that dropped out can split a card into two, so the cut runs again.
+            )[:limit]
     except RateLimitedError as exc:
         # A GraphQL rate-limit envelope already armed the gate with its exact reset; never shorten it.
         if time.monotonic() >= refresh.backoff_until("graphql"):

@@ -1320,6 +1320,27 @@ def test_a_side_split_stack_stays_base_upward(monkeypatch):
     assert listed.index("pull/42") < listed.index("pull/44")
 
 
+def test_a_surviving_card_still_respects_the_limit(monkeypatch):
+    # A three-PR chain at limit 1: with the middle one merged the survivors are two cards' worth,
+    # so the cut runs again after the merge.
+    bottom = _pr(number=42, url="https://github.com/acme/widgets/pull/42", headRefName="part-1")
+    middle = _pr(number=43, url="https://github.com/acme/widgets/pull/43", headRefName="part-2", baseRefName="part-1")
+    top = _pr(number=44, url="https://github.com/acme/widgets/pull/44", headRefName="part-3", baseRefName="part-2")
+    client = FakeClient(
+        {" review-requested:@me": [bottom, middle, top]},
+        states={"acme/widgets#43": "MERGED"},
+    )
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested"},
+        repos_raw="",
+        orgs_raw="",
+        limit_raw=1,
+    )
+    assert [item["source_ref"] for item in items] == ["acme/widgets#42"]
+
+
 def test_a_stack_too_large_to_name_in_full_keeps_its_boundary():
     urls = [f"https://github.com/acme/widgets/pull/{number}" for number in range(1, 501)]
     subject = "Review the stack of 500 PRs, from the base upward: " + suggestions._stack_urls(urls, 2000) + "."

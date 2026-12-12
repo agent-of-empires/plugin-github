@@ -92,9 +92,10 @@ match is an empty string.
 Stacked pull requests publish as one item per stack instead of one per PR: a
 stack is a run of suggested PRs in one repository where one PR's base branch is
 another's head branch in that same repository, so the branches the searches
-already return are all grouping needs (no extra request). A PR whose head branch
-lives in a fork never joins a stack, since a fork's branch name is not the
-destination repository's. Grouping happens within one side of the review, your
+already return are all grouping needs (no extra request). A lower PR's head branch
+must be the repository's own, since a fork's branch of the same name is not it;
+the upper PR may come from a fork, because its base names a branch the repository
+really has. Grouping happens within one side of the review, your
 own PRs together and the PRs you are reviewing together, so one card's draft
 prompt keeps one boundary. The item keeps the best-ranked member's identity,
 criterion and variables (the host checks those against the source's declaration);
