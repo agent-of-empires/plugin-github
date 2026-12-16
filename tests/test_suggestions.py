@@ -1344,6 +1344,24 @@ def test_graphql_search_error_is_sanitized_and_never_exposes_the_resolved_token(
     assert "\n" not in message
 
 
+def test_graphql_search_error_redacts_the_resolved_token_before_truncating(monkeypatch):
+    token = "0123456789abcdef0123456789abcdef01234567"  # noqa: S105 - fake legacy credential
+
+    def pages(variables):
+        return {"errors": [{"message": f"{'x' * 984} {token}"}]}
+
+    client = FakeClient({"assignee:@me": pages})
+    monkeypatch.setattr(suggestions, "GitHubClient", lambda _token: _Ctx(client))
+    monkeypatch.setattr(suggestions, "resolve_token", lambda _env: (token, "env"))
+    with pytest.raises(RuntimeError) as caught:
+        suggestions.fetch_suggestions(enabled={"assigned_issues"}, repos_raw="", orgs_raw="")
+    message = str(caught.value)
+    assert "[redacted]" in message
+    assert token not in message
+    assert token[:-1] not in message
+    assert "is:open is:issue assignee:@me" in message
+
+
 # --- runtime wiring -----------------------------------------------------------------
 
 

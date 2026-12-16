@@ -283,7 +283,7 @@ def _safe_error_text(text: str, *, secrets: tuple[str, ...] = ()) -> str:
     return _GITHUB_TOKEN_RE.sub("[redacted]", text)
 
 
-def _graphql_error_summary(errors: Any) -> str:
+def _graphql_error_summary(errors: Any, *, secrets: tuple[str, ...] = ()) -> str:
     """A bounded summary of error types/messages, never extensions or request data."""
     entries = errors if isinstance(errors, list) else [errors]
     details: list[str] = []
@@ -291,13 +291,43 @@ def _graphql_error_summary(errors: Any) -> str:
         if not isinstance(error, dict):
             continue
         message = error.get("message")
-        detail = _safe_error_text(message) if isinstance(message, str) else ""
+        detail = _safe_error_text(message, secrets=secrets) if isinstance(message, str) else ""
         kind = error.get("type")
         if isinstance(kind, str) and _GRAPHQL_TYPE_RE.fullmatch(kind):
             detail = f"{kind}: {detail}" if detail else kind
         if detail:
             details.append(detail)
     return clamp("; ".join(details) or "GitHub supplied no error details", GRAPHQL_ERROR_BYTES)
+
+
+def _graphql_error_message(errors: Any, *, secrets: tuple[str, ...] = ()) -> str:
+    return f"GitHub returned an incomplete search: {_graphql_error_summary(errors, secrets=secrets)}"
+
+
+def _search_error_message(errors: Any, query: str, *, broad: bool, secrets: tuple[str, ...] = ()) -> str:
+    hint = (
+        " If this unscoped search timed out or is too expensive, narrow it with "
+        "suggestion_repositories or suggestion_organizations."
+        if broad
+        else ""
+    )
+    return f"{_graphql_error_message(errors, secrets=secrets)} Search query: {query!r}.{hint}"
+
+
+class _GraphQLError(RuntimeError):
+    """Keep raw error entries until the outer token boundary can redact before clamping."""
+
+    def __init__(self, errors: Any) -> None:
+        self.errors = errors
+        super().__init__(_graphql_error_message(errors))
+
+
+class _GraphQLSearchError(RuntimeError):
+    def __init__(self, error: _GraphQLError, query: str, *, broad: bool) -> None:
+        self.errors = error.errors
+        self.query = query
+        self.broad = broad
+        super().__init__(_search_error_message(error.errors, query, broad=broad))
 
 
 def parse_csv(raw: Any, grammar: re.Pattern[str]) -> set[str]:
@@ -406,7 +436,7 @@ def _data(envelope: dict[str, Any], *, null_targets: frozenset[str] = frozenset(
                 or path[0] not in null_targets
                 or kind not in _UNAVAILABLE_TARGET_ERRORS
             ):
-                raise RuntimeError(f"GitHub returned an incomplete search: {_graphql_error_summary(errors)}")
+                raise _GraphQLError(errors)
     data = envelope.get("data")
     if not isinstance(data, dict):
         raise TypeError("GitHub returned an invalid search")
@@ -430,14 +460,8 @@ def _search(client: GitHubClient, document: str, query: str, *, broad: bool = Fa
     for _ in range(MAX_PAGES):
         try:
             data = _data(client.post_graphql(document, {"query": query, "after": cursor}))
-        except RuntimeError as exc:
-            hint = (
-                " If this unscoped search timed out or is too expensive, narrow it with "
-                "suggestion_repositories or suggestion_organizations."
-                if broad
-                else ""
-            )
-            raise RuntimeError(f"{exc} Search query: {query!r}.{hint}") from exc
+        except _GraphQLError as exc:
+            raise _GraphQLSearchError(exc, query, broad=broad) from exc
         search = data.get("search")
         if not isinstance(search, dict) or not isinstance(search.get("nodes"), list):
             raise TypeError("GitHub returned an invalid search")
@@ -1353,6 +1377,12 @@ def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
         if time.monotonic() >= refresh.backoff_until("graphql"):
             refresh.arm_backoff("graphql")
         raise RuntimeError(str(exc)) from exc
+    except _GraphQLSearchError as exc:
+        # The raw entries survive the inner bounded rendering so exact secrets are removed first.
+        message = _search_error_message(exc.errors, exc.query, broad=exc.broad, secrets=(token,))
+        raise RuntimeError(message) from exc
+    except _GraphQLError as exc:
+        raise RuntimeError(_graphql_error_message(exc.errors, secrets=(token,))) from exc
     except RuntimeError as exc:
         # Defense in depth for arbitrary token formats that a generic pattern cannot know.
         raise RuntimeError(_safe_error_text(str(exc), secrets=(token,))) from exc

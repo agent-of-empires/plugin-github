@@ -150,7 +150,7 @@ Discovery runs at startup, on the host's `suggestions.refresh`, and on the
 logs when there are more. Review histories (10 pages of 100 reviews), review
 threads and check contexts per PR are fetched to completion; exceeding one of
 those caps, a GraphQL error, or a rate limit reports `suggestions.error`, and
-the host keeps its last good snapshot. A failed GraphQL search reports a
+the host keeps its last good snapshot. A GraphQL search envelope error reports a
 single-line, size-bounded, credential-redacted GitHub error type and message,
 plus the exact search query. An unscoped search also names the two general scope
 settings as a way to narrow a retry after a timeout or an overly expensive
