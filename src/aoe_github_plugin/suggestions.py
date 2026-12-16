@@ -1380,7 +1380,8 @@ def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
     except _GraphQLSearchError as exc:
         # The raw entries survive the inner bounded rendering so exact secrets are removed first.
         message = _search_error_message(exc.errors, exc.query, broad=exc.broad, secrets=(token,))
-        raise RuntimeError(message) from exc
+        # The query contains user settings, so redact the complete diagnostic before the host clamps it.
+        raise RuntimeError(_safe_error_text(message, secrets=(token,))) from exc
     except _GraphQLError as exc:
         raise RuntimeError(_graphql_error_message(exc.errors, secrets=(token,))) from exc
     except RuntimeError as exc:

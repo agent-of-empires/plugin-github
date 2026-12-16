@@ -1362,6 +1362,22 @@ def test_graphql_search_error_redacts_the_resolved_token_before_truncating(monke
     assert "is:open is:issue assignee:@me" in message
 
 
+def test_graphql_search_error_redacts_the_resolved_token_from_the_query(monkeypatch):
+    token = "0123456789abcdef0123456789abcdef01234567"  # noqa: S105 - fake legacy credential
+
+    def pages(variables):
+        return {"errors": [{"message": "unknown repository"}]}
+
+    client = FakeClient({"assignee:@me": pages})
+    monkeypatch.setattr(suggestions, "GitHubClient", lambda _token: _Ctx(client))
+    monkeypatch.setattr(suggestions, "resolve_token", lambda _env: (token, "env"))
+    with pytest.raises(RuntimeError) as caught:
+        suggestions.fetch_suggestions(enabled={"assigned_issues"}, repos_raw=f"owner/{token}", orgs_raw="")
+    message = str(caught.value)
+    assert token not in message
+    assert "repo:owner/[redacted]" in message
+
+
 # --- runtime wiring -----------------------------------------------------------------
 
 
