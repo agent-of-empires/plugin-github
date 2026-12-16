@@ -45,6 +45,8 @@ PREVIEW_BYTES = 16 * 1024
 PROMPT_BYTES = 64 * 1024
 MAPPING_KEY_BYTES = 256
 ERROR_BYTES = 4096
+# Keep GitHub diagnostics useful without letting a large error crowd out its search context.
+GRAPHQL_ERROR_BYTES = 1024
 # The payload api_version that first accepts a suggestion's `author` (#6317). Below it a host
 # rejects the whole `suggestions.set` batch over one item carrying the field, and hosts
 # released before it refuse the field outright (`Suggestion` denies unknown fields).
@@ -59,6 +61,9 @@ REPO_RE = re.compile(r"^[a-z0-9][a-z0-9-]*/[a-z0-9._-]+$")
 ORG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 # Denylist grammar: an organization or an owner/repo.
 IGNORE_RE = re.compile(r"^[a-z0-9][a-z0-9-]*(/[a-z0-9._-]+)?$")
+_BEARER_RE = re.compile(r"\bBearer\s+[^\s,;]+", re.IGNORECASE)
+_GITHUB_TOKEN_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
+_GRAPHQL_TYPE_RE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 # Only comment URLs under this prefix are fetched: the client sends the bearer token with them.
 API_REPOS_PREFIX = "https://api.github.com/repos/"
 # Mention previews cost one REST call each; bound the fan-out per refresh.
@@ -261,6 +266,40 @@ def clamp(text: str, limit: int) -> str:
     return text if len(raw) <= limit else raw[:limit].decode(errors="ignore")
 
 
+def _safe_error_text(text: str, *, secrets: tuple[str, ...] = ()) -> str:
+    """Single-line diagnostic text with credentials removed.
+
+    Error messages are the only GitHub-controlled error field we publish. Replace the
+    resolved token as well as recognizable credential forms: an arbitrary token need
+    not carry one of GitHub's standard prefixes.
+    """
+    text = " ".join(text.split())
+    for secret in secrets:
+        # Real GitHub credentials are much longer; avoid mangling text around fake
+        # one-character tokens used by tests and other non-production callers.
+        if len(secret) >= 8:
+            text = text.replace(secret, "[redacted]")
+    text = _BEARER_RE.sub("Bearer [redacted]", text)
+    return _GITHUB_TOKEN_RE.sub("[redacted]", text)
+
+
+def _graphql_error_summary(errors: Any) -> str:
+    """A bounded summary of error types/messages, never extensions or request data."""
+    entries = errors if isinstance(errors, list) else [errors]
+    details: list[str] = []
+    for error in entries:
+        if not isinstance(error, dict):
+            continue
+        message = error.get("message")
+        detail = _safe_error_text(message) if isinstance(message, str) else ""
+        kind = error.get("type")
+        if isinstance(kind, str) and _GRAPHQL_TYPE_RE.fullmatch(kind):
+            detail = f"{kind}: {detail}" if detail else kind
+        if detail:
+            details.append(detail)
+    return clamp("; ".join(details) or "GitHub supplied no error details", GRAPHQL_ERROR_BYTES)
+
+
 def parse_csv(raw: Any, grammar: re.Pattern[str]) -> set[str]:
     if not isinstance(raw, str):
         return set()
@@ -367,7 +406,7 @@ def _data(envelope: dict[str, Any], *, null_targets: frozenset[str] = frozenset(
                 or path[0] not in null_targets
                 or kind not in _UNAVAILABLE_TARGET_ERRORS
             ):
-                raise RuntimeError("GitHub returned an incomplete search")
+                raise RuntimeError(f"GitHub returned an incomplete search: {_graphql_error_summary(errors)}")
     data = envelope.get("data")
     if not isinstance(data, dict):
         raise TypeError("GitHub returned an invalid search")
@@ -382,13 +421,24 @@ def _data(envelope: dict[str, Any], *, null_targets: frozenset[str] = frozenset(
     return data
 
 
-def _search(client: GitHubClient, document: str, query: str) -> list[dict[str, Any]]:
+def _search(client: GitHubClient, document: str, query: str, *, broad: bool = False) -> list[dict[str, Any]]:
     """Every page of a search up to ``MAX_PAGES``. A bigger result keeps its first pages and
-    logs, so one noisy search cannot take every other source down with it."""
+    logs, so one noisy search cannot take every other source down with it. GraphQL failures
+    name their query and, for the global default scope, how to narrow a retry."""
     nodes: list[dict[str, Any]] = []
     cursor: str | None = None
     for _ in range(MAX_PAGES):
-        search = _data(client.post_graphql(document, {"query": query, "after": cursor})).get("search")
+        try:
+            data = _data(client.post_graphql(document, {"query": query, "after": cursor}))
+        except RuntimeError as exc:
+            hint = (
+                " If this unscoped search timed out or is too expensive, narrow it with "
+                "suggestion_repositories or suggestion_organizations."
+                if broad
+                else ""
+            )
+            raise RuntimeError(f"{exc} Search query: {query!r}.{hint}") from exc
+        search = data.get("search")
         if not isinstance(search, dict) or not isinstance(search.get("nodes"), list):
             raise TypeError("GitHub returned an invalid search")
         nodes.extend(node for node in search["nodes"] if isinstance(node, dict) and node.get("url"))
@@ -408,7 +458,7 @@ def _search_scoped(
     """``_search`` over every length-bounded chunk of the scope, one node per URL."""
     unique: dict[str, dict[str, Any]] = {}
     for query in _queries(base, terms, excludes):
-        for node in _search(client, document, query):
+        for node in _search(client, document, query, broad=not terms):
             unique.setdefault(node["url"], node)
     return list(unique.values())
 
@@ -1303,6 +1353,9 @@ def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
         if time.monotonic() >= refresh.backoff_until("graphql"):
             refresh.arm_backoff("graphql")
         raise RuntimeError(str(exc)) from exc
+    except RuntimeError as exc:
+        # Defense in depth for arbitrary token formats that a generic pattern cannot know.
+        raise RuntimeError(_safe_error_text(str(exc), secrets=(token,))) from exc
     for item in kept:
         item["source_ref"] = short_ref(item["source_ref"], *ref_parts)
     return kept
