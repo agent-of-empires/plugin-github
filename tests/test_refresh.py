@@ -3,11 +3,13 @@
 Discovery uses real temp git repos (cheap); GitHub lookups use a MockTransport.
 """
 
+import os
 import json
 import time
 import logging
 import threading
 import subprocess
+from types import SimpleNamespace
 from datetime import datetime
 from datetime import timezone
 from datetime import timedelta
@@ -18,6 +20,7 @@ import pytest
 from aoe_github_plugin import lookup
 from aoe_github_plugin import graphql
 from aoe_github_plugin import refresh
+from aoe_github_plugin import uistate
 from aoe_github_plugin.auth import TokenEnvironment
 from aoe_github_plugin.hosts import GitHubHost
 from aoe_github_plugin.errors import ApiError
@@ -72,6 +75,15 @@ def _make_submodule(parent, name):
     return parent / name
 
 
+def _configured_remotes(path, trusted, host):
+    """Every remote the checkout configured on ``host``, origin first.
+
+    The autouse patch is origin-only; tests about another configured remote
+    replace just that patch, leaving the shared ``gh`` discovery stub installed.
+    """
+    return [item[1:] for item in remote_owner_repos(path, trusted) if item[0].name == host]
+
+
 @pytest.fixture(autouse=True)
 def _clear_cache(monkeypatch):
     # Polling fixtures model a plain origin-only checkout; test_lookup exercises
@@ -98,6 +110,7 @@ def _clear_cache(monkeypatch):
         refresh._graphql_budget["github.com"].update({"remaining": None, "valid_until": None})
         refresh._retry_cooldown.clear()
         refresh._truncated_until.clear()
+        refresh._needs_full.clear()
         refresh._numbered_pull_cache.clear()
 
     _reset()
@@ -557,6 +570,9 @@ def _gql_node(number=7, state="OPEN", merged=False, draft=False, decision="APPRO
         },
         "reviews": {"nodes": []},
         "reviewThreads": {
+            # The real queries always select pageInfo, so a final page is what a
+            # fixture with one page of threads means.
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
             "nodes": [
                 {
                     "isResolved": False,
@@ -564,7 +580,7 @@ def _gql_node(number=7, state="OPEN", merged=False, draft=False, decision="APPRO
                     "line": 3,
                     "comments": {"nodes": [{"author": {"login": "al"}, "bodyText": "fix this", "url": "https://c/1"}]},
                 }
-            ]
+            ],
         },
     }
 
@@ -818,6 +834,70 @@ def test_force_refetches_graphql_on_304(tmp_path):
     )
     assert len(gql) == 1
     assert snap["sessions"][0]["repos"][0]["pulls"][0]["number"] == 8
+
+
+def test_a_failed_thread_revalidation_is_not_recovered_by_a_rest_304(tmp_path):
+    """A full fetch whose thread tail never arrived is a NEW answer that could not
+    be published, so the older cache it leaves behind is not revalidated data: a
+    later REST 304 (which confirms only the open-PR set) must not serve it as
+    current, and only a complete fetch may clear that state."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r")
+    sessions = [{"id": "s1", "project_path": str(ws)}]
+    # Seed a complete rich answer, with its own freshness stamp.
+    seeded = refresh.build_snapshot(sessions, env=_Env(), transport=_rich_transport([_gql_node(number=7)]))
+    stamp = seeded["sessions"][0]["freshness"]["refreshed_at"]
+    assert seeded["sessions"][0]["freshness"]["stale"] is False
+
+    gql = []
+
+    def handler(request):
+        if _is_graphql(request):
+            variables = json.loads(request.content.decode()).get("variables", {})
+            if "cursor" in variables:
+                # The thread continuation never answers: the pull is shown, but
+                # its unresolved count is short of the truth.
+                return httpx.Response(200, json={"data": {"node": None}})
+            if _graphql_kind(request) in {"discover", "detail"}:
+                return _passthrough(request, [_gql_node(number=7)])
+            if gql is not None:
+                gql.append(request)
+            short = {
+                **_gql_node(number=7),
+                "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}},
+            }
+            body = {
+                "data": {
+                    "rateLimit": {"cost": 1, "remaining": 5000, "resetAt": "x"},
+                    "repository": _alias_repo(request, {"feature": [short]}),
+                }
+            }
+            return httpx.Response(200, json=body)
+        if request.headers.get("If-None-Match") == 'W/"v1"':
+            return httpx.Response(304)
+        return httpx.Response(200, headers={"ETag": 'W/"v1"'}, json=[_pull(number=7)])
+
+    transport = httpx.MockTransport(handler)
+    # A forced refresh spends the full query, whose thread tail fails.
+    failed = refresh.build_snapshot(sessions, env=_Env(), transport=transport, force=True)
+    assert [_is_full_query(r) for r in gql] == [True]
+    assert failed["sessions"][0]["freshness"]["stale"] is True
+    assert failed["sessions"][0]["freshness"]["refreshed_at"] == stamp
+
+    # Steady state: REST answers 304 and the cache still looks fresh, so before
+    # this fix the retained entry was served as current and the stamp advanced
+    # with no GraphQL request at all.
+    steady = refresh.build_snapshot(sessions, env=_Env(), transport=transport)
+    assert steady["sessions"][0]["freshness"]["stale"] is True
+    assert steady["sessions"][0]["freshness"]["refreshed_at"] == stamp
+
+    # Once the retry cooldown lapses the pending revalidation is spent, not
+    # forgotten: the 304 still cannot stand in for a complete thread read.
+    refresh._retry_cooldown.clear()
+    retried = refresh.build_snapshot(sessions, env=_Env(), transport=transport)
+    assert [_is_full_query(r) for r in gql] == [True, True]
+    assert retried["sessions"][0]["freshness"]["stale"] is True
 
 
 def test_required_check_mode_uses_separate_rich_cache(tmp_path):
@@ -1874,6 +1954,92 @@ def test_thread_pagination_stops_and_backs_off_on_rate_limit(tmp_path):
     assert refresh._backoff["github.com"]["graphql"]["until"] > time.monotonic()
 
 
+def test_a_short_thread_tail_keeps_the_pull_but_not_a_current_stamp(tmp_path):
+    """The unresolved count comes from every thread page, so a tail that never
+    arrived leaves the pull on the row yet must not be published as current."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r")
+    sessions = [{"id": "s1", "project_path": str(ws)}]
+    base = _gql_node(number=7)
+    base["reviewThreads"] = {
+        "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+        "nodes": [_thread("a.py", "first")],
+    }
+
+    def handler(request):
+        if _is_graphql(request):
+            if _graphql_kind(request) == "discover":
+                return _owned(7)
+            query = json.loads(request.content.decode())["query"]
+            if "$id: ID!" in query:  # the tail page never arrives
+                return httpx.Response(502)
+            body = {
+                "data": {
+                    "rateLimit": {"remaining": 5000, "resetAt": "x"},
+                    "repository": _alias_repo(request, {"feature": [base]}),
+                }
+            }
+            return httpx.Response(200, json=body)
+        return httpx.Response(200, headers={"ETag": 'W/"v1"'}, json=[_pull()])
+
+    snap = refresh.build_snapshot(sessions, env=_Env(), transport=httpx.MockTransport(handler))
+
+    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [7]
+    # A short tail undercounts unresolved comments, so no current stamp is claimed.
+    assert snap["sessions"][0].get("freshness") is None
+
+
+def test_an_errored_thread_page_still_reads_the_pages_after_it(tmp_path):
+    """A field error on one page is partial data, not the end of the connection:
+    the later pages still hold comments the row has to count."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r")
+    sessions = [{"id": "s1", "project_path": str(ws)}]
+    base = _gql_node(number=7)
+    base["reviewThreads"] = {
+        "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+        "nodes": [_thread("a.py", "first")],
+    }
+    pages = []
+
+    def handler(request):
+        if _is_graphql(request):
+            if _graphql_kind(request) == "discover":
+                return _owned(7)
+            query = json.loads(request.content.decode())["query"]
+            if "$id: ID!" in query:
+                pages.append(1)
+                tail = {
+                    "rateLimit": {"remaining": 5000, "resetAt": "x"},
+                    "node": {
+                        "reviewThreads": {
+                            "pageInfo": {"hasNextPage": len(pages) == 1, "endCursor": "c2"},
+                            "nodes": [_thread(f"{len(pages)}.py", "more")],
+                        }
+                    },
+                }
+                if len(pages) == 1:  # this page errors but still offers the next
+                    return httpx.Response(200, json={"data": tail, "errors": [{"message": "boom"}]})
+                return httpx.Response(200, json={"data": tail})
+            body = {
+                "data": {
+                    "rateLimit": {"remaining": 5000, "resetAt": "x"},
+                    "repository": _alias_repo(request, {"feature": [base]}),
+                }
+            }
+            return httpx.Response(200, json=body)
+        return httpx.Response(200, headers={"ETag": 'W/"v1"'}, json=[_pull()])
+
+    snap = refresh.build_snapshot(sessions, env=_Env(), transport=httpx.MockTransport(handler))
+    comments = snap["sessions"][0]["repos"][0]["pulls"][0]["comments"]
+
+    assert [c["path"] for c in comments["items"]] == ["a.py", "1.py", "2.py"]
+    # Part of the answer was errored, so it still cannot claim to be current.
+    assert snap["sessions"][0].get("freshness") is None
+
+
 def test_graphql_backoff_does_not_block_rest_probe(tmp_path):
     # The core of #62: with only the GraphQL budget exhausted, the cheap REST
     # probe must still run and discover the branch's open PR. GraphQL must not be
@@ -2623,7 +2789,7 @@ def test_healthy_host_starts_fetching_while_enterprise_host_is_offline(authentic
             return httpx.Response(200, json={"data": {"repository": _alias_repo(request, {"feature": [_gql_node(7)]})}})
         return httpx.Response(200, json=[_pull(7)])
 
-    results, present = refresh._fetch_all(
+    results, linked, present = refresh._fetch_all(
         {key: [key[1:3]] for key in keys},
         _MultiHostEnv() if authenticated else _NoToken(),
         httpx.MockTransport(handler),
@@ -2632,6 +2798,7 @@ def test_healthy_host_starts_fetching_while_enterprise_host_is_offline(authentic
     assert observed_concurrency == [True]
     assert results[("a.corp", "o", "r", "feature")]["error"]["kind"] == "network"
     assert results[("github.com", "o", "r", "feature")]["pulls"][0]["number"] == 7
+    assert linked == {}
     assert present == {"a.corp": authenticated, "github.com": authenticated}
     assert list(present) == ["a.corp", "github.com"]
     assert list(results) == sorted(keys)
@@ -3103,8 +3270,8 @@ def test_remotes_unreadable_falls_back_to_origin(monkeypatch, tmp_path):
     sessions = [{"id": "s1", "project_path": str(ws)}]
     probed: list[str] = []
 
-    # Undo the autouse origin-only patch so refresh asks the real resolver.
-    monkeypatch.undo()
+    # Ask the real resolver instead of the autouse origin-only patch; the read is
+    # what this test breaks, and the shared ``gh`` discovery stub stays installed.
     monkeypatch.setattr(refresh, "_remote_repos", lambda _path, _trusted, _host: [])  # the read that failed
 
     def handler(request):
@@ -3984,6 +4151,38 @@ def test_ghes_forks_keep_host_destination_and_head_identity(tmp_path, monkeypatc
     assert all("forbidden" not in r.content.decode() for r in requests if r.method == "POST")
 
 
+def _numbered_detail(  # noqa: PLR0913 - the staged failures a caller may combine
+    request, *, node, detail_status=None, detail_body=None, remaining=5000, by_number=None
+):
+    """The by-number detail answer, or the failure the fixture staged for it."""
+    if detail_status is not None:
+        return httpx.Response(detail_status, json={"message": "boom"})
+    if detail_body is not None:
+        return httpx.Response(200, json=detail_body)
+    answer = node if by_number is None else by_number.get(_detail_number(request))
+    return httpx.Response(
+        200,
+        json={
+            "data": {
+                "rateLimit": {"cost": 1, "remaining": remaining, "resetAt": "x"},
+                "repository": {"pullRequest": answer},
+            }
+        },
+    )
+
+
+def _numbered_rest(request, *, rest_status=None, rest_status_by_head=None, rest_pulls=None):
+    """The REST side: a staged failure, a pull detail answer, or an empty branch probe."""
+    head = (request.url.params.get("head") or "").split(":")[-1]
+    status = (rest_status_by_head or {}).get(head, rest_status)
+    if status is not None:
+        return httpx.Response(status, json={"message": "boom"})
+    tail = request.url.path.rsplit("/", 1)[-1]
+    if rest_pulls is not None and tail.isdigit() and int(tail) in rest_pulls:
+        return httpx.Response(200, json=rest_pulls[int(tail)])
+    return httpx.Response(200, headers={"ETag": 'W/"v1"'}, json=[])
+
+
 def _numbered_transport(  # noqa: PLR0913 - one knob per failure a fixture needs to stage
     node,
     requests,
@@ -3994,6 +4193,10 @@ def _numbered_transport(  # noqa: PLR0913 - one knob per failure a fixture needs
     remaining=5000,
     rest_status=None,
     threads_page=None,
+    branch_nodes=None,
+    by_number=None,
+    rest_status_by_head=None,
+    rest_pulls=None,
 ):
     """Token path for a ``pr-<n>`` checkout: no PR carries the local branch name,
     while the by-number detail query answers ``node`` (``None`` for no PR).
@@ -4002,23 +4205,24 @@ def _numbered_transport(  # noqa: PLR0913 - one knob per failure a fixture needs
     is the detail response's budget report, ``rest_status`` fails the branch-keyed
     REST probe (an origin error), ``threads_page`` answers the follow-up
     review-threads query, and ``stack`` is what the stack endpoint reports for any
-    pull request.
+    pull request. ``branch_nodes`` maps a branch to the PRs its branch-keyed query
+    reports, and ``by_number`` answers the detail query per number, for the cases
+    where one repository holds several PRs at once.
     """
 
     def detail(request):
-        """The by-number answer, or the failure this fixture staged for it."""
-        if detail_status is not None:
-            return httpx.Response(detail_status, json={"message": "boom"})
-        if detail_body is not None:
-            return httpx.Response(200, json=detail_body)
-        return httpx.Response(
-            200,
-            json={
-                "data": {
-                    "rateLimit": {"cost": 1, "remaining": remaining, "resetAt": "x"},
-                    "repository": {"pullRequest": node},
-                }
-            },
+        return _numbered_detail(
+            request,
+            node=node,
+            detail_status=detail_status,
+            detail_body=detail_body,
+            remaining=remaining,
+            by_number=by_number,
+        )
+
+    def rest(request):
+        return _numbered_rest(
+            request, rest_status=rest_status, rest_status_by_head=rest_status_by_head, rest_pulls=rest_pulls
         )
 
     def handler(request):
@@ -4026,9 +4230,7 @@ def _numbered_transport(  # noqa: PLR0913 - one knob per failure a fixture needs
         if request.url.path.endswith("/stacks"):
             return httpx.Response(200, json=[{"pull_requests": [{"number": n} for n in stack]}])
         if not _is_graphql(request):
-            if rest_status is not None:
-                return httpx.Response(rest_status, json={"message": "boom"})
-            return httpx.Response(200, headers={"ETag": 'W/"v1"'}, json=[])
+            return rest(request)
         if "$id: ID!" in json.loads(request.content.decode()).get("query", ""):
             return httpx.Response(200, json={"data": {"rateLimit": {"remaining": 5000}, **(threads_page or {})}})
         if _graphql_kind(request) == "detail":
@@ -4039,8 +4241,8 @@ def _numbered_transport(  # noqa: PLR0913 - one knob per failure a fixture needs
                 "data": {
                     "rateLimit": {"cost": 1, "remaining": 5000, "resetAt": "x"},
                     "repository": {
-                        alias: {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}
-                        for alias in _alias_repo(request, {})
+                        alias: {"nodes": conn["nodes"], "pageInfo": {"hasNextPage": False, "endCursor": None}}
+                        for alias, conn in _alias_repo(request, branch_nodes or {}).items()
                     },
                 }
             },
@@ -4082,6 +4284,789 @@ def test_pr_number_branch_without_a_pull_stays_empty(tmp_path):
         _numbered_session(tmp_path, "pr-9999"), env=_Env(), transport=_numbered_transport(None, requests)
     )
     assert snap["sessions"][0]["repos"][0]["pulls"] == []
+
+
+# --- a Session started from one of this plugin's suggestions -------------------------
+
+
+def _suggested_session(tmp_path, suggestion, branch="feature"):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r", branch=branch)
+    return [{"id": "s1", "project_path": str(ws), "suggestion": suggestion}]
+
+
+def _linked(source_url="https://github.com/o/r/pull/42", provider="agent-of-empires.github"):
+    return {"provider_id": provider, "id": "abc", "source_url": source_url}
+
+
+def test_a_suggestion_session_shows_the_pull_it_was_started_for(tmp_path):
+    """A Session started from a review suggestion sits on a branch the PR does not
+    have, and the PR's head is a colleague's fork, so neither branch lookup nor the
+    head-ownership rule of a `pr-<n>` checkout can find it: the link names it."""
+    node = _gql_node(number=42)
+    node["headRefName"] = "their/fix"
+    node["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    requests = []
+    snap = refresh.build_snapshot(
+        _suggested_session(tmp_path, _linked()), env=_Env(), transport=_numbered_transport(node, requests)
+    )
+    repo = snap["sessions"][0]["repos"][0]
+    assert repo["error"] is None
+    assert [pull["number"] for pull in repo["pulls"]] == [42]
+    assert [r for r in _detail_requests(requests) if _detail_number(r) == 42]
+
+
+@pytest.mark.parametrize(
+    "suggestion",
+    [
+        _linked(provider="acme.linear"),
+        _linked(source_url="https://github.com/o/r/issues/42"),
+        _linked(source_url="https://example.com/o/r/pull/42"),
+        {"provider_id": "agent-of-empires.github", "id": "abc"},
+    ],
+)
+def test_only_this_plugins_pull_urls_are_read(tmp_path, suggestion):
+    """Another provider's item, an issue, or a foreign host says nothing about a PR,
+    and costs no query."""
+    requests = []
+    snap = refresh.build_snapshot(
+        _suggested_session(tmp_path, suggestion),
+        env=_Env(),
+        transport=_numbered_transport(_gql_node(number=42), requests),
+    )
+    assert snap["sessions"][0]["repos"][0]["pulls"] == []
+    assert _detail_requests(requests) == []
+
+
+def test_a_suggestion_sessions_pull_reaches_the_session_list_glyphs(tmp_path):
+    """The point of binding the link: the Session's row carries the PR's badge and
+    the words column every other PR-backed Session gets, with no branch of its own
+    to find it by."""
+    node = _gql_node(number=42)
+    node["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    snap = refresh.build_snapshot(
+        _suggested_session(tmp_path, _linked()), env=_Env(), transport=_numbered_transport(node, [])
+    )
+    params = uistate.snapshot_ui_state_params(snap)
+    badge = next(p for p in params if p["slot"] == "row-badge")
+    assert badge["payload"]["href"] == "https://github.com/o/r/pull/42"
+    # Every chip of the row belongs to that PR: the affordance plus its state chips.
+    assert badge["payload"]["items"]
+    assert {item["href"] for item in badge["payload"]["items"]} == {"https://github.com/o/r/pull/42"}
+    column = next(p for p in params if p["slot"] == "row-column")
+    assert column["payload"]["text"]
+
+
+def test_a_link_to_another_repository_adds_no_pull(tmp_path):
+    """The Session's own checkouts are all a linked PR may join; a pull in some
+    other repository is not this row's, so nothing is invented for it -- and the
+    lookup it would need is never spent."""
+    requests = []
+    snap = refresh.build_snapshot(
+        _suggested_session(tmp_path, _linked(source_url="https://github.com/other/r/pull/42")),
+        env=_Env(),
+        transport=_numbered_transport(_gql_node(number=42), requests),
+    )
+    assert snap["sessions"][0]["repos"][0]["pulls"] == []
+    assert _detail_requests(requests) == []
+
+
+def test_a_link_to_the_upstream_repository_joins_a_fork_checkout(tmp_path, monkeypatch):
+    """A workspace whose origin is a fork still covers its configured upstream (an
+    ordinary upstream lookup searches it), so the upstream PR it was started for
+    belongs on that row."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r", remote="https://github.com/me/fork.git")
+    _git(ws / "r", "remote", "add", "upstream", "https://github.com/o/r.git")
+    # Replace the autouse origin-only patch only: this test is about a configured
+    # upstream, and the shared ``gh`` discovery stub has to stay installed.
+    monkeypatch.setattr(refresh, "_remote_repos", _configured_remotes)
+    sessions = [{"id": "s1", "project_path": str(ws), "suggestion": _linked()}]
+    linked_pull = _gql_node(number=42)
+    linked_pull["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    snap = refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(linked_pull, []))
+    repo = snap["sessions"][0]["repos"][0]
+    assert repo["repo"] == "me/fork"
+    assert [pull["number"] for pull in repo["pulls"]] == [42]
+
+
+def test_a_detached_fork_checkout_still_covers_its_upstream(tmp_path, monkeypatch):
+    """A detached checkout has no branch key, so its coverage cannot come from the
+    keyed destinations: the upstream it configured still has to count."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r", remote="https://github.com/me/fork.git")
+    _git(ws / "r", "remote", "add", "upstream", "https://github.com/o/r.git")
+    _git(ws / "r", "checkout", "--detach", "HEAD")
+    monkeypatch.setattr(refresh, "_remote_repos", _configured_remotes)
+    sessions = [{"id": "s1", "project_path": str(ws), "suggestion": _linked()}]
+    linked_pull = _gql_node(number=42)
+    linked_pull["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    snap = refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(linked_pull, []))
+    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [42]
+
+
+def test_repository_coverage_is_read_per_checkout_not_per_query_key():
+    """Two worktrees of one origin share a query key but can configure different
+    remotes; neither may lend its destinations to the other."""
+    key = ("github.com", "me", "fork", "feature")
+    ident = {
+        (os.path.realpath("/a"), "feature"): ("github.com", "me/fork", key),
+        (os.path.realpath("/b"), "feature"): ("github.com", "me/fork", key),
+    }
+    remotes = {(os.path.realpath("/a"), "feature"): [("o", "r")]}
+    covered = refresh._session_repositories(ident, remotes, [("/a", "feature"), ("/b", "feature")])
+    assert ("github.com", "o/r") in covered[0]
+    assert ("github.com", "o/r") not in covered[1]
+    assert ("github.com", "me/fork") in covered[1]
+
+
+def test_a_stale_checkout_copy_yields_to_the_links_fresh_one(tmp_path):
+    """The two lookups cache independently: when the checkout can only serve its
+    cached copy and the link answered afresh, the row shows the fresh answer."""
+    by_branch = _gql_node(number=42)
+    by_branch["title"] = "from-branch"
+    by_link = _gql_node(number=42)
+    by_link["title"] = "from-link"
+    by_link["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    sessions = _suggested_session(tmp_path, _linked())
+    refresh.build_snapshot(
+        sessions,
+        env=_Env(),
+        transport=_numbered_transport(None, [], branch_nodes={"feature": [by_branch]}, by_number={42: by_link}),
+    )
+
+    snap = refresh.build_snapshot(
+        sessions,
+        env=_Env(),
+        transport=_numbered_transport(
+            None,
+            [],
+            branch_nodes={"feature": [by_branch]},
+            by_number={42: by_link},
+            rest_status_by_head={"feature": 500},
+        ),
+        force=True,
+    )
+
+    pulls = snap["sessions"][0]["repos"][0]["pulls"]
+    assert [pull["number"] for pull in pulls] == [42]
+    assert pulls[0]["title"] == "from-link"
+
+
+def test_a_checkouts_own_record_beats_the_links_copy_of_the_same_pull(tmp_path):
+    """The link has its own cache, so its copy of a PR can be older than the one the
+    checkout's branch lookup just refreshed; the row keeps the checkout's."""
+    by_branch = _gql_node(number=42)
+    by_branch["title"] = "from-branch"
+    by_link = _gql_node(number=42)
+    by_link["title"] = "from-link"
+    by_link["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    snap = refresh.build_snapshot(
+        _suggested_session(tmp_path, _linked()),
+        env=_Env(),
+        transport=_numbered_transport(None, [], branch_nodes={"feature": [by_branch]}, by_number={42: by_link}),
+    )
+    pulls = snap["sessions"][0]["repos"][0]["pulls"]
+    assert [pull["number"] for pull in pulls] == [42]
+    assert pulls[0]["title"] == "from-branch"
+
+
+def _two_repo_workspace(tmp_path, first_branch):
+    """Two Sessions, each checking out its own worktree of github.com/o/r."""
+    one = tmp_path / "one"
+    one.mkdir()
+    _make_repo(one / "r", branch=first_branch)
+    two = tmp_path / "two"
+    two.mkdir()
+    _make_repo(two / "r", branch="feature")
+    return [
+        {"id": "checkout", "project_path": str(one)},
+        {"id": "linked", "project_path": str(two), "suggestion": _linked()},
+    ]
+
+
+def _repo(snapshot, session_id):
+    return next(session["repos"][0] for session in snapshot["sessions"] if session["session_id"] == session_id)
+
+
+def _session(snapshot, session_id):
+    return next(session for session in snapshot["sessions"] if session["session_id"] == session_id)
+
+
+def test_a_suggestion_link_does_not_read_a_pr_named_checkouts_result(tmp_path):
+    """`pr-42` as a local branch and o/r#42 named by a link are two identities
+    spelled the same way: the checkout's own branch match must not stand in for
+    the linked PR, and the link's answer must not stand in for the checkout."""
+    checkout_pull = _gql_node(number=99)
+    checkout_pull["headRefName"] = "pr-42"
+    linked_pull = _gql_node(number=42)
+    linked_pull["headRefName"] = "their/fix"
+    linked_pull["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    snap = refresh.build_snapshot(
+        _two_repo_workspace(tmp_path, "pr-42"),
+        env=_Env(),
+        transport=_numbered_transport(
+            None, [], branch_nodes={"pr-42": [checkout_pull]}, by_number={99: checkout_pull, 42: linked_pull}
+        ),
+    )
+    assert [pull["number"] for pull in _repo(snap, "checkout")["pulls"]] == [99]
+    assert [pull["number"] for pull in _repo(snap, "linked")["pulls"]] == [42]
+
+
+def test_a_link_does_not_answer_for_a_pr_named_checkout(tmp_path):
+    """The link lookup may accept a fork-headed PR; a checkout named `pr-42`
+    cannot prove it owns one, so that answer must not become its row."""
+    fork = _gql_node(number=42)
+    fork["headRefName"] = "their/fix"
+    fork["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    snap = refresh.build_snapshot(
+        _two_repo_workspace(tmp_path, "pr-42"), env=_Env(), transport=_numbered_transport(fork, [])
+    )
+    assert _repo(snap, "checkout")["pulls"] == []
+    assert [pull["number"] for pull in _repo(snap, "linked")["pulls"]] == [42]
+
+
+def test_a_linked_pull_reads_with_the_configured_display_verdicts(tmp_path):
+    """A PR found through a link and the same PR found through a branch must read
+    the same: an ignored bot commenter still downgrades it."""
+    node = _gql_node(number=42, decision=None)
+    node["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    node["reviews"] = {
+        "nodes": [{"state": "COMMENTED", "body": "hi", "author": {"login": "coderabbitai", "__typename": "Bot"}}]
+    }
+    node["reviewThreads"] = {"nodes": []}
+    transport = _numbered_transport(node, [])
+    here = tmp_path / "here"
+    here.mkdir()
+    plain = refresh.build_snapshot(_suggested_session(here, _linked()), env=_Env(), transport=transport)
+    assert _repo(plain, "s1")["pulls"][0]["review_state"] == "commented"
+    there = tmp_path / "there"
+    there.mkdir()
+    quiet = refresh.build_snapshot(
+        _suggested_session(there, _linked()),
+        env=_Env(),
+        transport=transport,
+        settings=refresh.SnapshotSettings(ignored_commenters=graphql.parse_ignored_commenters("coderabbitai")),
+    )
+    assert _repo(quiet, "s1")["pulls"][0]["review_state"] == "waiting"
+
+
+def test_a_linked_pull_only_joins_an_entry_on_its_own_host():
+    """A public link says nothing about an enterprise checkout that happens to
+    name the same ``owner/repo``."""
+    entry = {"host": "a.corp", "repo": "o/r", "pulls": []}
+    key = ("github.com", "o", "r", "pr-42")
+    merged = refresh._merge_suggested_pull(
+        [refresh._RepoRow(entry, {("a.corp", "o/r")}, stale=False)],
+        key,
+        {key: {"pulls": [_pull(42, owner="them")]}},
+        refresh.DEFAULT_SNAPSHOT_SETTINGS,
+    )
+    assert merged is False
+    assert entry["pulls"] == []
+
+
+def test_a_failed_link_lookup_keeps_the_session_stale(tmp_path):
+    """The PR a Session was started for must not read as current just because the
+    branch lookups succeeded: its own lookup never answered."""
+    snap = refresh.build_snapshot(
+        _suggested_session(tmp_path, _linked()),
+        env=_Env(),
+        transport=_numbered_transport(_gql_node(number=42), [], detail_status=502),
+    )
+    assert snap["sessions"][0]["repos"][0]["pulls"] == []
+    assert "freshness" not in snap["sessions"][0]
+
+
+def test_a_pr_that_is_a_stack_member_shows_directly_once_it_is_linked(tmp_path):
+    """The link names a PR the checkout's stack already carries as a pointer; the
+    direct record must replace it, or the row shows the PR it was started for as
+    nothing at all (`stack_only` records are not row pulls)."""
+    stack_head = _gql_node(number=99)
+    stack_head["headRefName"] = "pr-99"
+    linked_pull = _gql_node(number=42)
+    linked_pull["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r", branch="pr-99")
+    sessions = [{"id": "s1", "project_path": str(ws), "suggestion": _linked()}]
+    snap = refresh.build_snapshot(
+        sessions,
+        env=_Env(),
+        transport=_numbered_transport(
+            None,
+            [],
+            stack=(99, 42),
+            by_number={99: stack_head, 42: linked_pull},
+            rest_pulls={99: _pull(99), 42: _pull(42)},
+        ),
+    )
+    pulls = {pull["number"]: pull for pull in snap["sessions"][0]["repos"][0]["pulls"]}
+    assert set(pulls) == {99, 42}
+    assert pulls[42].get("stack_only") is not True
+    assert pulls[42]["stack"]
+
+
+def test_a_link_shows_a_pull_whose_head_repository_failed_to_load(tmp_path):
+    """A link names its pull instead of owning it, so an errored ``headRepository``
+    is no reason to throw away an otherwise usable answer."""
+    node = _gql_node(number=42)
+    node["headRefName"] = "their/fix"
+    node["headRepository"] = None
+    body = {
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 5000, "resetAt": "x"},
+            "repository": {"pullRequest": node},
+        },
+        "errors": [{"message": "headRepository: timeout"}],
+    }
+    snap = refresh.build_snapshot(
+        _suggested_session(tmp_path, _linked()), env=_Env(), transport=_numbered_transport(None, [], detail_body=body)
+    )
+    repo = snap["sessions"][0]["repos"][0]
+    assert [pull["number"] for pull in repo["pulls"]] == [42]
+    assert "freshness" not in snap["sessions"][0]  # partial data is shown, not claimed
+
+
+def test_a_detached_checkout_can_still_resolve_its_link(tmp_path):
+    """A detached checkout has a repository but no branch key, so it contributes no
+    branch destination; the link is resolved by the repository it names."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r")
+    _git(ws / "r", "checkout", "--detach", "HEAD")
+    sessions = [{"id": "s1", "project_path": str(ws), "suggestion": _linked()}]
+    snap = refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(_gql_node(number=42), []))
+    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [42]
+
+
+def _row(entry, *, stale=False, stale_ids=frozenset()):
+    return refresh._RepoRow(entry, set(), stale, set(stale_ids))
+
+
+def test_duplicate_pulls_across_rows_keep_the_freshest_record():
+    """The pane shows a pull once, so the row order must not decide between an
+    older record and the one a checkout just answered with."""
+    held = {"pulls": [{"url": "u", "title": "older", "stack": ["s"]}], "error": None}
+    fresh = {"pulls": [{"url": "u", "title": "fresh"}], "error": None}
+
+    rows = [_row(held, stale=True, stale_ids={id(held["pulls"][0])}), _row(fresh)]
+    refresh._dedupe_session_pulls(rows)
+
+    assert held["pulls"] == []
+    assert fresh["pulls"][0]["title"] == "fresh"
+    assert fresh["pulls"][0]["stack"] == ["s"], "the stack map stays with the record"
+
+
+def test_a_freshened_record_in_a_stale_row_still_wins():
+    """A row whose checkout answer was cached can still hold a record a fresh link
+    lookup just replaced, and that record must not lose to the cached one."""
+    held = {"pulls": [{"url": "u", "title": "older"}], "error": None}
+    other = {"pulls": [{"url": "u", "title": "cached"}], "error": None}
+
+    rows = [_row(held, stale=True), _row(other, stale=True, stale_ids={id(other["pulls"][0])})]
+    refresh._dedupe_session_pulls(rows)
+
+    assert other["pulls"] == []
+    assert held["pulls"][0]["title"] == "older"
+
+
+def test_a_pull_only_an_upstream_fallback_returned_keeps_its_staleness():
+    """The origin answering does not make an upstream remote's cached copy current,
+    so aggregation records which pulls came from the stale side."""
+    origin = ("github.com", "o", "r", "main")
+    upstream = ("github.com", "up", "r", "main")
+    fetched = {
+        origin: {"pulls": [{"url": "a"}], "_stale": False},
+        upstream: {"pulls": [{"url": "b"}], "_stale": True},
+    }
+
+    result = refresh._checkout_results({origin: [origin, upstream]}, fetched)[origin]
+
+    assert result["_stale"] is False
+    assert result["_cached_urls"] == {"b"}
+
+
+def test_a_stale_origin_names_no_cached_record_when_upstream_answered():
+    """An empty set is a real answer: the origin being stale says nothing about the
+    pull the upstream just returned."""
+    origin = ("github.com", "o", "r", "main")
+    upstream = ("github.com", "up", "r", "main")
+    fetched = {
+        origin: {"pulls": [], "_stale": True},
+        upstream: {"pulls": [{"url": "b"}], "_stale": False},
+    }
+
+    result = refresh._checkout_results({origin: [origin, upstream]}, fetched)[origin]
+    entry = {"pulls": result["pulls"]}
+
+    assert result["_cached_urls"] == set()
+    assert refresh._stale_record_ids(entry, stale=True, cached_urls=result["_cached_urls"]) == set()
+
+
+def test_a_numbered_fallback_names_its_records_as_cached():
+    """A failed numbered revalidation keeps its pull, and must say so: otherwise the
+    record reads as answered like a fresh lookup."""
+    cached = refresh._numbered_result({"pulls": [{"url": "a"}], "stale": True})
+    answered = refresh._numbered_result({"pulls": [{"url": "a"}], "stale": False})
+
+    assert cached is not None
+    assert cached.result["_cached_urls"] == {"a"}
+    assert answered is not None
+    assert "_cached_urls" not in answered.result
+
+
+def test_a_fresh_upstream_record_is_not_marked_cached_by_a_stale_origin():
+    """Per-checkout freshness says the row is stale; per record, only what no source
+    answered fresh is."""
+    origin = ("github.com", "o", "r", "main")
+    upstream = ("github.com", "up", "r", "main")
+    fetched = {
+        origin: {"pulls": [{"url": "a"}], "_stale": True},
+        upstream: {"pulls": [{"url": "b"}], "_stale": False},
+    }
+
+    result = refresh._checkout_results({origin: [origin, upstream]}, fetched)[origin]
+    entry = {"pulls": result["pulls"]}
+    cached = refresh._stale_record_ids(entry, stale=True, cached_urls=result.get("_cached_urls"))
+
+    assert [pull["url"] for pull in entry["pulls"] if id(pull) in cached] == ["a"]
+
+
+def test_a_stale_promotion_does_not_displace_a_fresh_direct_record():
+    """Promoting a stack pointer with a cached link answer leaves a *cached* record
+    in a fresh row, so the current CI/review state another row holds still wins."""
+    promoted = {"pulls": [{"url": "u", "title": "cached"}], "error": None}
+    direct = {"pulls": [{"url": "u", "title": "current"}], "error": None}
+
+    rows = [_row(promoted, stale_ids={id(promoted["pulls"][0])}), _row(direct)]
+    refresh._dedupe_session_pulls(rows)
+
+    assert promoted["pulls"] == []
+    assert direct["pulls"][0]["title"] == "current"
+
+
+def test_a_stale_link_answer_promotes_a_pointer_as_a_cached_record():
+    entry = {"pulls": [{"url": "u", "stack_only": True}], "error": None}
+    row = refresh._RepoRow(entry, {("github.com", "o/r")}, stale=False)
+
+    refresh._place_linked_pull(row, {"u": {"url": "u", "title": "cached"}}, linked_stale=True)
+
+    assert row.entry["pulls"][0]["title"] == "cached"
+    assert row.served_stale(row.entry["pulls"][0]) is True
+
+
+def test_a_direct_record_outranks_a_stack_pointer_across_rows():
+    """A pointer is not a row pull at all, so it never displaces the direct record
+    some other worktree holds -- even when that worktree served a cached answer."""
+    pointer = {"pulls": [{"url": "u", "title": "pointer", "stack_only": True}], "error": None}
+    direct = {"pulls": [{"url": "u", "title": "direct", "stack": ["s"]}], "error": None}
+
+    refresh._dedupe_session_pulls([_row(pointer), _row(direct, stale=True)])
+
+    assert pointer["pulls"] == []
+    assert direct["pulls"][0]["title"] == "direct"
+    assert direct["pulls"][0]["stack"] == ["s"]
+
+
+def test_stack_transfer_copies_rather_than_rewriting_the_shared_record():
+    """Pull objects come from the caches, so handing over a stack map must not
+    rewrite the record another Session's assembly may be reading."""
+    shared = {"url": "u", "title": "kept"}
+    winner = {"pulls": [shared], "error": None}
+    loser = {"pulls": [{"url": "u", "stack_only": True, "stack": ["s"]}], "error": None}
+
+    refresh._dedupe_session_pulls([_row(winner), _row(loser)])
+
+    assert shared.get("stack") is None
+    assert winner["pulls"][0] is not shared
+    assert winner["pulls"][0]["stack"] == ["s"]
+
+
+def test_a_singleton_stack_does_not_replace_a_longer_one():
+    """A stack map that only names the pull itself says nothing the record does not
+    already know, so it must not overwrite a real stack."""
+    kept = {"pulls": [{"url": "u", "stack": ["self", "parent"]}], "error": None}
+    dropped = {"pulls": [{"url": "u", "stack_only": True, "stack": ["self"]}], "error": None}
+
+    refresh._dedupe_session_pulls([_row(kept), _row(dropped)])
+
+    assert kept["pulls"][0]["stack"] == ["self", "parent"]
+
+
+def test_an_unrelated_field_error_does_not_hide_a_foreign_head(tmp_path):
+    """Ownership is decided by the head the answer carried: a field error on
+    something else must not turn a confirmed foreign pull into an unresolved one."""
+    foreign = {**_gql_node(number=42), "headRepository": {"name": "r", "owner": {"login": "stranger"}}}
+    body = {
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 5000, "resetAt": "x"},
+            "repository": {"pullRequest": foreign},
+        },
+        "errors": [{"message": "Field 'mergeable' doesn't exist"}],
+    }
+
+    snap = refresh.build_snapshot(
+        _numbered_session(tmp_path, "pr-42"), env=_Env(), transport=_numbered_transport(None, [], detail_body=body)
+    )
+
+    row = snap["sessions"][0]["repos"][0]
+    assert row["pulls"] == []
+    assert row["error"] is None
+    assert (snap["sessions"][0].get("freshness") or {}).get("stale") is not True
+
+
+class _ThreadPageClient:
+    """A client whose detail query answers, but whose thread pages stop early."""
+
+    host = SimpleNamespace(name="github.com")
+
+    def __init__(self, node, page, errors=None):
+        self.node = node
+        self.page = page
+        self.errors = errors
+
+    def post_graphql(self, query, variables):
+        if "$id: ID!" in query:
+            answer = {"data": {"rateLimit": {"remaining": 5000}, **self.page}}
+            if self.errors is not None:
+                answer["errors"] = self.errors
+            return answer
+        return {
+            "data": {
+                "rateLimit": {"cost": 1, "remaining": 5000, "resetAt": "x"},
+                "repository": {"pullRequest": self.node},
+            }
+        }
+
+
+def test_a_thread_page_that_does_not_complete_marks_the_pull_stale():
+    """A pull's unresolved count comes from every thread page, so a page that never
+    arrived cannot be published as a current answer."""
+    node = {
+        **_gql_node(number=42),
+        "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}},
+    }
+    client = _ThreadPageClient(node, {"node": {"reviewThreads": {"pageInfo": {"hasNextPage": True}, "nodes": []}}})
+
+    entry = refresh._numbered_entry(
+        client,
+        ("github.com", "o", "r", "pr-42"),
+        42,
+        flags=refresh._NormalizeFlags(required_checks_only=False, ignore_bot_approval_recommendations=False),
+    )
+
+    assert entry is not None
+    assert entry["stale"] is True
+    assert [pull["number"] for pull in entry["pulls"]] == [42]
+
+
+def test_a_thread_page_past_the_cap_marks_the_pull_stale():
+    """The cap bounds the requests, so stopping at it with pages still pending is
+    a truncated thread answer -- not the exhausted connection it used to claim."""
+    node = {
+        **_gql_node(number=42),
+        "reviewThreads": {
+            "nodes": [{"isResolved": True}] * refresh.MAX_REVIEW_THREADS,
+            "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+        },
+    }
+    client = _ThreadPageClient(node, {"node": {"reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []}}})
+
+    entry = refresh._numbered_entry(
+        client,
+        ("github.com", "o", "r", "pr-42"),
+        42,
+        flags=refresh._NormalizeFlags(required_checks_only=False, ignore_bot_approval_recommendations=False),
+    )
+
+    assert entry is not None
+    assert entry["stale"] is True  # capped mid-connection: short of the truth
+    assert [pull["number"] for pull in entry["pulls"]] == [42]
+
+
+def test_a_pending_thread_page_with_no_cursor_marks_the_pull_stale():
+    """A connection that claims another page we have no cursor for is truncated,
+    not exhausted, so the pull it produces cannot be published as current."""
+    node = {
+        **_gql_node(number=42),
+        "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": None}},
+    }
+    client = _ThreadPageClient(node, {"node": {"reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []}}})
+
+    entry = refresh._numbered_entry(
+        client,
+        ("github.com", "o", "r", "pr-42"),
+        42,
+        flags=refresh._NormalizeFlags(required_checks_only=False, ignore_bot_approval_recommendations=False),
+    )
+
+    assert entry is not None
+    assert entry["stale"] is True
+    assert [pull["number"] for pull in entry["pulls"]] == [42]
+
+
+def test_a_thread_page_without_a_page_info_marks_the_pull_stale():
+    """An answer whose ``pageInfo`` never arrived says nothing about whether more
+    threads exist, so it cannot be read as an exhausted connection."""
+    node = {
+        **_gql_node(number=42),
+        "reviewThreads": {"nodes": []},
+    }
+    client = _ThreadPageClient(node, {"node": {"reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []}}})
+
+    entry = refresh._numbered_entry(
+        client,
+        ("github.com", "o", "r", "pr-42"),
+        42,
+        flags=refresh._NormalizeFlags(required_checks_only=False, ignore_bot_approval_recommendations=False),
+    )
+
+    assert entry is not None
+    assert entry["stale"] is True
+    assert [pull["number"] for pull in entry["pulls"]] == [42]
+
+
+def test_a_thread_page_that_answers_with_errors_marks_the_pull_stale():
+    """Usable nodes on an errored page are partial data: they stay on the pull, but
+    they cannot be published as the whole thread answer."""
+    node = {
+        **_gql_node(number=42),
+        "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}},
+    }
+    client = _ThreadPageClient(
+        node,
+        {"node": {"reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": [{"isResolved": False}]}}},
+        errors=[{"message": "threads failed"}],
+    )
+
+    entry = refresh._numbered_entry(
+        client,
+        ("github.com", "o", "r", "pr-42"),
+        42,
+        flags=refresh._NormalizeFlags(required_checks_only=False, ignore_bot_approval_recommendations=False),
+    )
+
+    assert entry is not None
+    assert entry["stale"] is True
+    assert [pull["number"] for pull in entry["pulls"]] == [42]
+
+
+def test_an_equal_copy_on_a_clean_row_is_the_one_kept():
+    """A row with an error is skipped by the badge, so keeping its copy would drop
+    the pull out of the status even though a clean row holds the same one."""
+    errored = {"pulls": [{"url": "u", "title": "same"}], "error": "boom"}
+    clean = {"pulls": [{"url": "u", "title": "same"}], "error": None}
+
+    refresh._dedupe_session_pulls([_row(errored), _row(clean)])
+
+    assert errored["pulls"] == []
+    assert len(clean["pulls"]) == 1
+
+
+def test_a_link_does_not_copy_a_pull_another_worktree_already_shows(tmp_path):
+    """Two worktrees of one repository are two rows and one pane: a copy of a pull a
+    row already resolved would only shadow it, so the link adds nothing there."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "a", branch="feature")
+    _make_repo(ws / "b", branch="fix42")
+    sessions = [{"id": "s1", "project_path": str(ws), "suggestion": _linked()}]
+    by_branch = _gql_node(number=42)
+    by_branch["title"] = "fresh"
+    by_branch["headRefName"] = "fix42"
+    by_link = _gql_node(number=42)
+    by_link["title"] = "older"
+    by_link["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    snap = refresh.build_snapshot(
+        sessions,
+        env=_Env(),
+        transport=_numbered_transport(None, [], branch_nodes={"fix42": [by_branch]}, by_number={42: by_link}),
+    )
+    rows = {row["name"]: row for row in snap["sessions"][0]["repos"]}
+    assert len(rows["a"]["pulls"]) == 0
+    assert rows["b"]["pulls"][0]["title"] == "fresh"
+
+
+def test_a_linked_pull_survives_a_lost_token(tmp_path):
+    """An auth failure is not a miss: the last answer stays on the row, marked
+    stale, so the Session neither blanks nor claims it is current."""
+    sessions = _suggested_session(tmp_path, _linked())
+    node = _gql_node(number=42)
+    node["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(node, []))
+
+    snap = refresh.build_snapshot(sessions, env=_NoToken(), transport=_transport([]), force=True)
+
+    assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [42]
+    assert snap["sessions"][0]["freshness"]["stale"] is True
+
+
+def test_a_link_without_a_token_claims_no_freshness(tmp_path):
+    """Without a token the link cannot be looked up at all, so the Session must not
+    read as current on the PR it was started for."""
+    snap = refresh.build_snapshot(_suggested_session(tmp_path, _linked()), env=_NoToken(), transport=_transport([]))
+    assert snap["sessions"][0]["repos"][0]["pulls"] == []
+    assert "freshness" not in snap["sessions"][0]
+
+
+def test_a_pr_named_checkout_keeps_its_own_verdict_beside_its_link(tmp_path):
+    """The same `pr-42` checkout and #42 link collapse to one fingerprint key, so
+    both results must still count: a failed checkout lookup cannot be hidden by a
+    link that answered, nor the other way around."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r", branch="pr-42")
+    sessions = [{"id": "s1", "project_path": str(ws), "suggestion": _linked()}]
+    fork = _gql_node(number=42)
+    fork["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    snap = refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(fork, [], rest_status=500))
+    repo = snap["sessions"][0]["repos"][0]
+    assert [pull["number"] for pull in repo["pulls"]] == [42]
+    # The resolved pull is what the row shows; the failed checkout lookup only
+    # keeps the Session from claiming its data is current.
+    assert repo["error"] is None
+    assert "freshness" not in snap["sessions"][0]
+
+
+def test_a_linked_session_does_not_inherit_another_sessions_checkout_failure(tmp_path):
+    """A link whose number happens to match another Session's `pr-42` checkout is
+    still only this Session's own dependency: that checkout's failure is not its
+    failure, and its own successful lookups still count."""
+    fork = _gql_node(number=42)
+    fork["headRepository"] = {"name": "r", "owner": {"login": "them"}}
+    snap = refresh.build_snapshot(
+        _two_repo_workspace(tmp_path, "pr-42"),
+        env=_Env(),
+        transport=_numbered_transport(fork, [], rest_status_by_head={"pr-42": 500}),
+    )
+    assert "freshness" not in _session(snap, "checkout")
+    linked = _session(snap, "linked")
+    assert linked["freshness"]["stale"] is False
+    assert [pull["number"] for pull in linked["repos"][0]["pulls"]] == [42]
+
+
+def test_two_sessions_linked_to_one_pull_query_it_once(tmp_path):
+    """One refresh resolves each distinct link once, however many Sessions name it.
+
+    The shared outcome is the *empty* one here: a forced refresh bypasses the
+    numbered cache, so nothing but the per-refresh reuse stops the second Session
+    from paying for the same answer again.
+    """
+    sessions = []
+    for name in ("one", "two"):
+        ws = tmp_path / name
+        ws.mkdir()
+        _make_repo(ws / "r")
+        sessions.append({"id": name, "project_path": str(ws), "suggestion": _linked()})
+        requests = []
+    snap = refresh.build_snapshot(sessions, env=_Env(), transport=_numbered_transport(None, requests), force=True)
+    assert len(_detail_requests(requests)) == 1
+    for session in snap["sessions"]:
+        assert session["repos"][0]["pulls"] == []
 
 
 def test_plain_branch_never_queries_by_number(tmp_path):
