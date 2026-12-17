@@ -94,7 +94,10 @@ Scope: `suggestion_repositories` (comma-separated `owner/repo`) and
 except `new_issues`; empty means everything the token can see. The two lists are
 a union, and a repository entry never narrows an organization entry, so to scope
 to specific repositories list them in `suggestion_repositories` and leave
-`suggestion_organizations` empty.
+`suggestion_organizations` empty. This empty-scope default is intentionally
+global for the personal criteria; unlike `new_issues`, they do not fall back to
+registered projects. A first refresh with a token that can see many repositories
+can therefore be expensive or time out. Set either general scope to bound it.
 `new_issues` has its own pair, `suggestion_new_issue_repositories` and
 `suggestion_new_issue_organizations` (same grammar, same union), so narrowing it
 does not hide review requests, mentions, or assigned issues elsewhere. It
@@ -147,8 +150,13 @@ Discovery runs at startup, on the host's `suggestions.refresh`, and on the
 logs when there are more. Review histories (10 pages of 100 reviews), review
 threads and check contexts per PR are fetched to completion; exceeding one of
 those caps, a GraphQL error, or a rate limit reports `suggestions.error`, and
-the host keeps its last good snapshot. The notification inbox is read newest
-first and stops after 500 entries. A rate limit arms the plugin's shared backoff gate for the
+the host keeps its last good snapshot. A GraphQL search envelope error reports a
+single-line, size-bounded, credential-redacted GitHub error type and message,
+plus the exact search query. An unscoped search also names the two general scope
+settings as a way to narrow a retry after a timeout or an overly expensive
+search. GraphQL error extensions, request variables, and authorization headers
+are not copied into the diagnostic, and errored partial data is never published.
+The notification inbox is read newest first and stops after 500 entries. A rate limit arms the plugin's shared backoff gate for the
 affected budget (GraphQL searches or REST notifications), so the next refresh
 waits for it to reset. Dismissing a `mentioned` item in AoE does not mark the
 GitHub notification read.
