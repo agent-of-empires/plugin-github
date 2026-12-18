@@ -397,3 +397,267 @@ def test_status_and_open_share_gh_discovery(monkeypatch):
     handlers.github_status(env=_NoTokenEnv(), transport=transport)
     handlers.github_open(env=_NoTokenEnv(), transport=transport)
     assert calls == ["."]
+
+
+ORIGIN_PULLS = "/repos/alice/r/pulls"
+UPSTREAM_PULLS = "/repos/upstream/r/pulls"
+NOT_SIGNED_IN = (False, "", "no oauth token found for github.com account {user}")
+
+
+class _AccountsEnv(TokenEnvironment):
+    def __init__(self, failing=(), env=None):
+        self.failing = set(failing)
+        self.env = {"GH_TOKEN": "default-token", **(env or {})}
+        self.user_calls = []
+
+    def env_var(self, key):
+        return self.env.get(key)
+
+    def gh_available(self):
+        return True
+
+    def gh_auth_token(self, hostname="github.com", user=None):
+        if user is None:
+            return True, "gh-default-token", ""
+        self.user_calls.append((hostname, user))
+        if user in self.failing:
+            ok, out, err = NOT_SIGNED_IN
+            return ok, out, err.format(user=user)
+        return True, f"token-{user}", ""
+
+
+def _fork_checkout(path, host="github.com"):
+    subprocess.run(["git", "init", "-q", "-b", "feature", str(path)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(path),
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+        check=True,
+    )
+    for name, url in {
+        "origin": f"https://{host}/alice/r.git",
+        "upstream": f"git@{host}:upstream/r.git",
+    }.items():
+        subprocess.run(["git", "-C", str(path), "remote", "add", name, url], check=True)
+    return str(path)
+
+
+def _upstream_pull(host="github.com"):
+    return {
+        **_pr(number=9),
+        "html_url": f"https://{host}/upstream/r/pull/9",
+        "head": {"ref": "feature", "repo": {"name": "r", "owner": {"login": "alice"}}},
+    }
+
+
+def _origin_pull(host="github.com"):
+    return {
+        **_pr(number=3),
+        "html_url": f"https://{host}/alice/r/pull/3",
+        "head": {"ref": "feature", "repo": {"name": "r", "owner": {"login": "alice"}}},
+    }
+
+
+class _Recorder:
+    def __init__(self, by_path=None, status_by_path=None):
+        self.by_path = by_path or {}
+        self.status_by_path = status_by_path or {}
+        self.seen = []
+
+    def __call__(self, request):
+        self.seen.append((request.url.path, request.headers.get("authorization")))
+        if request.url.path in self.status_by_path:
+            return httpx.Response(self.status_by_path[request.url.path])
+        return httpx.Response(200, json=self.by_path.get(request.url.path, []))
+
+    def auth_for(self, path):
+        return [auth for seen_path, auth in self.seen if seen_path == path]
+
+    def paths(self):
+        return [seen_path for seen_path, _ in self.seen]
+
+
+@pytest.fixture
+def fork(tmp_path, monkeypatch):
+    monkeypatch.setattr(handlers.gh_cache, "gh_pr_repository", lambda _path: None)
+    return _fork_checkout(tmp_path)
+
+
+@pytest.mark.parametrize("method", [handlers.github_status, handlers.github_open])
+def test_each_destination_is_queried_with_its_owners_token(fork, method):
+    recorder = _Recorder()
+    env = _AccountsEnv()
+    accounts = (("alice", "alice-login"), ("upstream", "upstream-login"))
+
+    method(fork, env=env, transport=_transport(recorder), accounts=accounts)
+
+    assert recorder.auth_for(ORIGIN_PULLS) == ["Bearer token-alice-login"]
+    assert recorder.auth_for(UPSTREAM_PULLS) == ["Bearer token-upstream-login"]
+
+
+@pytest.mark.parametrize("method", [handlers.github_status, handlers.github_open])
+def test_owner_match_is_case_insensitive_and_unmapped_destination_keeps_default_token(fork, method):
+    recorder = _Recorder()
+    env = _AccountsEnv()
+
+    method(fork, env=env, transport=_transport(recorder), accounts=(("ALICE", "Alice-Login"),))
+
+    assert recorder.auth_for(ORIGIN_PULLS) == ["Bearer token-Alice-Login"]
+    assert recorder.auth_for(UPSTREAM_PULLS) == ["Bearer default-token"]
+    assert env.user_calls == [("github.com", "Alice-Login")]
+
+
+@pytest.mark.parametrize("method", [handlers.github_status, handlers.github_open])
+def test_empty_accounts_use_the_default_token_everywhere(fork, method):
+    recorder = _Recorder()
+    env = _AccountsEnv()
+
+    method(fork, env=env, transport=_transport(recorder), accounts=())
+
+    assert recorder.auth_for(ORIGIN_PULLS) == ["Bearer default-token"]
+    assert recorder.auth_for(UPSTREAM_PULLS) == ["Bearer default-token"]
+    assert env.user_calls == []
+
+
+@pytest.mark.parametrize("method", [handlers.github_status, handlers.github_open])
+def test_mapped_owner_on_an_enterprise_host_keeps_the_host_token(tmp_path, method):
+    host = GitHubHost.enterprise("gh.corp")
+    trusted = {"github.com": GitHubHost.dotcom(), host.name: host}
+    path = _fork_checkout(tmp_path, host=host.name)
+    recorder = _Recorder()
+    env = _AccountsEnv(env={"GH_HOST": "gh.corp", "GH_ENTERPRISE_TOKEN": "ghes-token"})
+
+    method(
+        path,
+        env=env,
+        trusted=trusted,
+        transport=_transport(recorder),
+        accounts=(("alice", "alice-login"), ("upstream", "upstream-login")),
+    )
+
+    assert recorder.auth_for("/api/v3" + ORIGIN_PULLS) == ["Bearer ghes-token"]
+    assert recorder.auth_for("/api/v3" + UPSTREAM_PULLS) == ["Bearer ghes-token"]
+    assert env.user_calls == []
+
+
+def test_status_surfaces_a_mapped_origin_account_failure_when_nothing_else_found(fork):
+    recorder = _Recorder()
+    env = _AccountsEnv(failing={"alice-login"})
+
+    result = handlers.github_status(
+        fork,
+        env=env,
+        transport=_transport(recorder),
+        accounts=(("alice", "alice-login"),),
+    )
+
+    assert result["error"]["kind"] == "account_token"
+    assert "alice-login" in result["error"]["hint"]
+    assert result["summary"].startswith("GitHub:")
+    assert result["pulls"] == []
+    assert ORIGIN_PULLS not in recorder.paths()
+
+
+def test_status_failed_origin_account_makes_no_origin_request_with_the_default_token(fork):
+    recorder = _Recorder()
+    env = _AccountsEnv(failing={"alice-login"})
+
+    handlers.github_status(fork, env=env, transport=_transport(recorder), accounts=(("alice", "alice-login"),))
+
+    assert recorder.auth_for(ORIGIN_PULLS) == []
+    assert recorder.paths() == [UPSTREAM_PULLS]
+
+
+def test_status_upstream_pull_hides_a_failed_origin_account(fork):
+    recorder = _Recorder({UPSTREAM_PULLS: [_upstream_pull()]})
+    env = _AccountsEnv(failing={"alice-login"})
+
+    result = handlers.github_status(
+        fork,
+        env=env,
+        transport=_transport(recorder),
+        accounts=(("alice", "alice-login"), ("upstream", "upstream-login")),
+    )
+
+    assert result["error"] is None
+    assert result["pulls"][0]["url"] == "https://github.com/upstream/r/pull/9"
+    assert recorder.auth_for(UPSTREAM_PULLS) == ["Bearer token-upstream-login"]
+
+
+def test_status_skips_a_failed_upstream_account_like_any_upstream_failure(fork):
+    recorder = _Recorder({ORIGIN_PULLS: [_origin_pull()]})
+    env = _AccountsEnv(failing={"upstream-login"})
+
+    result = handlers.github_status(
+        fork,
+        env=env,
+        transport=_transport(recorder),
+        accounts=(("alice", "alice-login"), ("upstream", "upstream-login")),
+    )
+
+    assert result["error"] is None
+    assert result["pulls"][0]["url"] == "https://github.com/alice/r/pull/3"
+    assert UPSTREAM_PULLS not in recorder.paths()
+
+
+def test_status_failed_upstream_account_with_no_pull_stays_failsoft(fork):
+    recorder = _Recorder()
+    env = _AccountsEnv(failing={"upstream-login"})
+
+    result = handlers.github_status(
+        fork,
+        env=env,
+        transport=_transport(recorder),
+        accounts=(("upstream", "upstream-login"),),
+    )
+
+    assert result["error"] is None
+    assert result["pulls"] == []
+    assert "no open PR" in result["summary"]
+    assert UPSTREAM_PULLS not in recorder.paths()
+
+
+def test_open_falls_back_to_compare_url_when_the_origin_account_fails(fork):
+    recorder = _Recorder()
+    env = _AccountsEnv(failing={"alice-login"})
+
+    result = handlers.github_open(fork, env=env, transport=_transport(recorder), accounts=(("alice", "alice-login"),))
+
+    assert result == {"url": "https://github.com/alice/r/compare/feature?expand=1", "kind": "compare"}
+    assert ORIGIN_PULLS not in recorder.paths()
+
+
+def test_open_returns_the_upstream_pull_when_the_origin_account_fails(fork):
+    recorder = _Recorder({UPSTREAM_PULLS: [_upstream_pull()]})
+    env = _AccountsEnv(failing={"alice-login"})
+
+    result = handlers.github_open(fork, env=env, transport=_transport(recorder), accounts=(("alice", "alice-login"),))
+
+    assert result == {"url": "https://github.com/upstream/r/pull/9", "kind": "pull"}
+
+
+def test_open_falls_back_to_compare_url_when_a_mapped_token_is_rejected(fork):
+    recorder = _Recorder(status_by_path={ORIGIN_PULLS: 401, UPSTREAM_PULLS: 401})
+    env = _AccountsEnv()
+
+    result = handlers.github_open(
+        fork,
+        env=env,
+        transport=_transport(recorder),
+        accounts=(("alice", "alice-login"), ("upstream", "upstream-login")),
+    )
+
+    assert result["kind"] == "compare"

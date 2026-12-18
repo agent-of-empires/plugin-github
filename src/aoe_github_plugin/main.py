@@ -47,6 +47,7 @@ from aoe_github_plugin import refresh
 from aoe_github_plugin import uistate
 from aoe_github_plugin import handlers
 from aoe_github_plugin import suggestions
+from aoe_github_plugin.auth import OwnerAccounts
 from aoe_github_plugin.auth import TokenEnvironment
 from aoe_github_plugin.auth import SystemEnvironment
 from aoe_github_plugin.hosts import GitHubHost
@@ -103,6 +104,9 @@ INCLUDE_SNOOZED_SETTING_KEY = "include_snoozed_sessions"
 # web chip shows the mark beside its icon. Resolved in run().
 DENSE_GLYPHS_SETTING_KEY = "dense_row_badge_glyphs"
 IGNORE_SUBMODULES_SETTING_KEY = "ignore_submodules"
+OWNER_ACCOUNTS_SETTING_KEY = "owner_accounts"
+OWNER_ACCOUNTS_OWNER_FIELD = "owner"
+OWNER_ACCOUNTS_LOGIN_FIELD = "gh_account"
 # Toggle for the CI rollup semantics. Defaults off so existing row attention
 # keeps treating every failing check as actionable unless the user opts in.
 REQUIRED_CHECKS_SETTING_KEY = "ci_required_checks_only"
@@ -175,6 +179,7 @@ def dispatch(
     *,
     trusted: dict[str, GitHubHost] | None = None,
     env: TokenEnvironment | None = None,
+    accounts: OwnerAccounts = (),
 ) -> Any:
     """Return the result for a single-path host request, or raise.
     ``LookupError`` signals an unknown method; ``errors.GitHubError`` carries an
@@ -182,9 +187,9 @@ def dispatch(
     aggregate refresh is scheduled by the runtime (see ``Runtime.handle_inbound``).
     """
     if method == "github.status":
-        return handlers.github_status(_checkout_path(params), trusted=trusted, env=env)
+        return handlers.github_status(_checkout_path(params), trusted=trusted, env=env, accounts=accounts)
     if method == "github.open":
-        return handlers.github_open(_checkout_path(params), trusted=trusted, env=env)
+        return handlers.github_open(_checkout_path(params), trusted=trusted, env=env, accounts=accounts)
     if method == "github.refresh":
         return {"accepted": True}
     if method == SELECT_PR_METHOD:
@@ -282,6 +287,7 @@ class Runtime:
         self._approved_overrides_stale_block = False
         self._ignore_bot_approval_recommendations = False
         self._ignored_commenters = graphql.parse_ignored_commenters(DEFAULT_IGNORED_COMMENTERS)
+        self._owner_accounts: OwnerAccounts = ()
         self._next_network: float | None = None
         # Own deadline: session refreshes re-arm the network tick and must not postpone discovery.
         self._next_suggestions: float | None = None
@@ -345,7 +351,7 @@ class Runtime:
             self._checks_due = True
             return
         try:
-            result = dispatch(method, params, trusted=self.trusted_hosts, env=self.env)
+            result = dispatch(method, params, trusted=self.trusted_hosts, env=self.env, accounts=self._owner_accounts)
         except Exception as exc:  # noqa: BLE001 - any failure becomes a JSON-RPC error
             if isinstance(msg_id, int):
                 self.send(error_response(msg_id, exc))
@@ -527,6 +533,7 @@ class Runtime:
             self._ignored_commenters = self.resolve_ignored_commenters()
             self._approved_overrides_stale_block = self.resolve_approved_overrides_stale_block()
             self._ignore_bot_approval_recommendations = self.resolve_ignore_bot_approval_recommendations()
+            self._owner_accounts = self.resolve_owner_accounts()
             snapshot = refresh.build_snapshot(
                 sessions,
                 env=self.env,
@@ -538,6 +545,7 @@ class Runtime:
                     ignored_commenters=self._ignored_commenters,
                     approved_overrides_stale_block=self._approved_overrides_stale_block,
                     ignore_bot_approval_recommendations=self._ignore_bot_approval_recommendations,
+                    owner_accounts=self._owner_accounts,
                 ),
             )
             current_ids = self._push_snapshot(snapshot)
@@ -662,6 +670,31 @@ class Runtime:
         if isinstance(result, dict) and isinstance(result.get("value"), str):
             return graphql.parse_ignored_commenters(result["value"])
         return self._ignored_commenters
+
+    def resolve_owner_accounts(self) -> OwnerAccounts:
+        if self.stopped:
+            return self._owner_accounts
+        result = self.call_host(CONFIG_GET, {"key": OWNER_ACCOUNTS_SETTING_KEY})
+        if not isinstance(result, dict):
+            return self._owner_accounts
+        rows = result.get("value")
+        if not isinstance(rows, list):
+            return ()
+        pairs: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            owner = row.get(OWNER_ACCOUNTS_OWNER_FIELD)
+            login = row.get(OWNER_ACCOUNTS_LOGIN_FIELD)
+            if not isinstance(owner, str) or not isinstance(login, str):
+                continue
+            owner, login = owner.strip(), login.strip()
+            if not owner or not login or owner.lower() in seen:
+                continue
+            seen.add(owner.lower())
+            pairs.append((owner, login))
+        return tuple(pairs)
 
     def _setting_bool(self, key: str, *, default: bool, timeout: float = HOST_RPC_TIMEOUT) -> bool:
         if self.stopped:
@@ -853,6 +886,7 @@ class Runtime:
         self._dense_glyphs = self.resolve_dense_glyphs()
         self._ignore_submodules = self.resolve_ignore_submodules()
         self._required_checks_only = self.resolve_required_checks_only()
+        self._owner_accounts = self.resolve_owner_accounts()
         # Paint last-known data instantly from the persisted snapshot, then run
         # the (cold, serial) network refresh that replaces it. One session list
         # feeds both so startup makes a single sessions.list call.
