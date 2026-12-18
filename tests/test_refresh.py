@@ -5465,7 +5465,7 @@ def test_mapped_owners_share_one_identity_and_fetch_with_its_token(tmp_path):
         "https://github.com/Acme-Labs/r.git",
         "https://github.com/o/r.git",
     )
-    env = _AccountsEnv(accounts={"work": "work-tok"})
+    env = _AccountsEnv(accounts={"Work": "work-tok"})
     requests = []
     settings = refresh.SnapshotSettings(owner_accounts=(("Acme", "Work"), ("ACME-LABS", "work")))
     snap = refresh.build_snapshot(sessions, env=env, transport=_identity_transport(requests), settings=settings)
@@ -5476,11 +5476,11 @@ def test_mapped_owners_share_one_identity_and_fetch_with_its_token(tmp_path):
     }
     assert {request.kind for request in requests if request.bearer == "work-tok"} == {"rest", "graphql", "stack"}
     assert len(env.calls) == 2
-    assert env.calls.count(("github.com", "work")) == 1
+    assert env.calls.count(("github.com", "Work")) == 1
     rows = _rows_by_repo(snap)
     assert {name: row["account"] for name, row in rows.items()} == {
-        "acme/r": "work",
-        "acme-labs/r": "work",
+        "acme/r": "Work",
+        "acme-labs/r": "Work",
         "o/r": None,
     }
     assert {name: row["pulls"][0]["number"] for name, row in rows.items()} == {
