@@ -1395,6 +1395,40 @@ def test_a_pr_body_reference_to_an_issue_groups_without_closing_field(monkeypatc
     assert "issues/7" in items[0]["draft"]["prompt"]
 
 
+def test_a_timeline_cross_reference_groups_without_body_or_closing_fields(monkeypatch):
+    issue = _issue(body="")
+    issue["timelineItems"] = {
+        "nodes": [
+            {
+                "__typename": "CrossReferencedEvent",
+                "source": {
+                    "number": 42,
+                    "url": "https://github.com/acme/widgets/pull/42",
+                    "repository": {"nameWithOwner": "acme/widgets"},
+                },
+            }
+        ]
+    }
+    pr = _pr(body="")
+    client = FakeClient({" review-requested:@me": [pr], "assignee:@me": [issue]})
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested", "assigned_issues"},
+        repos_raw="",
+        orgs_raw="",
+    )
+    assert len(items) == 1
+    assert items[0]["reason"].startswith("Linked 2 items: #42, #7;")
+
+
+def test_grouping_queries_select_timeline_cross_references():
+    state_query = suggestions._state_query([("acme/widgets", 42)])
+    for query in (state_query, suggestions._ISSUE_QUERY, suggestions._PR_FIELDS):
+        assert "timelineItems" in query
+        assert "CROSS_REFERENCED_EVENT" in query
+
+
 def test_a_missing_middle_stack_member_does_not_split_the_card(monkeypatch):
     def stack():
         return {
@@ -1498,6 +1532,27 @@ def test_revalidation_replaces_relationships_its_fields_returned():
     # A fresh closing field replaces the earlier closing link.
     suggestions._apply_state_detail(item, {"body": "", "closingIssuesReferences": {"nodes": []}}, ("acme/widgets", 42))
     assert item["stack"]["links"] == []
+
+
+def test_revalidation_uses_timeline_cross_references_for_linking():
+    item = {"criterion": "review_requested", "source_ref": "acme/widgets#42", "variables": {}}
+    detail = {
+        "pullState": "OPEN",
+        "headRefName": "fix-widget",
+        "timelineItems": {
+            "nodes": [
+                {
+                    "source": {
+                        "number": 7,
+                        "url": "https://github.com/acme/widgets/issues/7",
+                        "repository": {"nameWithOwner": "acme/widgets"},
+                    }
+                }
+            ]
+        },
+    }
+    suggestions._apply_state_detail(item, detail, ("acme/widgets", 42))
+    assert item["stack"]["links"] == [("acme/widgets", 7)]
 
 
 def test_revalidation_keeps_comment_links_when_the_body_field_is_absent():
@@ -1646,6 +1701,30 @@ def test_a_mixed_stack_prompt_keeps_the_authored_action(monkeypatch):
         "make the changes it calls for in the working tree and run this repo's checks" in prompt
     )
     assert "write your findings as one draft review" in prompt
+
+
+def test_linked_assigned_and_new_issue_prompts_scope_requirements_to_their_urls(monkeypatch):
+    assigned = _issue(number=7)
+    assessment = _issue(number=8, url="https://github.com/acme/widgets/issues/8", body="See #7")
+    client = FakeClient({"assignee:@me": [assigned], "created:>=": [assessment]})
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"assigned_issues", "new_issues"},
+        repos_raw="acme/widgets",
+        orgs_raw="",
+    )
+    assert len(items) == 1
+    prompt = items[0]["draft"]["prompt"]
+    assigned_url = "https://github.com/acme/widgets/issues/7"
+    assessment_url = "https://github.com/acme/widgets/issues/8"
+    assert f"For {assigned_url}: write the fix in the working tree and run this repo's checks" in prompt
+    assert (
+        f"For {assessment_url}: decide whether it is a real, in-scope problem for this repo "
+        "and write a plan naming the files to change" in prompt
+    )
+    assert f"For {assigned_url}: {suggestions._PROMPTS['assigned_issues'][3]}" in prompt
+    assert f"For {assessment_url}: {suggestions._PROMPTS['new_issues'][3]}" in prompt
 
 
 def test_a_stack_joined_by_native_data_survives_a_one_card_limit(monkeypatch):

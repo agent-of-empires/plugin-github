@@ -158,12 +158,27 @@ _CONTEXT_FIELDS = f"""nodes {{
             checkSuite {{ app {{ databaseId slug name }} }} }}
           ... on StatusContext {{ __typename context state createdAt }}
         }} {_PAGE_INFO}"""
-_PR_FIELDS = """
+_LINKED_REFERENCE_FIELDS = (
+    "{ ... on Issue { number url repository { nameWithOwner } } "
+    "... on PullRequest { number url repository { nameWithOwner } } }"
+)
+_TIMELINE_LINKS_FIELD = (
+    "timelineItems(first: 50, itemTypes: [CROSS_REFERENCED_EVENT, CONNECTED_EVENT, DISCONNECTED_EVENT]) { nodes { "
+    f"... on CrossReferencedEvent {{ source {_LINKED_REFERENCE_FIELDS} target {_LINKED_REFERENCE_FIELDS} }} "
+    f"... on ConnectedEvent {{ subject {_LINKED_REFERENCE_FIELDS} }} "
+    f"... on DisconnectedEvent {{ subject {_LINKED_REFERENCE_FIELDS} }} "
+    "} }"
+)
+_PR_FIELDS = (
+    """
         id number title body url updatedAt headRefName baseRefName
         repository { nameWithOwner }
         headRepository { nameWithOwner }
         author { login }
         closingIssuesReferences(first: 50) { nodes { number url repository { nameWithOwner } } }
+        """
+    + _TIMELINE_LINKS_FIELD
+    + """
         stack {
           id number
           entries(first: 100) {
@@ -175,6 +190,7 @@ _PR_FIELDS = """
           pageInfo { hasNextPage endCursor }
         }
 """
+)
 _REVIEW_PR_QUERY = f"""
 query($query: String!, $after: String) {{
   {_RATE}
@@ -219,6 +235,7 @@ query($query: String!, $after: String) {{
         repository {{ nameWithOwner viewerPermission }}
         author {{ login }}
         labels(first: 20) {{ nodes {{ name }} }}
+        {_TIMELINE_LINKS_FIELD}
       }}
     }}
   }}
@@ -229,11 +246,12 @@ _VIEWER_QUERY = f"query {{ {_RATE} viewer {{ login }} }}"
 # GraphQL requires one leaf type per response name across fragments, and ``IssueState`` and
 # ``PullRequestState`` are different types, so each half answers under its own alias.
 _STATE_FIELDS = (
-    "... on Issue { issueState: state } ... on Issue { body } "
+    "... on Issue { issueState: state } ... on Issue { body " + _TIMELINE_LINKS_FIELD + " } "
     "... on PullRequest { pullState: state } "
     "... on PullRequest { body headRefName baseRefName repository { nameWithOwner } headRepository { nameWithOwner } "
     "closingIssuesReferences(first: 50) { nodes { number url repository { nameWithOwner } } } "
-    "stack { id number entries(first: 100) { nodes { position "
+    + _TIMELINE_LINKS_FIELD
+    + " stack { id number entries(first: 100) { nodes { position "
     "pullRequest { number url repository { nameWithOwner } } } } } }"
 )
 _PULL_REQUEST_REVIEWS_QUERY = f"""
@@ -2016,14 +2034,38 @@ def _stack_kinds(items: list[dict[str, Any]], order: list[int]) -> list[str]:
     """Every prompt kind the stack's members matched, in stack order and deduplicated."""
     kinds: list[str] = []
     for index in order:
-        info = items[index].get(STACK_KEY)
-        members = info.get("kinds") if isinstance(info, dict) else None
-        if isinstance(members, list):
-            kinds.extend(kind for kind in members if isinstance(kind, str) and kind not in kinds)
-        criterion = items[index].get("criterion")
-        if isinstance(criterion, str) and not members and criterion not in kinds:
-            kinds.append(criterion)
+        for kind in _item_kinds(items[index]):
+            if kind not in kinds:
+                kinds.append(kind)
     return kinds
+
+
+def _item_kinds(item: dict[str, Any]) -> list[str]:
+    """Every prompt kind one member matched, in its own order and deduplicated."""
+    info = item.get(STACK_KEY)
+    members = info.get("kinds") if isinstance(info, dict) else None
+    kinds = [kind for kind in members if isinstance(kind, str)] if isinstance(members, list) else []
+    if not kinds and isinstance(item.get("criterion"), str):
+        kinds = [str(item["criterion"])]
+    return list(dict.fromkeys(kinds))
+
+
+def _member_requirement(kinds: list[str]) -> tuple[str, str, str]:
+    """One member's read, deliverable and boundary over every kind it matched."""
+    reads = "; ".join(dict.fromkeys(read for kind in kinds if (read := _prompt_read(kind))))
+    deliverables: list[str] = []
+    authored_kinds = [kind for kind in kinds if kind in AUTHORED_CRITERIA]
+    if authored_kinds:
+        _, authored_deliverables = _authored_read_and_deliverable(authored_kinds)
+        deliverables.append(
+            f"write a plan that covers {authored_deliverables}, "
+            "make the changes it calls for in the working tree and run this repo's checks"
+        )
+    deliverables.extend(
+        deliverable for kind in kinds if kind not in AUTHORED_CRITERIA and (deliverable := _prompt_deliverable(kind))
+    )
+    boundaries = list(dict.fromkeys(_prompt_boundary(kind) for kind in kinds)) or [OWN_PR_BOUNDARY]
+    return reads, _and_join(list(dict.fromkeys(deliverables))), " ".join(boundaries)
 
 
 def _stack_subject_budget(read: str, deliverable: str, boundary: str) -> int:
@@ -2097,20 +2139,21 @@ def _stack_prompt(
     authored_only = bool(kinds) and all(kind in AUTHORED_CRITERIA for kind in kinds)
     review_only = bool(kinds) and all(kind in _REVIEW_KINDS for kind in kinds)
     reads = "; ".join(dict.fromkeys(read for kind in kinds if (read := _prompt_read(kind))))
-    deliverables: list[str] = []
-    authored_kinds = [kind for kind in kinds if kind in AUTHORED_CRITERIA]
-    if authored_kinds:
-        _, authored_deliverables = _authored_read_and_deliverable(authored_kinds)
-        deliverables.append(
-            f"write a plan that covers {authored_deliverables}, "
-            "make the changes it calls for in the working tree and run this repo's checks"
+    requirements: dict[tuple[str, str], list[str]] = {}
+    for index in order:
+        _, deliverable, boundary = _member_requirement(_item_kinds(items[index]))
+        requirements.setdefault((deliverable, boundary), []).append(items[index]["source_url"])
+    if len(requirements) <= 1:
+        deliverable, boundary = next(iter(requirements), ("", OWN_PR_BOUNDARY))
+    else:
+        deliverable = "; ".join(
+            f"For {', '.join(member_urls)}: {requirement_deliverable}"
+            for (requirement_deliverable, _), member_urls in requirements.items()
         )
-    deliverables.extend(
-        deliverable for kind in kinds if kind not in AUTHORED_CRITERIA and (deliverable := _prompt_deliverable(kind))
-    )
-    deliverable = _and_join(list(dict.fromkeys(deliverables)))
-    boundaries = list(dict.fromkeys(_prompt_boundary(kind) for kind in kinds)) or [OWN_PR_BOUNDARY]
-    boundary = " ".join(boundaries)
+        boundary = " ".join(
+            f"For {', '.join(member_urls)}: {requirement_boundary}"
+            for (_, requirement_boundary), member_urls in requirements.items()
+        )
     if is_stack and authored_only:
         head = (
             f"On {anchor['source_url']}, this PR is yours and is one of {len(urls)} stacked PRs, from the base upward: "
