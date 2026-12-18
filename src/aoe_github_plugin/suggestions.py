@@ -28,6 +28,7 @@ from aoe_github_plugin.auth import TokenEnvironment
 from aoe_github_plugin.auth import SystemEnvironment
 from aoe_github_plugin.auth import resolve_token
 from aoe_github_plugin.client import GitHubClient
+from aoe_github_plugin.errors import GitHubError
 from aoe_github_plugin.errors import NotFoundError
 from aoe_github_plugin.errors import GitHubAuthError
 from aoe_github_plugin.errors import RateLimitedError
@@ -162,6 +163,13 @@ _PR_FIELDS = """
         repository { nameWithOwner }
         headRepository { nameWithOwner }
         author { login }
+        closingIssuesReferences(first: 50) { nodes { number url repository { nameWithOwner } } }
+        stack {
+          id number
+          entries(first: 100) {
+            nodes { position pullRequest { number url repository { nameWithOwner } } }
+          }
+        }
         reviews(first: 100) {
           nodes { author { login } state commit { oid } }
           pageInfo { hasNextPage endCursor }
@@ -220,7 +228,14 @@ _VIEWER_QUERY = f"query {{ {_RATE} viewer {{ login }} }}"
 # Both halves of the union expose ``state``; a merged pull request reports ``MERGED``.
 # GraphQL requires one leaf type per response name across fragments, and ``IssueState`` and
 # ``PullRequestState`` are different types, so each half answers under its own alias.
-_STATE_FIELDS = "... on Issue { issueState: state } ... on PullRequest { pullState: state }"
+_STATE_FIELDS = (
+    "... on Issue { issueState: state } ... on Issue { body } "
+    "... on PullRequest { pullState: state } "
+    "... on PullRequest { body headRefName baseRefName repository { nameWithOwner } headRepository { nameWithOwner } "
+    "closingIssuesReferences(first: 50) { nodes { number url repository { nameWithOwner } } } "
+    "stack { id number entries(first: 100) { nodes { position "
+    "pullRequest { number url repository { nameWithOwner } } } } } }"
+)
 _PULL_REQUEST_REVIEWS_QUERY = f"""
 query($id: ID!, $after: String) {{
   {_RATE}
@@ -259,6 +274,10 @@ query($id: ID!, $after: String) {{
 _notifications_cache: dict[str, Any] = {"etag": None, "items": []}
 # Mention previews by latest_comment_url, kept alongside the ETag so a 304 costs no preview GETs.
 _comment_cache: dict[str, tuple[str, str]] = {}
+# Native stack membership per pull request, cached so grouping does not repeat the REST call.
+# The value is the stack's member identities, base upward.
+_native_stack_cache: dict[tuple[str, str, int], tuple[float, list[tuple[str, int]]]] = {}
+NATIVE_STACK_TTL = 300.0
 
 
 def clamp(text: str, limit: int) -> str:
@@ -762,12 +781,15 @@ def _state_query(targets: list[tuple[str, int]]) -> str:
     return "query {\n  " + _RATE + "\n" + "\n".join(aliases) + "\n}"
 
 
-def _open_states(client: GitHubClient, targets: list[tuple[str, int]]) -> dict[tuple[str, int], str]:
-    """Each candidate's current state, one aliased query per ``MAX_STATE_ALIASES`` targets.
+def _state_lookup(
+    client: GitHubClient, targets: list[tuple[str, int]]
+) -> tuple[dict[tuple[str, int], str], dict[tuple[str, int], dict[str, Any]]]:
+    """Each candidate's current state and node details, one aliased query per batch.
 
     A target whose repository or item is no longer readable has no state: the alias is null.
     """
     states: dict[tuple[str, int], str] = {}
+    details: dict[tuple[str, int], dict[str, Any]] = {}
     for start in range(0, len(targets), MAX_STATE_ALIASES):
         chunk = targets[start : start + MAX_STATE_ALIASES]
         aliases = frozenset(f"s{index}" for index in range(len(chunk)))
@@ -775,10 +797,18 @@ def _open_states(client: GitHubClient, targets: list[tuple[str, int]]) -> dict[t
         for index, target in enumerate(chunk):
             repository = data.get(f"s{index}")
             node = repository.get("issueOrPullRequest") if isinstance(repository, dict) else None
-            state = (node.get("issueState") or node.get("pullState")) if isinstance(node, dict) else None
+            if not isinstance(node, dict):
+                continue
+            details[target] = node
+            state = node.get("issueState") or node.get("pullState")
             if isinstance(state, str):
                 states[target] = state
-    return states
+    return states, details
+
+
+def _open_states(client: GitHubClient, targets: list[tuple[str, int]]) -> dict[tuple[str, int], str]:
+    """Each candidate's current state, one aliased query per ``MAX_STATE_ALIASES`` targets."""
+    return _state_lookup(client, targets)[0]
 
 
 def _drop_not_open(client: GitHubClient, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -790,16 +820,19 @@ def _drop_not_open(client: GitHubClient, items: list[dict[str, Any]]) -> list[di
     still separate items here and each is checked, so a merged member drops on its own and
     leaves its stack's open PRs published. The lookups ride the existing GraphQL budget
     (``_data`` records the spend and trips the shared gate), and an item whose state cannot
-    be read is no longer actionable either.
+    be read is no longer actionable either. The same node details enrich grouping for items
+    whose search shape lacked lineage (a mentioned pull request).
     """
     targets = list(dict.fromkeys(target for target in map(_state_target, items) if target is not None))
     if not targets:
         return items
-    states = _open_states(client, targets)
+    states, details = _state_lookup(client, targets)
     kept: list[dict[str, Any]] = []
     for item in items:
         target = _state_target(item)
         if target is None or states.get(target) == "OPEN":
+            if target is not None and target in details:
+                _apply_state_detail(item, details[target], target)
             kept.append(item)
     return kept
 
@@ -1184,6 +1217,7 @@ def _mentions(
                     "mentioned",
                     f"https://github.com/{repo}/{'pull' if kind == 'pr' else 'issues'}/{number}",
                 ),
+                stack=_item_group_info(repo, number, kind, ["mentioned"]),
             )
         )
     for stale in set(_comment_cache) - seen:
@@ -1212,6 +1246,7 @@ def _issue_items(criterion: str, issues: list[dict[str, Any]], *, reason: str) -
                 variables=_issue_variables(issue),
                 draft_title=_draft_title(title),
                 prompt=_prompt_for(criterion, f"https://github.com/{repo}/issues/{number}"),
+                stack=_issue_group_info(issue, repo, number, [criterion]),
             )
         )
     return items
@@ -1286,16 +1321,8 @@ def check_backoff(enabled: set[str]) -> None:
         raise RuntimeError("GitHub rate limited; retrying after the budget resets")
 
 
-# Which side of a review a PR criterion is on. A stack is grouped only within one side, so a
-# single card's draft prompt keeps one boundary: your own PRs (the work happens) or someone
-# else's (the review is a proposal). Issue and mention items never form a stack.
-_STACK_SIDES: dict[str, str] = {
-    **dict.fromkeys(AUTHORED_CRITERIA, "authored"),
-    "review_requested": "review",
-    "re_review": "review",
-}
-# Per-item stack data (lineage, prompt kinds, the members a card covers). Private: the host
-# rejects a key it does not know, so fetch_suggestions drops it before publishing.
+# Per-item grouping data (lineage, prompt kinds, references, stack membership). Private: the
+# host rejects a key it does not know, so fetch_suggestions drops it before publishing.
 STACK_KEY = "stack"
 # The per-PR deliverable a review stack asks for, kept per prompt kind so a member's own
 # obligation (a fresh review, a re-review after commits, a re-review after a dismissal) survives.
@@ -1312,10 +1339,147 @@ _STACK_REVIEW_DELIVERABLE: dict[str, str] = {
         "saying whether each earlier point is still addressed"
     ),
 }
+_REVIEW_KINDS = frozenset({"review_requested", "re_review", "re_review_dismissed"})
+_REF_URL_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:pull|issues)/(\d+)\b")
+_REF_TEXT_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)\b")
+
+
+def _github_identity(url: Any) -> tuple[str, int] | None:
+    """``(owner/repo lowercased, number)`` from a github.com pull/issue URL."""
+    parsed = urlparse(url) if isinstance(url, str) else None
+    if not parsed or parsed.scheme not in {"http", "https"} or parsed.netloc.lower() != "github.com":
+        return None
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) != 4 or parts[2] not in {"pull", "issues"} or not parts[3].isdigit():
+        return None
+    return f"{parts[0]}/{parts[1]}".lower(), int(parts[3])
+
+
+def _ref_from_node(node: Any, default_repo: str) -> tuple[str, int] | None:
+    """``(owner/repo, number)`` for a GraphQL issue/PR node or URL."""
+    if not isinstance(node, dict):
+        return None
+    identity = _github_identity(node.get("url"))
+    if identity is not None:
+        return identity
+    number = node.get("number")
+    if not isinstance(number, int) or isinstance(number, bool):
+        return None
+    repository = node.get("repository")
+    repo = repository.get("nameWithOwner") if isinstance(repository, dict) else None
+    repo = str(repo or default_repo).lower()
+    return (repo, number) if repo else None
+
+
+def _canonical_identity(value: Any) -> tuple[str, int] | None:
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        repo, number = value
+        if isinstance(repo, str) and isinstance(number, int) and not isinstance(number, bool):
+            return repo.lower(), number
+    return None
+
+
+def _timeline_links(node: dict[str, Any], repo: str) -> set[tuple[str, int]]:
+    links: set[tuple[str, int]] = set()
+    for key in ("timelineItems", "crossReferences", "linkedPullRequests"):
+        container = node.get(key)
+        events = container.get("nodes") if isinstance(container, dict) else container
+        if not isinstance(events, list):
+            continue
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            for field in ("source", "target", "subject", "closer", "pullRequest", "issue"):
+                identity = _ref_from_node(event.get(field), repo)
+                if identity is not None:
+                    links.add(identity)
+    return links
+
+
+def _body_links(body: Any, repo: str) -> set[tuple[str, int]]:
+    if not isinstance(body, str):
+        return set()
+    links = {(f"{owner}/{name}".lower(), int(number)) for owner, name, number in _REF_URL_RE.findall(body)}
+    links.update((str(repo_name or repo).lower(), int(number)) for repo_name, number in _REF_TEXT_RE.findall(body))
+    return links
+
+
+def _node_links(node: dict[str, Any], repo: str) -> set[tuple[str, int]]:
+    """Every issue or PR this node references, from closing links, body text or timeline events."""
+    links = {identity for ref in _nodes(node, "closingIssuesReferences") if (identity := _ref_from_node(ref, repo))}
+    links.update(_timeline_links(node, repo))
+    links.update(_body_links(node.get("body"), repo))
+    return links
+
+
+def _stack_entries(raw: dict[str, Any]) -> list[Any]:
+    entries = raw.get("entries")
+    if isinstance(entries, dict) and isinstance(entries.get("nodes"), list):
+        return entries["nodes"]
+    if isinstance(entries, list):
+        return entries
+    for key in ("pull_requests", "pullRequests"):
+        values = raw.get(key)
+        if isinstance(values, list):
+            return values
+    return []
+
+
+def _stack_raw(node: dict[str, Any]) -> tuple[Any, int | None]:
+    raw = node.get("stack")
+    entry = node.get("stackEntry")
+    own_position: int | None = None
+    if not isinstance(entry, dict):
+        return raw, own_position
+    position = entry.get("position")
+    if isinstance(position, int) and not isinstance(position, bool):
+        own_position = position
+    if not isinstance(raw, dict) and isinstance(entry.get("stack"), dict):
+        raw = entry["stack"]
+    return raw, own_position
+
+
+def _stack_members(raw: dict[str, Any], repo: str) -> tuple[list[tuple[str, int]], dict[tuple[str, int], int]]:
+    members: list[tuple[str, int]] = []
+    positions: dict[tuple[str, int], int] = {}
+    for index, member in enumerate(_stack_entries(raw)):
+        if not isinstance(member, dict):
+            continue
+        pull = member.get("pullRequest") if isinstance(member.get("pullRequest"), dict) else member
+        member_identity = _ref_from_node(pull, repo)
+        if member_identity is None:
+            continue
+        members.append(member_identity)
+        position = member.get("position")
+        positions[member_identity] = (
+            position if isinstance(position, int) and not isinstance(position, bool) else index + 1
+        )
+    return members, positions
+
+
+def _stack_fields(node: dict[str, Any], repo: str, identity: tuple[str, int] | None) -> dict[str, Any]:
+    """Native stack membership and position from a PR node, in either GraphQL or REST shape."""
+    raw, own_position = _stack_raw(node)
+    if isinstance(raw, list):
+        raw = {"pull_requests": raw}
+    if not isinstance(raw, dict):
+        return {}
+    members, positions = _stack_members(raw, repo)
+    if not members:
+        return {}
+    unique_members = sorted(set(members))
+    stack_id = raw.get("id") if raw.get("id") is not None else raw.get("number")
+    stack_key: tuple[Any, ...] = (
+        (repo.lower(), "id", str(stack_id))
+        if stack_id is not None
+        else (repo.lower(), "members", tuple(unique_members))
+    )
+    own_position = own_position if own_position is not None else positions.get(identity) if identity else None
+    return {"stack_key": stack_key, "stack_members": unique_members, "position": own_position}
 
 
 def _stack_info(pr: dict[str, Any], repo: str, kinds: list[str]) -> dict[str, Any]:
-    """A PR's branch lineage and the prompt kinds it matched, read by stack grouping.
+    """A PR's lineage, references, stack membership and prompt kinds for grouping.
 
     ``repo`` is the destination repository; ``head_repo`` is where the head branch lives,
     which is a fork for a cross-repository PR. A branch name only identifies a stack member
@@ -1323,21 +1487,87 @@ def _stack_info(pr: dict[str, Any], repo: str, kinds: list[str]) -> dict[str, An
     destination's ``part-1``, so two unrelated forks cannot look stacked.
     """
     head = pr.get("headRepository")
-    return {
+    number = pr.get("number")
+    identity = (repo.lower(), number) if isinstance(number, int) and not isinstance(number, bool) else None
+    links = _node_links(pr, repo)
+    if identity is not None:
+        links.discard(identity)
+    info: dict[str, Any] = {
         "repo": repo,
+        "kind": "pr",
+        "number": number if isinstance(number, int) else None,
         "head_repo": str((head or {}).get("nameWithOwner") or "") if isinstance(head, dict) else "",
         "branch": str(pr.get("headRefName") or ""),
         "base": str(pr.get("baseRefName") or ""),
         "kinds": list(kinds),
+        "links": sorted(links),
+    }
+    info.update(_stack_fields(pr, repo, identity))
+    return info
+
+
+def _issue_group_info(issue: dict[str, Any], repo: str, number: int, kinds: list[str]) -> dict[str, Any]:
+    identity = (repo.lower(), number)
+    links = _node_links(issue, repo)
+    links.discard(identity)
+    return {
+        "repo": repo,
+        "kind": "issue",
+        "number": number,
+        "kinds": list(kinds),
+        "links": sorted(links),
     }
 
 
-def _stack_link(item: dict[str, Any]) -> tuple[str, str, str, str] | None:
-    """``(repository, head repository, head branch, base branch)`` for a PR item.
+def _item_group_info(repo: str, number: int, kind: str, kinds: list[str], links: Any = ()) -> dict[str, Any]:
+    identity = (repo.lower(), number)
+    targets = {link for link in map(_canonical_identity, links) if link is not None}
+    targets.discard(identity)
+    return {
+        "repo": repo,
+        "kind": kind,
+        "number": number,
+        "kinds": list(kinds),
+        "links": sorted(targets),
+    }
 
-    Every PR item carries its lineage in its private stack data, so a stack is read straight
-    off the search results: no extra request, and no dependency on GitHub's stack endpoint.
-    """
+
+def _apply_state_detail(item: dict[str, Any], detail: dict[str, Any], target: tuple[str, int]) -> None:
+    """Merge revalidation node details into an item's grouping metadata."""
+    info = item.get(STACK_KEY)
+    if not isinstance(info, dict):
+        kind = "pr" if "headRefName" in detail or "pullState" in detail else "issue"
+        info = _item_group_info(target[0], target[1], kind, [str(item.get("criterion") or "")])
+        item[STACK_KEY] = info
+    stored_repo = info.get("repo")
+    repo = stored_repo if isinstance(stored_repo, str) and stored_repo else target[0]
+    links = {link for link in map(_canonical_identity, info.get("links") or []) if link is not None}
+    links.update(_node_links(detail, repo))
+    links.discard((repo.lower(), target[1]))
+    info["links"] = sorted(links)
+    if info.get("kind") != "pr" and "headRefName" not in detail and "pullState" not in detail:
+        return
+    info["kind"] = "pr"
+    for source_key, target_key in (("headRefName", "branch"), ("baseRefName", "base")):
+        value = detail.get(source_key)
+        if isinstance(value, str) and value:
+            info[target_key] = value
+    head = detail.get("headRepository")
+    if isinstance(head, dict) and isinstance(head.get("nameWithOwner"), str) and head["nameWithOwner"]:
+        info["head_repo"] = head["nameWithOwner"]
+    repository = detail.get("repository")
+    if isinstance(repository, dict):
+        repo_name = repository.get("nameWithOwner")
+        if isinstance(repo_name, str) and repo_name:
+            info["repo"] = repo_name
+    identity = (target[0].lower(), target[1])
+    for key, value in _stack_fields(detail, repo, identity).items():
+        if value is not None:
+            info[key] = value
+
+
+def _stack_link(item: dict[str, Any]) -> tuple[str, str, str, str] | None:
+    """``(repository, head repository, head branch, base branch)`` for a PR item."""
     info = item.get(STACK_KEY)
     if not isinstance(info, dict):
         return None
@@ -1352,9 +1582,103 @@ def _stack_link(item: dict[str, Any]) -> tuple[str, str, str, str] | None:
     return repo, head_repo, branch, base
 
 
-def _stack_roots(links: list[tuple[str, str, str, str] | None]) -> list[int]:
-    """Union-find over the base/head branch links: each item's stack root."""
-    parent = list(range(len(links)))
+def _item_info(item: dict[str, Any]) -> dict[str, Any]:
+    info = item.get(STACK_KEY)
+    return info if isinstance(info, dict) else {}
+
+
+def _item_kind(item: dict[str, Any]) -> str:
+    kind = _item_info(item).get("kind")
+    if isinstance(kind, str) and kind:
+        return kind
+    if item.get("criterion") in {"assigned_issues", "new_issues"}:
+        return "issue"
+    variables = item.get("variables")
+    if item.get("criterion") == "mentioned" and isinstance(variables, dict):
+        return str(variables.get("kind") or "pr")
+    return "pr"
+
+
+def _item_identity(item: dict[str, Any]) -> tuple[str, int] | None:
+    info = _item_info(item)
+    repo, number = info.get("repo"), info.get("number")
+    if isinstance(repo, str) and isinstance(number, int) and not isinstance(number, bool):
+        return repo.lower(), number
+    target = _state_target(item)
+    return (target[0].lower(), target[1]) if target is not None else None
+
+
+def _stack_pair(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    """Whether two PR items belong to one stack by membership or branch lineage."""
+    first_info, second_info = _item_info(first), _item_info(second)
+    first_key, second_key = first_info.get("stack_key"), second_info.get("stack_key")
+    if first_key is not None and first_key == second_key:
+        return True
+    first_identity, second_identity = _item_identity(first), _item_identity(second)
+    if first_identity in (second_info.get("stack_members") or []):
+        return True
+    if second_identity in (first_info.get("stack_members") or []):
+        return True
+    first_link, second_link = _stack_link(first), _stack_link(second)
+    if first_link is None or second_link is None or first_link[0].lower() != second_link[0].lower():
+        return False
+    return (first_link[0].lower() == first_link[1].lower() and first_link[2] == second_link[3]) or (
+        second_link[0].lower() == second_link[1].lower() and second_link[2] == first_link[3]
+    )
+
+
+def _union_branch_links(links: list[tuple[str, str, str, str] | None], union: Callable[[int, int], None]) -> None:
+    heads: dict[tuple[str, str], list[int]] = {}
+    for index, link in enumerate(links):
+        # Only a head branch in the destination repository can be another PR's base.
+        if link is not None and link[0].lower() == link[1].lower():
+            heads.setdefault((link[0].lower(), link[2]), []).append(index)
+    for index, link in enumerate(links):
+        if link is not None:
+            for base_index in heads.get((link[0].lower(), link[3]), []):
+                if base_index != index:
+                    union(base_index, index)
+
+
+def _union_stack_members(
+    items: list[dict[str, Any]], identities: dict[tuple[str, int], int], union: Callable[[int, int], None]
+) -> None:
+    owners: dict[Any, int] = {}
+    for index, item in enumerate(items):
+        info = _item_info(item)
+        stack_key = info.get("stack_key")
+        if stack_key is not None:
+            if stack_key in owners:
+                union(owners[stack_key], index)
+            else:
+                owners[stack_key] = index
+        for raw_member in info.get("stack_members") or []:
+            member = _canonical_identity(raw_member)
+            if member in identities and identities[member] != index:
+                union(index, identities[member])
+
+
+def _union_references(
+    items: list[dict[str, Any]], identities: dict[tuple[str, int], int], union: Callable[[int, int], None]
+) -> None:
+    owners: dict[tuple[str, int], int] = {}
+    for index, item in enumerate(items):
+        for raw_ref in _item_info(item).get("links") or []:
+            ref = _canonical_identity(raw_ref)
+            if ref is None:
+                continue
+            target = identities.get(ref)
+            if target is not None and target != index:
+                union(index, target)
+            if ref in owners:
+                union(index, owners[ref])
+            else:
+                owners[ref] = index
+
+
+def _stack_roots(items: list[dict[str, Any]]) -> list[int]:
+    """Union-find over branch lineage, native stacks and issue/PR references."""
+    parent = list(range(len(items)))
 
     def find(index: int) -> int:
         while parent[index] != index:
@@ -1362,40 +1686,35 @@ def _stack_roots(links: list[tuple[str, str, str, str] | None]) -> list[int]:
             index = parent[index]
         return index
 
-    heads: dict[tuple[str, str], list[int]] = {}
-    for index, link in enumerate(links):
-        # Only a head branch in the destination repository can be another PR's base.
-        if link is not None and link[0] == link[1]:
-            heads.setdefault((link[0], link[2]), []).append(index)
-    for index, link in enumerate(links):
-        if link is None:
-            continue
-        for base_index in heads.get((link[0], link[3]), []):
-            if base_index != index:
-                parent[find(base_index)] = find(index)
-    return [find(index) for index in range(len(links))]
+    def union(first: int, second: int) -> None:
+        roots = find(first), find(second)
+        if roots[0] != roots[1]:
+            parent[roots[1]] = roots[0]
+
+    identities: dict[tuple[str, int], int] = {}
+    for index, item in enumerate(items):
+        identity = _item_identity(item)
+        if identity is not None:
+            identities[identity] = index
+    _union_branch_links([_stack_link(item) for item in items], union)
+    _union_stack_members(items, identities, union)
+    _union_references(items, identities, union)
+    return [find(index) for index in range(len(items))]
 
 
 def _stack_groups(items: list[dict[str, Any]]) -> list[list[int]]:
-    """Each group of two or more stacked PR items, by item index, best-ranked first.
+    """Each group of two or more linked items, by item index, best-ranked first.
 
-    A stack is a run of pull requests in one repository where one PR's base branch is
-    another's head branch. PRs stacked on each other are one piece of work, so they become
-    one suggestion instead of one each. Sibling PRs off the same base share a group too.
+    Items join one group when they are stacked PRs (branch lineage or native stack
+    membership), or when one references the other (closing links, body references or
+    timeline cross-references). Missing intermediate stack members do not split a stack,
+    and a mention or an issue joins the PRs it belongs with.
     """
-    links = [_stack_link(item) for item in items]
-    roots = _stack_roots(links)
+    roots = _stack_roots(items)
     grouped: dict[int, list[int]] = {}
-    for index, link in enumerate(links):
-        if link is not None:
-            grouped.setdefault(roots[index], []).append(index)
-    stack_groups: list[list[int]] = []
-    for indices in grouped.values():
-        by_side: dict[str, list[int]] = {}
-        for index in indices:
-            by_side.setdefault(_STACK_SIDES[items[index]["criterion"]], []).append(index)
-        stack_groups.extend(side_indices for side_indices in by_side.values() if len(side_indices) > 1)
-    return stack_groups
+    for index, root in enumerate(roots):
+        grouped.setdefault(root, []).append(index)
+    return [indices for indices in grouped.values() if len(indices) > 1]
 
 
 def _stack_order(items: list[dict[str, Any]], indices: list[int]) -> list[int]:
@@ -1408,8 +1727,8 @@ def _stack_order(items: list[dict[str, Any]], indices: list[int]) -> list[int]:
     links = {index: _stack_link(item) for index, item in enumerate(items)}
     by_head: dict[tuple[str, str], int] = {}
     for index, link in links.items():
-        if link is not None and link[0] == link[1]:
-            by_head[(link[0], link[2])] = index
+        if link is not None and link[0].lower() == link[1].lower():
+            by_head[(link[0].lower(), link[2])] = index
     depths: dict[int, int] = {}
 
     def depth(index: int, seen: frozenset[int]) -> int:
@@ -1419,18 +1738,130 @@ def _stack_order(items: list[dict[str, Any]], indices: list[int]) -> list[int]:
         if index in seen:
             return 0
         link = links[index]
-        parent = by_head.get((link[0], link[3])) if link is not None else None
+        parent = by_head.get((link[0].lower(), link[3])) if link is not None else None
         value = 0 if parent is None else 1 + depth(parent, seen | {index})
         depths[index] = value
         return value
 
-    return sorted(indices, key=lambda index: depth(index, frozenset()))
+    positions = {
+        index: _item_info(items[index]).get("position")
+        for index in indices
+        if isinstance(_item_info(items[index]).get("position"), int)
+    }
+    if indices and len(positions) == len(indices):
+        return sorted(indices, key=lambda index: (positions[index], index))
+    return sorted(indices, key=lambda index: (depth(index, frozenset()), index))
+
+
+def _group_order(items: list[dict[str, Any]], indices: list[int]) -> list[int]:
+    """Group order: PRs from the base upward, then issues in their rank order."""
+    prs = [index for index in indices if _item_kind(items[index]) == "pr"]
+    others = [index for index in indices if _item_kind(items[index]) != "pr"]
+    return _stack_order(items, prs) + sorted(others)
+
+
+def _is_stack_group(items: list[dict[str, Any]], indices: list[int]) -> bool:
+    if not all(_item_kind(items[index]) == "pr" for index in indices):
+        return False
+    return any(
+        _stack_pair(items[indices[first]], items[indices[second]])
+        for first in range(len(indices))
+        for second in range(first + 1, len(indices))
+    )
+
+
+def _native_stack_numbers(response: Any, number: int) -> list[int] | None:
+    if not isinstance(response, list):
+        return None
+    for stack in response:
+        if not isinstance(stack, dict) or not isinstance(stack.get("pull_requests"), list):
+            continue
+        numbers = [
+            value
+            for member in stack["pull_requests"]
+            for value in [member.get("number") if isinstance(member, dict) else member]
+            if isinstance(value, int) and not isinstance(value, bool)
+        ]
+        if number in numbers:
+            return numbers
+    return None
+
+
+def _fetch_native_stack(client: GitHubClient, repo: str, number: int) -> list[tuple[str, int]] | None:
+    """The PR's native stack members base upward from GitHub's REST stacks endpoint."""
+    host = getattr(getattr(client, "host", None), "name", "")
+    key = (str(host), repo.lower(), number)
+    now = time.monotonic()
+    cached = _native_stack_cache.get(key)
+    if cached is not None and now - cached[0] < NATIVE_STACK_TTL:
+        return cached[1]
+    path = f"/repos/{repo}/stacks"
+    params = {"pull_request": str(number)}
+    try:
+        try:
+            response = client.get_json(path, params, api_version=refresh.STACK_API_VERSION)
+        except TypeError:
+            response = client.get_json(path, params)
+    except (GitHubError, KeyError, TypeError):
+        return None
+    numbers = _native_stack_numbers(response, number)
+    if numbers is None:
+        return None
+    result = [(repo.lower(), value) for value in numbers]
+    _native_stack_cache[key] = (now, result)
+    return result
+
+
+def _attach_native_stacks(client: GitHubClient, items: list[dict[str, Any]]) -> None:
+    """Fill missing native stack membership for PRs when a repository has several PR items."""
+    by_repo: dict[str, list[int]] = {}
+    for index, item in enumerate(items):
+        info = _item_info(item)
+        repo = info.get("repo")
+        if _item_kind(item) == "pr" and isinstance(repo, str) and repo:
+            by_repo.setdefault(repo.lower(), []).append(index)
+    for indices in by_repo.values():
+        if len(indices) < 2:
+            continue
+        for index in indices:
+            info = _item_info(items[index])
+            if info.get("stack_key") is not None:
+                continue
+            number = info.get("number")
+            repo = info.get("repo")
+            if not isinstance(number, int) or not isinstance(repo, str):
+                continue
+            members = _fetch_native_stack(client, repo, number)
+            if not members:
+                continue
+            info["stack_key"] = (repo.lower(), "native", tuple(sorted(members)))
+            info["stack_members"] = sorted(members)
+            numbers = [member[1] for member in members]
+            if number in numbers:
+                info["position"] = numbers.index(number) + 1
 
 
 def _stack_reason(items: list[dict[str, Any]], order: list[int], anchor: dict[str, Any]) -> str:
     """The anchor's own reason, prefixed by every PR the card covers, base upward."""
     refs = " -> ".join("#" + items[index]["source_ref"].rsplit("#", 1)[1] for index in order)
     return clamp(f"Stack of {len(order)} PRs: {refs}; {anchor['reason']}", STRING_BYTES)
+
+
+def _linked_reason(items: list[dict[str, Any]], order: list[int], anchor: dict[str, Any]) -> str:
+    """The anchor's own reason, prefixed by every linked issue or PR the card covers."""
+    anchor_identity = _item_identity(anchor)
+    anchor_repo = anchor_identity[0] if anchor_identity is not None else ""
+    refs: list[str] = []
+    for index in order:
+        identity = _item_identity(items[index])
+        if identity is None:
+            ref = items[index]["source_ref"].rsplit("#", 1)[1]
+            refs.append(f"#{ref}")
+        elif identity[0] == anchor_repo:
+            refs.append(f"#{identity[1]}")
+        else:
+            refs.append(f"{identity[0]}#{identity[1]}")
+    return clamp(f"Linked {len(order)} items: {', '.join(refs)}; {anchor['reason']}", STRING_BYTES)
 
 
 def _stack_kinds(items: list[dict[str, Any]], order: list[int]) -> list[str]:
@@ -1441,6 +1872,9 @@ def _stack_kinds(items: list[dict[str, Any]], order: list[int]) -> list[str]:
         members = info.get("kinds") if isinstance(info, dict) else None
         if isinstance(members, list):
             kinds.extend(kind for kind in members if isinstance(kind, str) and kind not in kinds)
+        criterion = items[index].get("criterion")
+        if isinstance(criterion, str) and not members and criterion not in kinds:
+            kinds.append(criterion)
     return kinds
 
 
@@ -1475,42 +1909,79 @@ def _fitted(subject: str, read: str, deliverable: str, boundary: str) -> str:
     )
 
 
-def _stack_prompt(items: list[dict[str, Any]], order: list[int], anchor_index: int) -> str:
-    """One draft prompt for the whole stack, its PRs named from the base branch upward.
+def _prompt_boundary(kind: str) -> str:
+    if kind in AUTHORED_CRITERIA:
+        return OWN_PR_BOUNDARY
+    entry = _PROMPTS.get(kind)
+    return entry[3] if entry is not None else OWN_PR_BOUNDARY
 
-    The read and the deliverable cover every member's own requirement, not just the
-    criterion each member was ranked under, and the URL list is the only part shortened
-    on a stack too large to name in full.
+
+def _prompt_read(kind: str) -> str:
+    if kind in AUTHORED_CRITERIA:
+        return _AUTHORED_READ[kind]
+    entry = _PROMPTS.get(kind)
+    return entry[1] if entry is not None else ""
+
+
+def _prompt_deliverable(kind: str) -> str:
+    if kind in AUTHORED_CRITERIA:
+        return _AUTHORED_DELIVERABLE[kind]
+    if kind in _REVIEW_KINDS:
+        return _STACK_REVIEW_DELIVERABLE.get(kind, _PROMPTS[kind][2])
+    entry = _PROMPTS.get(kind)
+    return entry[2] if entry is not None else ""
+
+
+def _stack_prompt(
+    items: list[dict[str, Any]], order: list[int], anchor_index: int, *, is_stack: bool | None = None
+) -> str:
+    """One draft prompt for the whole group, with every member URL and requirement.
+
+    The read, deliverable and boundary cover every member's own requirement, not just the
+    criterion each member was ranked under, and the URL list is the only part shortened on
+    a group too large to name in full.
     """
     anchor = items[anchor_index]
     urls = [items[index]["source_url"] for index in order]
     kinds = _stack_kinds(items, order)
-    if _STACK_SIDES[anchor["criterion"]] == "authored":
-        reads, deliverables = _authored_read_and_deliverable(kinds)
+    if is_stack is None:
+        is_stack = all(_item_kind(items[index]) == "pr" for index in order)
+    authored_only = bool(kinds) and all(kind in AUTHORED_CRITERIA for kind in kinds)
+    review_only = bool(kinds) and all(kind in _REVIEW_KINDS for kind in kinds)
+    reads = "; ".join(dict.fromkeys(read for kind in kinds if (read := _prompt_read(kind))))
+    if authored_only:
+        _, deliverables = _authored_read_and_deliverable(kinds)
         deliverable = (
             f"write a plan that covers {deliverables}, "
             "make the changes it calls for in the working tree and run this repo's checks"
         )
+    elif review_only and is_stack:
+        deliverable = _and_join(list(dict.fromkeys(_prompt_deliverable(kind) for kind in kinds)))
+    else:
+        deliverable = _and_join(list(dict.fromkeys(d for kind in kinds if (d := _prompt_deliverable(kind)))))
+    boundaries = list(dict.fromkeys(_prompt_boundary(kind) for kind in kinds)) or [OWN_PR_BOUNDARY]
+    boundary = " ".join(boundaries)
+    if is_stack and authored_only:
         head = (
             f"On {anchor['source_url']}, this PR is yours and is one of {len(urls)} stacked PRs, from the base upward: "
         )
-        boundary = OWN_PR_BOUNDARY
-    else:
-        reads = "; ".join(dict.fromkeys(_PROMPTS[kind][1] for kind in kinds))
-        deliverable = _and_join(list(dict.fromkeys(_STACK_REVIEW_DELIVERABLE[kind] for kind in kinds)))
+    elif is_stack and review_only:
         head = f"Review the stack of {len(urls)} PRs, from the base upward: "
-        boundary = REVIEW_BOUNDARY
+    elif is_stack:
+        head = f"Work on the stack of {len(urls)} PRs, from the base upward: "
+    else:
+        head = f"Work on these {len(urls)} linked items: "
     budget = _stack_subject_budget(reads, deliverable, boundary) - len((head + ".").encode())
     return _fitted(head + _stack_urls(urls, budget) + ".", reads, deliverable, boundary)
 
 
 def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """One item per stack, at the stack's best-ranked position; every other item unchanged.
+    """One item per linked group, at the group's best-ranked position; every other item unchanged.
 
     The item keeps the best-ranked member's identity, criterion and variables (the host
     checks them against the source's declaration), and its reason and draft prompt name
-    every PR in the stack. It runs after revalidation, so the members it merges are the
-    ones GitHub still reports as open.
+    every PR or issue in the group. It runs after revalidation, so the members it merges
+    are the ones GitHub still reports as open.
     """
     groups = _stack_groups(items)
     if not groups:
@@ -1519,12 +1990,13 @@ def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     covered: set[int] = set()
     for indices in groups:
         anchor_index = min(indices)
-        order = _stack_order(items, indices)
+        order = _group_order(items, indices)
         anchor = items[anchor_index]
-        prompt = _stack_prompt(items, order, anchor_index)
+        is_stack = _is_stack_group(items, indices)
+        prompt = _stack_prompt(items, order, anchor_index, is_stack=is_stack)
         merged_at[anchor_index] = {
             **anchor,
-            "reason": _stack_reason(items, order, anchor),
+            "reason": _stack_reason(items, order, anchor) if is_stack else _linked_reason(items, order, anchor),
             "draft": {
                 **anchor["draft"],
                 "prompt": f"{UNTRUSTED} {clamp(prompt, PROMPT_BYTES - len(UNTRUSTED) - 1)}",
@@ -1651,21 +2123,20 @@ def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
             )
             # Ranked and cut first, so the revalidation spend is bounded by the published set.
             # Stacks merge after revalidation, so a member that merged meanwhile drops alone.
-            kept = _merge_stacks(
-                _drop_not_open(
-                    client,
-                    _rank(
-                        items,
-                        repos=repos,
-                        orgs=orgs,
-                        issue_repos=issue_repos,
-                        issue_orgs=issue_orgs,
-                        ignored=ignored,
-                        limit=limit,
-                    ),
-                )
-                # A member that dropped out can split a card into two, so the cut runs again.
-            )[:limit]
+            revalidated = _drop_not_open(
+                client,
+                _rank(
+                    items,
+                    repos=repos,
+                    orgs=orgs,
+                    issue_repos=issue_repos,
+                    issue_orgs=issue_orgs,
+                    ignored=ignored,
+                    limit=limit,
+                ),
+            )
+            _attach_native_stacks(client, revalidated)
+            kept = _merge_stacks(revalidated)[:limit]
     except RateLimitedError as exc:
         # A GraphQL rate-limit envelope already armed the gate with its exact reset; never shorten it.
         if time.monotonic() >= refresh.backoff_until("graphql"):

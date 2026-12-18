@@ -56,6 +56,7 @@ class FakeClient:
         thread_pages=None,
         context_pages=None,
         states=None,
+        stacks=None,
     ):
         self.searches = searches or {}
         # "owner/repo#12" -> "OPEN"/"CLOSED"/"MERGED", or None for an item GitHub no longer returns.
@@ -66,6 +67,7 @@ class FakeClient:
         self.review_pages = list(review_pages or [])
         self.thread_pages = list(thread_pages or [])
         self.context_pages = list(context_pages or [])
+        self.stacks = stacks if stacks is not None else []
         self.queries = []
         self.node_ids = []
         self.rest = []
@@ -119,10 +121,12 @@ class FakeClient:
             return 304, etag, None
         return 200, "etag-1", self.notifications
 
-    def get_json(self, path, params=None):
+    def get_json(self, path, params=None, api_version=None):
         self.rest.append((path, dict(params or {}), None))
         if path.startswith("/notifications"):
             return []
+        if path.endswith("/stacks"):
+            return self.stacks
         return self.comments[path]
 
 
@@ -183,6 +187,7 @@ def _authored_pr(**overrides):
 def _reset_caches(monkeypatch):
     monkeypatch.setattr(suggestions, "_notifications_cache", {"etag": None, "items": []})
     monkeypatch.setattr(suggestions, "_comment_cache", {})
+    monkeypatch.setattr(suggestions, "_native_stack_cache", {})
     monkeypatch.setattr(refresh, "backoff_until", lambda _api: 0.0)
 
 
@@ -1158,7 +1163,7 @@ def test_stacked_review_requests_publish_one_item_covering_the_whole_stack(monke
     assert suggestions.REVIEW_BOUNDARY in prompt
 
 
-def test_a_stack_split_across_sides_keeps_one_item_per_side(monkeypatch):
+def test_a_stack_split_across_sides_keeps_one_card(monkeypatch):
     own = _authored_pr(
         number=42, url="https://github.com/acme/widgets/pull/42", headRefName="part-1", commits=_failing()
     )
@@ -1173,7 +1178,14 @@ def test_a_stack_split_across_sides_keeps_one_item_per_side(monkeypatch):
         repos_raw="",
         orgs_raw="",
     )
-    assert sorted(item["source_ref"] for item in items) == ["acme/widgets#42", "acme/widgets#43"]
+    assert len(items) == 1
+    item = items[0]
+    assert item["source_ref"] == "acme/widgets#43"
+    assert item["reason"] == "Stack of 2 PRs: #42 -> #43; Review requested"
+    prompt = item["draft"]["prompt"]
+    assert prompt.index("pull/42") < prompt.index("pull/43")
+    assert suggestions.OWN_PR_BOUNDARY in prompt
+    assert suggestions.REVIEW_BOUNDARY in prompt
 
 
 def test_branch_names_that_match_across_repositories_do_not_form_a_stack(monkeypatch):
@@ -1314,10 +1326,11 @@ def test_a_side_split_stack_stays_base_upward(monkeypatch):
         repos_raw="",
         orgs_raw="",
     )
-    card = next(item for item in items if item["reason"].startswith("Stack of"))
-    assert card["reason"] == "Stack of 2 PRs: #42 -> #44; Failing checks: lint"
+    assert len(items) == 1
+    card = items[0]
+    assert card["reason"] == "Stack of 3 PRs: #42 -> #43 -> #44; Review requested"
     listed = card["draft"]["prompt"].split("from the base upward: ", 1)[1]
-    assert listed.index("pull/42") < listed.index("pull/44")
+    assert listed.index("pull/42") < listed.index("pull/43") < listed.index("pull/44")
 
 
 def test_a_surviving_card_still_respects_the_limit(monkeypatch):
@@ -1339,6 +1352,112 @@ def test_a_surviving_card_still_respects_the_limit(monkeypatch):
         limit_raw=1,
     )
     assert [item["source_ref"] for item in items] == ["acme/widgets#42"]
+
+
+def test_a_linked_issue_and_pr_publish_one_card(monkeypatch):
+    issue = _issue(number=7)
+    pr = _pr(closingIssuesReferences={"nodes": [{"number": 7, "url": "https://github.com/acme/widgets/issues/7"}]})
+    client = FakeClient({" review-requested:@me": [pr], "assignee:@me": [issue]})
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested", "assigned_issues"},
+        repos_raw="",
+        orgs_raw="",
+    )
+    assert len(items) == 1
+    item = items[0]
+    assert item["source_ref"] == "acme/widgets#42"
+    assert item["reason"] == "Linked 2 items: #42, #7; Review requested"
+    prompt = item["draft"]["prompt"]
+    assert prompt.index("pull/42") < prompt.index("issues/7")
+    assert "the issue, the code it points at" in prompt
+    assert "write your findings as" in prompt
+    assert "draft review" in prompt
+    assert suggestions.REVIEW_BOUNDARY in prompt
+    assert suggestions._PROMPTS["assigned_issues"][3] in prompt
+
+
+def test_a_pr_body_reference_to_an_issue_groups_without_closing_field(monkeypatch):
+    issue = _issue(number=7)
+    pr = _pr(body="Fixes #7")
+    client = FakeClient({" review-requested:@me": [pr], "assignee:@me": [issue]})
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested", "assigned_issues"},
+        repos_raw="",
+        orgs_raw="",
+    )
+    assert len(items) == 1
+    assert items[0]["reason"].startswith("Linked 2 items: #42, #7;")
+    assert "issues/7" in items[0]["draft"]["prompt"]
+
+
+def test_a_missing_middle_stack_member_does_not_split_the_card(monkeypatch):
+    def stack():
+        return {
+            "id": "STACK_1",
+            "number": 1,
+            "entries": {
+                "nodes": [
+                    {"position": 1, "pullRequest": {"number": 42, "url": "https://github.com/acme/widgets/pull/42"}},
+                    {"position": 2, "pullRequest": {"number": 43, "url": "https://github.com/acme/widgets/pull/43"}},
+                    {"position": 3, "pullRequest": {"number": 44, "url": "https://github.com/acme/widgets/pull/44"}},
+                ]
+            },
+        }
+
+    bottom = _pr(number=42, url="https://github.com/acme/widgets/pull/42", headRefName="part-1", stack=stack())
+    top = _pr(
+        number=44,
+        url="https://github.com/acme/widgets/pull/44",
+        headRefName="part-4",
+        baseRefName="part-3",
+        stack=stack(),
+    )
+    client = FakeClient({" review-requested:@me": [bottom, top]})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1
+    item = items[0]
+    assert item["reason"] == "Stack of 2 PRs: #42 -> #44; Review requested"
+    prompt = item["draft"]["prompt"]
+    assert prompt.index("pull/42") < prompt.index("pull/44")
+    assert "pull/43" not in prompt
+
+
+def test_a_mentioned_pr_joins_the_stack_card(monkeypatch):
+    bottom = _pr(number=42, url="https://github.com/acme/widgets/pull/42", headRefName="part-1")
+    notification = {
+        "unread": True,
+        "reason": "mention",
+        "updated_at": "2026-10-22T08:00:00Z",
+        "repository": {"full_name": "acme/widgets"},
+        "subject": {
+            "type": "PullRequest",
+            "title": "Top of stack",
+            "url": "https://api.github.com/repos/acme/widgets/pulls/43",
+        },
+    }
+    client = FakeClient(
+        {" review-requested:@me": [bottom]},
+        notifications=[notification],
+        stacks=[{"pull_requests": [{"number": 42}, {"number": 43}]}],
+    )
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested", "mentioned"},
+        repos_raw="",
+        orgs_raw="",
+    )
+    assert len(items) == 1
+    item = items[0]
+    assert item["source_ref"] == "acme/widgets#42"
+    assert item["reason"] == "Stack of 2 PRs: #42 -> #43; Review requested"
+    prompt = item["draft"]["prompt"]
+    assert prompt.index("pull/42") < prompt.index("pull/43")
+    assert "draft either the reply or the change" in prompt
 
 
 def test_a_stack_too_large_to_name_in_full_keeps_its_boundary():
