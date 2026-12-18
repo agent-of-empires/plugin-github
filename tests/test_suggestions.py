@@ -2,6 +2,7 @@ import re
 import json
 import time
 import queue
+import hashlib
 import subprocess
 from pathlib import Path
 
@@ -216,6 +217,58 @@ def test_review_requested_builds_item_with_variables_and_untrusted_prompt():
 def test_review_requested_reason_does_not_repeat_the_provider_name():
     items = _discover(FakeClient({" review-requested:@me": [_pr()]}), {"review_requested"})
     assert items[0]["reason"] == "Review requested"
+
+
+def test_pr_identity_is_the_canonical_url_across_criterion_transitions():
+    # The same PR moves from changes_requested (with a conflict) to merge_conflict alone.
+    both = suggestions._discover(
+        FakeClient({" author:@me": [_failing_authored_pr()]}),
+        enabled={"changes_requested", "merge_conflict"},
+        repos=set(),
+        orgs=set(),
+        project_repos=set(),
+    )[0]
+    merged = suggestions._discover(
+        FakeClient({" author:@me": [_authored_pr(mergeable="CONFLICTING")]}),
+        enabled={"merge_conflict"},
+        repos=set(),
+        orgs=set(),
+        project_repos=set(),
+    )[0]
+    url = "https://github.com/acme/widgets/pull/42"
+    expected = hashlib.sha256(url.encode()).hexdigest()[:24]
+    assert both["criterion"] == "changes_requested"
+    assert merged["criterion"] == "merge_conflict"
+    assert both["id"] == merged["id"] == expected
+
+
+def test_stacked_pr_card_identity_uses_the_anchor_canonical_url(monkeypatch):
+    bottom, top = _stacked_pair()
+    client = FakeClient({" review-requested:@me": [bottom, top]})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1
+    url = "https://github.com/acme/widgets/pull/42"
+    assert items[0]["id"] == hashlib.sha256(url.encode()).hexdigest()[:24]
+
+
+@pytest.mark.parametrize(
+    "criterion",
+    ["review_requested", "re_review", "changes_requested", "review_thread_reply", "merge_conflict", "ci_failed"],
+)
+def test_draft_prs_are_excluded_from_every_pr_criterion(criterion):
+    draft = _failing_authored_pr(isDraft=True)
+    stale = _pr(
+        isDraft=True,
+        reviews={"nodes": [_review("me", "COMMENTED", "old")], "pageInfo": PAGE_DONE},
+    )
+    client = FakeClient(
+        {
+            " author:@me": [draft],
+            "reviewed-by:@me": [stale],
+            " review-requested:@me": [_pr(isDraft=True)],
+        }
+    )
+    assert _discover(client, {criterion}) == []
 
 
 def _suppressed(client):
@@ -1378,6 +1431,11 @@ def test_state_lookups_are_one_batched_query_per_refresh(monkeypatch):
     items = _fetch_items(monkeypatch, client, enabled={"assigned_issues"}, repos_raw="", orgs_raw="")
     assert [item["source_ref"] for item in items] == ["acme/widgets#7", "acme/widgets#8", "acme/widgets#9"]
     assert client.queries.count("states") == 1
+
+
+def test_a_draft_pull_request_is_excluded_even_when_open(monkeypatch):
+    client = FakeClient({" review-requested:@me": [_pr(isDraft=True)]})
+    assert _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="") == []
 
 
 def test_an_item_whose_state_cannot_be_read_is_dropped(monkeypatch):

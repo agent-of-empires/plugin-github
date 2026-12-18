@@ -158,7 +158,7 @@ _CONTEXT_FIELDS = f"""nodes {{
           ... on StatusContext {{ __typename context state createdAt }}
         }} {_PAGE_INFO}"""
 _PR_FIELDS = """
-        id number title body url updatedAt headRefName baseRefName
+        id number title body url updatedAt headRefName baseRefName isDraft
         repository { nameWithOwner }
         headRepository { nameWithOwner }
         author { login }
@@ -849,9 +849,12 @@ def _item(  # noqa: PLR0913 - one call site per criterion, keyword-only
         "timestamp": str(timestamp or ""),
         **variables,
     }
+    # A PR keeps its identity as it moves between criteria and stacks; issues keep
+    # their criterion-qualified identity.
+    identity = url if kind == "pr" else f"{criterion}:{url}"
     # The host rejects the whole snapshot when one string exceeds its byte cap, so clamp them all.
     item: dict[str, Any] = {
-        "id": hashlib.sha256(f"{criterion}:{url}".encode()).hexdigest()[:24],
+        "id": hashlib.sha256(identity.encode()).hexdigest()[:24],
         "title": clamp(title, TITLE_BYTES),
         "reason": clamp(reason, STRING_BYTES),
         "source_url": url,
@@ -944,7 +947,7 @@ def _review_side(
     if "review_requested" in enabled:
         for pr in _search_scoped(client, _REVIEW_PR_QUERY, "is:open is:pr review-requested:@me", terms, excludes):
             identity = _identity(pr)
-            if identity is None:
+            if identity is None or pr.get("isDraft") is True:
                 continue
             if suppress_decided_reviews and _review_already_decided(client, pr, viewer()):
                 continue
@@ -969,7 +972,7 @@ def _review_side(
         query = "is:open is:pr reviewed-by:@me -author:@me -review-requested:@me"
         for pr in _search_scoped(client, _REVIEW_PR_QUERY, query, terms, excludes):
             identity = _identity(pr)
-            if identity is None or pr["url"] in items:
+            if identity is None or pr.get("isDraft") is True or pr["url"] in items:
                 continue
             complete = _complete_review_history(client, pr)
             reviewed = _my_last_review(complete, login)
@@ -1079,7 +1082,7 @@ def _authored(
     items: list[dict[str, Any]] = []
     for pr in _search_scoped(client, _AUTHORED_PR_QUERY, "is:open is:pr author:@me", terms, excludes):
         identity = _identity(pr)
-        if identity is None:
+        if identity is None or pr.get("isDraft") is True:
             continue
         # Only changes_requested reads review verdicts; skip the extra pages when it is off.
         complete = _complete_review_history(client, pr) if "changes_requested" in wanted else pr
