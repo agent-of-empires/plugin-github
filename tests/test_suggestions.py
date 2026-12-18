@@ -188,6 +188,7 @@ def _reset_caches(monkeypatch):
     monkeypatch.setattr(suggestions, "_notifications_cache", {"etag": None, "items": []})
     monkeypatch.setattr(suggestions, "_comment_cache", {})
     monkeypatch.setattr(suggestions, "_native_stack_cache", {})
+    monkeypatch.setattr(suggestions, "_native_stack_backoff", {})
     monkeypatch.setattr(refresh, "backoff_until", lambda _api: 0.0)
 
 
@@ -1458,6 +1459,223 @@ def test_a_mentioned_pr_joins_the_stack_card(monkeypatch):
     prompt = item["draft"]["prompt"]
     assert prompt.index("pull/42") < prompt.index("pull/43")
     assert "draft either the reply or the change" in prompt
+
+
+def test_a_mention_comment_reference_groups_with_the_issue_it_names(monkeypatch):
+    client = FakeClient(
+        {"assignee:@me": [_issue(number=7)]},
+        notifications=[_notification()],
+        comments={
+            "https://api.github.com/repos/acme/widgets/issues/comments/9": {
+                "body": "See #7",
+                "html_url": "https://github.com/acme/widgets/pull/42#issuecomment-9",
+            }
+        },
+    )
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"mentioned", "assigned_issues"},
+        repos_raw="",
+        orgs_raw="",
+    )
+    assert len(items) == 1
+    assert items[0]["reason"].startswith("Linked 2 items: #42, #7;")
+
+
+def test_revalidation_replaces_relationships_its_fields_returned():
+    item = {"criterion": "review_requested", "source_ref": "acme/widgets#42", "variables": {}}
+    detail = {
+        "headRefName": "part-1",
+        "body": "Fixes #8",
+        "closingIssuesReferences": {"nodes": [{"number": 7, "url": "https://github.com/acme/widgets/issues/7"}]},
+    }
+    suggestions._apply_state_detail(item, detail, ("acme/widgets", 42))
+    assert item["stack"]["links"] == [("acme/widgets", 7), ("acme/widgets", 8)]
+    # An emptied body removes that body's reference; an omitted closing field keeps its link.
+    suggestions._apply_state_detail(item, {"body": ""}, ("acme/widgets", 42))
+    assert item["stack"]["links"] == [("acme/widgets", 7)]
+    # A fresh closing field replaces the earlier closing link.
+    suggestions._apply_state_detail(item, {"body": "", "closingIssuesReferences": {"nodes": []}}, ("acme/widgets", 42))
+    assert item["stack"]["links"] == []
+
+
+def test_revalidation_keeps_comment_links_when_the_body_field_is_absent():
+    info = suggestions._item_group_info("acme/widgets", 42, "pr", ["mentioned"], [("acme/widgets", 7)])
+    item = {
+        "criterion": "mentioned",
+        "source_ref": "acme/widgets#42",
+        "variables": {},
+        suggestions.STACK_KEY: info,
+    }
+    suggestions._apply_state_detail(item, {"pullState": "OPEN"}, ("acme/widgets", 42))
+    assert info["links"] == [("acme/widgets", 7)]
+
+
+def test_revalidation_clears_a_stack_or_head_that_is_no_longer_reported():
+    item = {"criterion": "review_requested", "source_ref": "acme/widgets#42", "variables": {}}
+    detail = {
+        "headRefName": "part-1",
+        "headRepository": {"nameWithOwner": "acme/widgets"},
+        "stack": {
+            "id": "STACK_1",
+            "entries": {
+                "nodes": [
+                    {"position": 1, "pullRequest": {"number": 42, "url": "https://github.com/acme/widgets/pull/42"}},
+                    {"position": 2, "pullRequest": {"number": 43, "url": "https://github.com/acme/widgets/pull/43"}},
+                ]
+            },
+        },
+    }
+    suggestions._apply_state_detail(item, detail, ("acme/widgets", 42))
+    assert item["stack"]["stack_key"] is not None
+    assert item["stack"]["position"] == 1
+    suggestions._apply_state_detail(
+        item,
+        {"headRefName": "part-1", "headRepository": None, "stack": None},
+        ("acme/widgets", 42),
+    )
+    assert "stack_key" not in item["stack"]
+    assert "stack_members" not in item["stack"]
+    assert "stack_order" not in item["stack"]
+    assert "position" not in item["stack"]
+    assert item["stack"]["head_repo"] == ""
+
+
+def test_native_stack_positions_order_positioned_members_when_a_linked_pr_has_none(monkeypatch):
+    def stack():
+        return {
+            "id": "STACK_1",
+            "number": 1,
+            "entries": {
+                "nodes": [
+                    {"position": 1, "pullRequest": {"number": 42, "url": "https://github.com/acme/widgets/pull/42"}},
+                    {"position": 2, "pullRequest": {"number": 44, "url": "https://github.com/acme/widgets/pull/44"}},
+                ]
+            },
+        }
+
+    bottom = _pr(number=42, url="https://github.com/acme/widgets/pull/42", headRefName="part-1", stack=stack())
+    top = _pr(
+        number=44,
+        url="https://github.com/acme/widgets/pull/44",
+        headRefName="part-4",
+        stack=stack(),
+    )
+    linked = _pr(number=50, url="https://github.com/acme/widgets/pull/50", headRefName="other", body="Follows #44")
+    client = FakeClient({" review-requested:@me": [linked, bottom, top]})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1
+    card = items[0]
+    assert card["reason"] == "Linked 3 items: #42, #44, #50; Review requested"
+    listed = card["draft"]["prompt"]
+    assert listed.index("pull/42") < listed.index("pull/44") < listed.index("pull/50")
+
+
+def test_a_linked_pr_outside_the_stack_uses_the_linked_reason(monkeypatch):
+    bottom = _pr(number=42, url="https://github.com/acme/widgets/pull/42", headRefName="part-1")
+    top = _pr(
+        number=43,
+        url="https://github.com/acme/widgets/pull/43",
+        headRefName="part-2",
+        baseRefName="part-1",
+        body="See acme/gadgets#42",
+    )
+    gadget = _pr(
+        number=42,
+        url="https://github.com/acme/gadgets/pull/42",
+        repository={"nameWithOwner": "acme/gadgets"},
+        headRepository={"nameWithOwner": "acme/gadgets"},
+        headRefName="gadget",
+    )
+    client = FakeClient({" review-requested:@me": [bottom, top, gadget]})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1
+    reason = items[0]["reason"]
+    assert reason.startswith("Linked 3 items: ")
+    assert "acme/gadgets#42" in reason
+    assert "Stack of" not in reason
+
+
+def test_optional_stack_requests_stop_after_a_rate_limit(monkeypatch):
+    bottom, top = _stacked_pair()
+    calls = []
+
+    class Client(FakeClient):
+        def get_json(self, path, params=None, api_version=None):
+            if path.endswith("/stacks"):
+                calls.append(path)
+                raise RateLimitedError
+            return super().get_json(path, params, api_version)
+
+    armed = []
+    monkeypatch.setattr(refresh, "arm_backoff", lambda api, *_, **__: armed.append(api))
+    client = Client({" review-requested:@me": [bottom, top]})
+    _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(calls) == 1
+    assert armed == ["rest"]
+
+
+def test_optional_stack_requests_skip_while_the_rest_backoff_is_armed(monkeypatch):
+    bottom, top = _stacked_pair()
+    client = FakeClient({" review-requested:@me": [bottom, top]})
+    monkeypatch.setattr(refresh, "backoff_until", lambda api: float("inf") if api == "rest" else 0.0)
+    _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert [path for path, _, _ in client.rest if path.endswith("/stacks")] == []
+
+
+def test_a_mixed_stack_prompt_keeps_the_authored_action(monkeypatch):
+    own = _authored_pr(
+        number=42, url="https://github.com/acme/widgets/pull/42", headRefName="part-1", commits=_failing()
+    )
+    requested = _pr(
+        number=43, url="https://github.com/acme/widgets/pull/43", headRefName="part-2", baseRefName="part-1"
+    )
+    client = FakeClient({" author:@me": [own], " review-requested:@me": [requested]})
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"ci_failed", "review_requested"},
+        repos_raw="",
+        orgs_raw="",
+    )
+    assert len(items) == 1
+    prompt = items[0]["draft"]["prompt"]
+    assert (
+        "write a plan that covers the failing checks, "
+        "make the changes it calls for in the working tree and run this repo's checks" in prompt
+    )
+    assert "write your findings as one draft review" in prompt
+
+
+def test_a_stack_joined_by_native_data_survives_a_one_card_limit(monkeypatch):
+    bottom = _pr(number=42, url="https://github.com/acme/widgets/pull/42", headRefName="part-1")
+    notification = {
+        "unread": True,
+        "reason": "mention",
+        "updated_at": "2026-10-22T08:00:00Z",
+        "repository": {"full_name": "acme/widgets"},
+        "subject": {
+            "type": "PullRequest",
+            "title": "Top of stack",
+            "url": "https://api.github.com/repos/acme/widgets/pulls/43",
+        },
+    }
+    client = FakeClient(
+        {" review-requested:@me": [bottom]},
+        notifications=[notification],
+        stacks=[{"pull_requests": [{"number": 42}, {"number": 43}]}],
+    )
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested", "mentioned"},
+        repos_raw="",
+        orgs_raw="",
+        limit_raw=1,
+    )
+    assert len(items) == 1
+    assert items[0]["reason"] == "Stack of 2 PRs: #42 -> #43; Review requested"
 
 
 def test_a_stack_too_large_to_name_in_full_keeps_its_boundary():
