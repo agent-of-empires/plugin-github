@@ -849,12 +849,10 @@ def _item(  # noqa: PLR0913 - one call site per criterion, keyword-only
         "timestamp": str(timestamp or ""),
         **variables,
     }
-    # A PR keeps its identity as it moves between criteria and stacks; issues keep
-    # their criterion-qualified identity.
-    identity = url if kind == "pr" else f"{criterion}:{url}"
+    # One source keeps one identity as it moves between criteria and stacks.
     # The host rejects the whole snapshot when one string exceeds its byte cap, so clamp them all.
     item: dict[str, Any] = {
-        "id": hashlib.sha256(identity.encode()).hexdigest()[:24],
+        "id": hashlib.sha256(url.encode()).hexdigest()[:24],
         "title": clamp(title, TITLE_BYTES),
         "reason": clamp(reason, STRING_BYTES),
         "source_url": url,

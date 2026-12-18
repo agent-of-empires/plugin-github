@@ -242,6 +242,25 @@ def test_pr_identity_is_the_canonical_url_across_criterion_transitions():
     assert both["id"] == merged["id"] == expected
 
 
+def test_issue_identity_is_the_canonical_url_across_criterion_transitions():
+    url = "https://github.com/acme/widgets/issues/7"
+    args = {
+        "repo": "acme/widgets",
+        "number": 7,
+        "kind": "issue",
+        "title": "An issue",
+        "body": "",
+        "timestamp": "",
+        "reason": "",
+        "variables": {},
+        "draft_title": "An issue",
+        "prompt": "",
+    }
+    assigned = suggestions._item("assigned_issues", **args)
+    new = suggestions._item("new_issues", **args)
+    assert assigned["id"] == new["id"] == hashlib.sha256(url.encode()).hexdigest()[:24]
+
+
 def test_stacked_pr_card_identity_uses_the_anchor_canonical_url(monkeypatch):
     bottom, top = _stacked_pair()
     client = FakeClient({" review-requested:@me": [bottom, top]})
