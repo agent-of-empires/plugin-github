@@ -1342,8 +1342,8 @@ _STACK_REVIEW_DELIVERABLE: dict[str, str] = {
     ),
 }
 _REVIEW_KINDS = frozenset({"review_requested", "re_review", "re_review_dismissed"})
-_REF_URL_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:pull|issues)/(\d+)\b")
-_REF_TEXT_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)\b")
+_REF_URL_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:pull|issues)/(\d{1,9})\b")
+_REF_TEXT_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d{1,9})\b")
 
 
 def _github_identity(url: Any) -> tuple[str, int] | None:
@@ -1352,7 +1352,7 @@ def _github_identity(url: Any) -> tuple[str, int] | None:
     if not parsed or parsed.scheme not in {"http", "https"} or parsed.netloc.lower() != "github.com":
         return None
     parts = [part for part in parsed.path.split("/") if part]
-    if len(parts) != 4 or parts[2] not in {"pull", "issues"} or not parts[3].isdigit():
+    if len(parts) != 4 or parts[2] not in {"pull", "issues"} or not parts[3].isdigit() or len(parts[3]) > 9:
         return None
     return f"{parts[0]}/{parts[1]}".lower(), int(parts[3])
 
@@ -1896,6 +1896,10 @@ def _fetch_native_stack(client: GitHubClient, repo: str, number: int) -> list[tu
         return None
     numbers = _native_stack_numbers(response, number)
     if numbers is None:
+        # A list answer that does not contain this PR is a definite empty stack; cache it
+        # so the later attachment pass does not repeat the request. Errors stay uncached.
+        if isinstance(response, list):
+            _native_stack_cache[key] = (now, [])
         return None
     result = [(repo.lower(), value) for value in numbers]
     _native_stack_cache[key] = (now, result)

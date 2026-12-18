@@ -1678,6 +1678,22 @@ def test_a_stack_joined_by_native_data_survives_a_one_card_limit(monkeypatch):
     assert items[0]["reason"] == "Stack of 2 PRs: #42 -> #43; Review requested"
 
 
+def test_oversized_reference_numbers_are_ignored():
+    digits = "9" * 4301
+    assert suggestions._body_links(f"See #{digits}", "acme/widgets") == set()
+    assert suggestions._body_links(f"https://github.com/acme/widgets/pull/{digits}", "acme/widgets") == set()
+    assert suggestions._github_identity(f"https://github.com/acme/widgets/pull/{digits}") is None
+    assert suggestions._body_links("See #7", "acme/widgets") == {("acme/widgets", 7)}
+
+
+def test_a_negative_stack_answer_is_reused_between_attachment_passes(monkeypatch):
+    bottom, top = _stacked_pair()
+    client = FakeClient({" review-requested:@me": [bottom, top]})
+    _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    stack_calls = [path for path, _, _ in client.rest if path.endswith("/stacks")]
+    assert len(stack_calls) == 2
+
+
 def test_a_stack_too_large_to_name_in_full_keeps_its_boundary():
     urls = [f"https://github.com/acme/widgets/pull/{number}" for number in range(1, 501)]
     subject = "Review the stack of 500 PRs, from the base upward: " + suggestions._stack_urls(urls, 2000) + "."
