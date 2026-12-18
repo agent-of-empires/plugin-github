@@ -525,9 +525,9 @@ def test_owner_match_is_case_insensitive_and_unmapped_destination_keeps_default_
 
     method(fork, env=env, transport=_transport(recorder), accounts=(("ALICE", "Alice-Login"),))
 
-    assert recorder.auth_for(ORIGIN_PULLS) == ["Bearer token-alice-login"]
+    assert recorder.auth_for(ORIGIN_PULLS) == ["Bearer token-Alice-Login"]
     assert recorder.auth_for(UPSTREAM_PULLS) == ["Bearer default-token"]
-    assert env.user_calls == [("github.com", "alice-login")]
+    assert env.user_calls == [("github.com", "Alice-Login")]
 
 
 @pytest.mark.parametrize("method", [handlers.github_status, handlers.github_open])
