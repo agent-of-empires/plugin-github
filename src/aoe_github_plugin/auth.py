@@ -22,7 +22,9 @@ import yaml
 
 from aoe_github_plugin.hosts import GitHubHost
 from aoe_github_plugin.hosts import canonical_hostname
+from aoe_github_plugin.errors import GitHubAuthError
 from aoe_github_plugin.errors import NoTokenNoGhError
+from aoe_github_plugin.errors import AccountTokenError
 from aoe_github_plugin.errors import GhCommandFailedError
 from aoe_github_plugin.errors import GhNotAuthenticatedError
 from aoe_github_plugin.errors import GhReturnedEmptyTokenError
@@ -184,6 +186,14 @@ def resolve_token_for_account(env: TokenEnvironment, host: GitHubHost, login: st
     if not err or "no oauth token" in err.lower():
         raise GhNotAuthenticatedError(host)
     raise GhCommandFailedError("gh auth token failed (check CLI authentication or keyring)", host)
+
+
+def resolve_account_token(env: TokenEnvironment | None, host: GitHubHost, login: str) -> str:
+    try:
+        token, _ = resolve_token_for_account(env or SystemEnvironment(), host, login)
+    except GitHubAuthError as exc:
+        raise AccountTokenError(host, login, exc) from exc
+    return token
 
 
 def account_for(host_name: str, owner: str, accounts: OwnerAccounts) -> str | None:

@@ -47,6 +47,7 @@ from aoe_github_plugin import refresh
 from aoe_github_plugin import uistate
 from aoe_github_plugin import handlers
 from aoe_github_plugin import suggestions
+from aoe_github_plugin.auth import OwnerAccounts
 from aoe_github_plugin.auth import TokenEnvironment
 from aoe_github_plugin.auth import SystemEnvironment
 from aoe_github_plugin.hosts import GitHubHost
@@ -182,6 +183,7 @@ def dispatch(
     *,
     trusted: dict[str, GitHubHost] | None = None,
     env: TokenEnvironment | None = None,
+    accounts: OwnerAccounts = (),
 ) -> Any:
     """Return the result for a single-path host request, or raise.
     ``LookupError`` signals an unknown method; ``errors.GitHubError`` carries an
@@ -189,9 +191,9 @@ def dispatch(
     aggregate refresh is scheduled by the runtime (see ``Runtime.handle_inbound``).
     """
     if method == "github.status":
-        return handlers.github_status(_checkout_path(params), trusted=trusted, env=env)
+        return handlers.github_status(_checkout_path(params), trusted=trusted, env=env, accounts=accounts)
     if method == "github.open":
-        return handlers.github_open(_checkout_path(params), trusted=trusted, env=env)
+        return handlers.github_open(_checkout_path(params), trusted=trusted, env=env, accounts=accounts)
     if method == "github.refresh":
         return {"accepted": True}
     if method == SELECT_PR_METHOD:
@@ -354,7 +356,7 @@ class Runtime:
             self._checks_due = True
             return
         try:
-            result = dispatch(method, params, trusted=self.trusted_hosts, env=self.env)
+            result = dispatch(method, params, trusted=self.trusted_hosts, env=self.env, accounts=self._owner_accounts)
         except Exception as exc:  # noqa: BLE001 - any failure becomes a JSON-RPC error
             if isinstance(msg_id, int):
                 self.send(error_response(msg_id, exc))
@@ -895,6 +897,7 @@ class Runtime:
         self._dense_glyphs = self.resolve_dense_glyphs()
         self._ignore_submodules = self.resolve_ignore_submodules()
         self._required_checks_only = self.resolve_required_checks_only()
+        self._owner_accounts = self.resolve_owner_accounts()
         # Paint last-known data instantly from the persisted snapshot, then run
         # the (cold, serial) network refresh that replaces it. One session list
         # feeds both so startup makes a single sessions.list call.

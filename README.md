@@ -719,6 +719,35 @@ requests concurrently. The combined snapshot is published after all groups
 finish. A missing token produces a hint for the selected PR's server. Old disk
 snapshots are discarded once on upgrade to the version 2 snapshot format.
 
+### Per-owner GitHub accounts
+
+A token belongs to one GitHub account. If your work repos sit under one account
+and your personal repos under another, the active `gh` account cannot see the
+other owner's private repos. GitHub answers 404, which reads as "no PR".
+
+Map each owner to the account that can see it:
+
+1. Run `gh auth login` once for each account.
+2. Open the advanced setting **Per-owner GitHub accounts**.
+3. Add a row per owner. Fill in the owner (`acme-corp`) and the `gh` account
+   exactly as `gh auth status` spells it.
+
+Owners match case-insensitively. Owners with no row keep the default token, so
+an empty list changes nothing. Rows apply to github.com only. A GHES server
+keeps its own token.
+
+If you edit the raw settings JSON in the TUI, give every row a unique `"id"`.
+The web settings UI fills it in.
+
+When an account is not signed in, its owner's rows show an error that names the
+account and the login command. The plugin never falls back to the default token
+for that owner, since that would bring the 404 back. In `github.status`, a failed
+account on an upstream is skipped like any other upstream failure. `github.open`
+falls back to the compare URL.
+
+Limits: GitHub suggestions, the setup checks, and the `gh pr view` upstream
+discovery still run as the active `gh` account.
+
 ## Releases
 
 Tagging `vX.Y.Z` runs the checks and publishes a GitHub Release with a source

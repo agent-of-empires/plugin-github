@@ -61,7 +61,7 @@ from aoe_github_plugin.auth import OwnerAccounts
 from aoe_github_plugin.auth import TokenEnvironment
 from aoe_github_plugin.auth import SystemEnvironment
 from aoe_github_plugin.auth import account_for
-from aoe_github_plugin.auth import resolve_token_for_account
+from aoe_github_plugin.auth import resolve_account_token
 from aoe_github_plugin.hosts import GitHubHost
 from aoe_github_plugin.hosts import scope_host
 from aoe_github_plugin.hosts import scope_label
@@ -70,7 +70,6 @@ from aoe_github_plugin.utils import gh_cache
 from aoe_github_plugin.client import GitHubClient
 from aoe_github_plugin.errors import GitHubError
 from aoe_github_plugin.errors import NotFoundError
-from aoe_github_plugin.errors import GitHubAuthError
 from aoe_github_plugin.errors import RateLimitedError
 from aoe_github_plugin.errors import AccountTokenError
 from aoe_github_plugin.handlers import _resolve_optional_token
@@ -2388,14 +2387,6 @@ def _split_groups(
     ]
 
 
-def _account_token(env: TokenEnvironment | None, host: GitHubHost, login: str) -> str:
-    try:
-        token, _ = resolve_token_for_account(env or SystemEnvironment(), host, login)
-    except GitHubAuthError as exc:
-        raise AccountTokenError(host, login, exc) from exc
-    return token
-
-
 def _open_identities(
     stack: contextlib.ExitStack,
     groups: list[_Group],
@@ -2413,7 +2404,7 @@ def _open_identities(
             if group.login is None:
                 token = _resolve_optional_token(env, group.host)
             else:
-                token = _account_token(env, group.host, group.login)
+                token = resolve_account_token(env, group.host, group.login)
         except AccountTokenError as exc:
             failure = exc
         host = group.host if group.login is None else group.host.for_account(group.login)
