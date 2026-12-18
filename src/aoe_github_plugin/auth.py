@@ -27,6 +27,8 @@ from aoe_github_plugin.errors import GhCommandFailedError
 from aoe_github_plugin.errors import GhNotAuthenticatedError
 from aoe_github_plugin.errors import GhReturnedEmptyTokenError
 
+OwnerAccounts = tuple[tuple[str, str], ...]
+
 # Hard cap on the `gh auth token` shell-out. `gh` can block (keyring unlock, a
 # credential-helper network call, a slow auth backend); without a bound it would
 # stall the whole startup refresh, so a hung `gh` degrades to unauthenticated
@@ -182,6 +184,17 @@ def resolve_token_for_account(env: TokenEnvironment, host: GitHubHost, login: st
     if not err or "no oauth token" in err.lower():
         raise GhNotAuthenticatedError(host)
     raise GhCommandFailedError("gh auth token failed (check CLI authentication or keyring)", host)
+
+
+def account_for(host_name: str, owner: str, accounts: OwnerAccounts) -> str | None:
+    if host_name != "github.com":
+        return None
+    folded = owner.casefold()
+    login = next((login for row_owner, login in accounts if row_owner.casefold() == folded), None)
+    if login is None:
+        return None
+    # gh matches --user case-sensitively, so the identity keeps the first spelling a row gave.
+    return next(spelled for _, spelled in accounts if spelled.casefold() == login.casefold())
 
 
 def resolve_token_from_system() -> tuple[str, str]:

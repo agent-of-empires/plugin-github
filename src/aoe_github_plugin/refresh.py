@@ -42,6 +42,7 @@ import threading
 import contextlib
 import subprocess
 from typing import Any
+from typing import TypeVar
 from pathlib import Path
 from datetime import datetime
 from datetime import timezone
@@ -49,21 +50,29 @@ from collections import defaultdict
 from dataclasses import field
 from dataclasses import dataclass
 from collections.abc import Callable
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
 from aoe_github_plugin import lookup
 from aoe_github_plugin import graphql
+from aoe_github_plugin.auth import OwnerAccounts
 from aoe_github_plugin.auth import TokenEnvironment
 from aoe_github_plugin.auth import SystemEnvironment
+from aoe_github_plugin.auth import account_for
+from aoe_github_plugin.auth import resolve_token_for_account
 from aoe_github_plugin.hosts import GitHubHost
+from aoe_github_plugin.hosts import scope_host
+from aoe_github_plugin.hosts import scope_label
 from aoe_github_plugin.hosts import discover_trusted_hosts
 from aoe_github_plugin.utils import gh_cache
 from aoe_github_plugin.client import GitHubClient
 from aoe_github_plugin.errors import GitHubError
 from aoe_github_plugin.errors import NotFoundError
+from aoe_github_plugin.errors import GitHubAuthError
 from aoe_github_plugin.errors import RateLimitedError
+from aoe_github_plugin.errors import AccountTokenError
 from aoe_github_plugin.handlers import _resolve_optional_token
 from aoe_github_plugin.utils.gitctx import parse_owner_repo
 from aoe_github_plugin.utils.gitctx import checkout_environment
@@ -191,7 +200,7 @@ class SnapshotSettings:
     ignore_bot_approval_recommendations: bool = False
     # Owner -> `gh` account login, as ordered pairs so the frozen dataclass
     # stays hashable (#91). Empty means one token per host.
-    owner_accounts: tuple[tuple[str, str], ...] = ()
+    owner_accounts: OwnerAccounts = ()
 
 
 DEFAULT_SNAPSHOT_SETTINGS = SnapshotSettings()
@@ -887,7 +896,10 @@ def _all_backoff_locked(now: float) -> dict[str, Any] | None:
     if not active:
         return None
     host, status = max(active, key=lambda item: item[1]["seconds"])
-    return {**status, **({"host": host} if len(active) == 1 else {"hosts": sorted(h for h, _ in active)})}
+    return {
+        **status,
+        **({"host": scope_label(host)} if len(active) == 1 else {"hosts": sorted(scope_label(h) for h, _ in active)}),
+    }
 
 
 def _rate_limit_status() -> dict[str, Any] | None:
@@ -916,7 +928,7 @@ def _consume_rate_limit_notice() -> dict[str, Any] | None:
             return None
         host, status = max(active, key=lambda item: item[1]["seconds"])
         _backoff[host]["notified"] = True
-        return {**status, "host": host}
+        return {**status, "host": scope_label(host)}
 
 
 def _forced_rate_limit_notice(*, force: bool) -> dict[str, Any]:
@@ -2321,6 +2333,163 @@ def _session_freshness(
     return None
 
 
+_K = TypeVar("_K", bound=tuple[str, ...])
+
+
+@dataclass
+class _Group:
+    """The keys of one host that one token reads. ``login`` is ``None`` for the host's default identity."""
+
+    login: str | None
+    host: GitHubHost
+    keys: list[RepoKey]
+    checkouts: list[CheckoutKey]
+    links: list[CheckoutKey]
+
+
+@dataclass
+class _Identity:
+    """A group with its client. A mapped login whose token failed keeps ``failure``
+    and ``token=None`` and is never asked to fetch."""
+
+    group: _Group
+    client: GitHubClient
+    token: str | None
+    failure: AccountTokenError | None
+
+
+def _group_by_login(keys: list[_K], host_name: str, accounts: OwnerAccounts) -> dict[str | None, list[_K]]:
+    groups: dict[str | None, list[_K]] = defaultdict(list)
+    for key in keys:
+        groups[account_for(host_name, key[1], accounts)].append(key)
+    return groups
+
+
+def _split_groups(
+    host: GitHubHost,
+    accounts: OwnerAccounts,
+    keys: list[RepoKey],
+    checkouts: list[CheckoutKey],
+    links: list[CheckoutKey],
+) -> list[_Group]:
+    keys_by = _group_by_login(keys, host.name, accounts)
+    checkouts_by = _group_by_login(checkouts, host.name, accounts)
+    links_by = _group_by_login(links, host.name, accounts)
+    logins = sorted({*keys_by, *checkouts_by, *links_by}, key=lambda login: login or "")
+    return [
+        _Group(
+            login,
+            host,
+            keys_by.get(login, []),
+            checkouts_by.get(login, []),
+            links_by.get(login, []),
+        )
+        for login in logins
+    ]
+
+
+def _account_token(env: TokenEnvironment | None, host: GitHubHost, login: str) -> str:
+    try:
+        token, _ = resolve_token_for_account(env or SystemEnvironment(), host, login)
+    except GitHubAuthError as exc:
+        raise AccountTokenError(host, login, exc) from exc
+    return token
+
+
+def _open_identities(
+    stack: contextlib.ExitStack,
+    groups: list[_Group],
+    env: TokenEnvironment | None,
+    transport: httpx.BaseTransport | None,
+) -> list[_Identity]:
+    """Give each group its token and client. A mapped login that cannot produce a
+    token keeps the failure and is never fetched: it must not borrow another
+    identity's token."""
+    identities: list[_Identity] = []
+    for group in groups:
+        token = None
+        failure = None
+        try:
+            if group.login is None:
+                token = _resolve_optional_token(env, group.host)
+            else:
+                token = _account_token(env, group.host, group.login)
+        except AccountTokenError as exc:
+            failure = exc
+        host = group.host if group.login is None else group.host.for_account(group.login)
+        client = stack.enter_context(GitHubClient(host=host, token=token, transport=transport))
+        identities.append(_Identity(group, client, token, failure))
+    return identities
+
+
+def _fetch_identity(identity: _Identity, *, force: bool, flags: _NormalizeFlags) -> dict[RepoKey, dict[str, Any]]:
+    """Fetch the identity's keys. Its caches and gates are keyed by its client's host
+    name, so the keys go in under that scope and come back under the real host."""
+    keys, client = identity.group.keys, identity.client
+    if identity.failure is not None:
+        return {key: _error_entry(identity.failure) for key in keys}
+    scoped = [(client.host.name, *key[1:]) for key in keys]
+    if identity.token is not None:
+        fetched = _fetch_rich(client, scoped, force=force, flags=flags)
+        _attach_stacks(client, scoped, fetched, force=force)
+    else:
+        with ThreadPoolExecutor(max_workers=REST_PROBE_WORKERS) as pool:
+            fetched = dict(zip(scoped, pool.map(lambda key: _fetch_one_basic(client, key), scoped), strict=True))
+    return {(scope_host(client.host.name), *key[1:]): fetched[key] for key in scoped}
+
+
+def _add_numbered_scoped(  # noqa: PLR0913 - the seams of _add_numbered_pulls
+    client: GitHubClient,
+    keys: list[CheckoutKey],
+    out: dict[CheckoutKey, dict[str, Any]],
+    *,
+    flags: _NormalizeFlags,
+    force: bool,
+    require_own_head: bool = True,
+) -> None:
+    scope, host_name = client.host.name, scope_host(client.host.name)
+    scoped_out = {(scope, *key[1:]): out[key] for key in keys if key in out}
+    _add_numbered_pulls(
+        client,
+        [(scope, *key[1:]) for key in keys],
+        scoped_out,
+        flags=flags,
+        force=force,
+        require_own_head=require_own_head,
+    )
+    out.update({(host_name, *key[1:]): result for key, result in scoped_out.items()})
+
+
+def _resolve_numbered(
+    identity: _Identity,
+    results: dict[CheckoutKey, dict[str, Any]],
+    linked: dict[CheckoutKey, dict[str, Any]],
+    *,
+    flags: _NormalizeFlags,
+    force: bool,
+) -> None:
+    client, group = identity.client, identity.group
+    if identity.token is None:
+        # Without a token a link cannot be looked up at all. That is an
+        # unanswered dependency, not a confirmed miss: recording it keeps
+        # the Session from reading as current on a PR nobody resolved, and
+        # the last answer the by-number cache holds stays on the row so a
+        # temporary auth failure does not blank it.
+        for key in group.links:
+            last = _last_numbered_pulls((client.host.name, *key[1:]), flags=flags)
+            linked[key] = _pulls_result(last, fresh=False, stale=True)
+        return
+    # A checkout named after its PR (``pr-<n>``) has no branch the branch-keyed
+    # lookups can match; resolve its number here, while this identity's client is
+    # still open.
+    _add_numbered_scoped(client, group.checkouts, results, flags=flags, force=force)
+    # Suggestions are published with a token, so a Session linked to one is
+    # resolved here too, by the number its link names -- into its own map, so a
+    # checkout on a branch of that same spelling cannot answer for it (and a
+    # fork-headed link answer cannot answer for one).
+    _add_numbered_scoped(client, group.links, linked, flags=flags, force=force, require_own_head=False)
+
+
 def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and normalization seams
     destinations: dict[CheckoutKey, list[tuple[str, str]]],
     env: TokenEnvironment | None,
@@ -2330,6 +2499,7 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
     flags: _NormalizeFlags = DEFAULT_NORMALIZE_FLAGS,
     trusted: dict[str, GitHubHost],
     suggested: tuple[CheckoutKey, ...] = (),
+    accounts: OwnerAccounts = (),
 ) -> tuple[dict[CheckoutKey, dict[str, Any]], dict[CheckoutKey, dict[str, Any]], dict[str, bool]]:
     """Fetch origin and upstream candidates, preserving per-host authentication.
     is ``key -> {"pulls": [...]}`` or ``key -> {"error": {...}}``. With a token,
@@ -2365,55 +2535,28 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
         item: tuple[str, list[CheckoutKey]],
     ) -> tuple[str, bool, dict[CheckoutKey, dict[str, Any]], dict[CheckoutKey, dict[str, Any]]]:
         host_name, checkouts = item
-        token = _resolve_optional_token(env, trusted[host_name])
+        host = trusted[host_name]
         by_checkout: dict[CheckoutKey, list[RepoKey]] = {}
         for key in checkouts:
             candidates = lookup.pull_keys(lookup.repositories(key[1:3], destinations[key]), key[3])
             by_checkout[key] = [(host_name, *candidate) for candidate in candidates]
         ordered = sorted({candidate for candidates in by_checkout.values() for candidate in candidates})
-        with GitHubClient(host=trusted[host_name], token=token, transport=transport) as client:
-            if token is not None:
-                fetched = _fetch_rich(client, ordered, force=force, flags=flags)
-                _attach_stacks(client, ordered, fetched, force=force)
-            else:
-                with ThreadPoolExecutor(max_workers=REST_PROBE_WORKERS) as pool:
-                    fetched = dict(
-                        zip(ordered, pool.map(lambda key: _fetch_one_basic(client, key), ordered), strict=True)
-                    )
+        # One lookup per distinct link, not per Session: several Sessions may
+        # name the same PR, and a forced refresh would otherwise repeat the
+        # same (possibly failing) request for each of them.
+        link_keys = sorted({key for key in suggested if key[0] == host_name})
+        groups = _split_groups(host, accounts, ordered, checkouts, link_keys)
+        fetched: dict[RepoKey, dict[str, Any]] = {}
+        linked_results: dict[CheckoutKey, dict[str, Any]] = {}
+        with contextlib.ExitStack() as stack:
+            identities = _open_identities(stack, groups, env, transport)
+            for identity in identities:
+                fetched.update(_fetch_identity(identity, force=force, flags=flags))
             results_by_checkout = _checkout_results(by_checkout, fetched)
-            # One lookup per distinct link, not per Session: several Sessions may
-            # name the same PR, and a forced refresh would otherwise repeat the
-            # same (possibly failing) request for each of them.
-            link_keys = sorted({key for key in suggested if key[0] == host_name})
-            linked_results: dict[CheckoutKey, dict[str, Any]] = {}
-            if token is not None:
-                # A checkout named after its PR (``pr-<n>``) has no branch the
-                # branch-keyed lookups above can match; resolve its number here,
-                # while this host's client is still open.
-                _add_numbered_pulls(client, checkouts, results_by_checkout, flags=flags, force=force)
-                # Suggestions are published with a token, so a Session linked to one
-                # is resolved here too, by the number its link names -- into its own
-                # map, so a checkout on a branch of that same spelling cannot answer
-                # for it (and a fork-headed link answer cannot answer for one).
-                _add_numbered_pulls(
-                    client,
-                    link_keys,
-                    linked_results,
-                    flags=flags,
-                    force=force,
-                    require_own_head=False,
-                )
-            else:
-                # Without a token a link cannot be looked up at all. That is an
-                # unanswered dependency, not a confirmed miss: recording it keeps
-                # the Session from reading as current on a PR nobody resolved, and
-                # the last answer the by-number cache holds stays on the row so a
-                # temporary auth failure does not blank it.
-                linked_results = {
-                    key: _pulls_result(_last_numbered_pulls(key, flags=flags), fresh=False, stale=True)
-                    for key in link_keys
-                }
-        return host_name, token is not None, results_by_checkout, linked_results
+            for identity in identities:
+                _resolve_numbered(identity, results_by_checkout, linked_results, flags=flags, force=force)
+        has_token = all(identity.token is not None for identity in identities if identity.group.login is None)
+        return host_name, has_token, results_by_checkout, linked_results
 
     with ThreadPoolExecutor(max_workers=min(HOST_FETCH_WORKERS, len(by_host))) as pool:
         for host_name, has_token, out, links in pool.map(fetch_host, sorted(by_host.items())):
@@ -2633,6 +2776,13 @@ def _stale_record_ids(entry: dict[str, Any], *, stale: bool, cached_urls: Any) -
     return {id(pull) for pull in entry["pulls"] if pull.get("url") in cached_urls}
 
 
+def _account_token_error(sources: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
+    return next(
+        (source["error"] for source in sources if (source.get("error") or {}).get("kind") == AccountTokenError.kind),
+        None,
+    )
+
+
 def _checkout_results(
     by_checkout: dict[CheckoutKey, list[RepoKey]], fetched: dict[RepoKey, dict[str, Any]]
 ) -> dict[CheckoutKey, dict[str, Any]]:
@@ -2654,6 +2804,8 @@ def _checkout_results(
         result = _pulls_result(list(pulls.values()), fresh=not origin.get("_stale"), stale=bool(origin.get("_stale")))
         if origin.get("error"):
             result["error"] = origin["error"]
+        elif not pulls and (account_error := _account_token_error(fetched[c] for c in candidates)) is not None:
+            result["error"] = account_error
         # A pull only an upstream fallback returned is stale whatever the origin
         # said, so aggregation keeps that per record rather than per checkout.
         # Always present, even empty: a result that names no cached pull must not
@@ -2803,6 +2955,7 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
             ignore_bot_approval_recommendations=settings.ignore_bot_approval_recommendations,
         ),
         trusted=trusted,
+        accounts=settings.owner_accounts,
     )
     refreshed_at = _utc_now_iso()
     out_sessions: list[dict[str, Any]] = []
@@ -2818,6 +2971,9 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
                 "name": Path(checkout).name or checkout,
                 "repo": repo_str,
                 "host": host_name,
+                "account": account_for(host_name or "", repo_str.split("/")[0], settings.owner_accounts)
+                if repo_str
+                else None,
                 "branch": key[3] if key else branch,
                 "pulls": [],
                 "error": None,

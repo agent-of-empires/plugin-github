@@ -9,6 +9,7 @@ on) and a human, actionable ``message`` (== ``str(self)``), never a generic
 from __future__ import annotations
 
 from aoe_github_plugin.hosts import GitHubHost
+from aoe_github_plugin.hosts import scope_label
 
 
 class GitHubError(Exception):
@@ -72,6 +73,19 @@ class GhCommandFailedError(GitHubAuthError):
         )
 
 
+class AccountTokenError(GitHubAuthError):
+    kind = "account_token"
+
+    def __init__(self, host: GitHubHost, login: str, cause: GitHubAuthError) -> None:
+        self.host = host
+        self.login = login
+        self.cause = cause
+        super().__init__(
+            f"No usable GitHub CLI token for the account {login} on {host.name}.\n"
+            f"Sign in as {login} with: {host.login_hint}"
+        )
+
+
 class NetworkError(GitHubError):
     kind = "network"
 
@@ -90,7 +104,7 @@ class UnauthorizedError(GitHubError):
     def __init__(self, host: GitHubHost | None = None) -> None:
         self.host = host or GitHubHost.dotcom()
         super().__init__(
-            f"GitHub rejected the credentials for {self.host.name} (HTTP 401).\n"
+            f"GitHub rejected the credentials for {scope_label(self.host.name)} (HTTP 401).\n"
             "The token is missing, invalid, or expired.\n"
             f"Re-authenticate with: {self.host.login_hint}, or {self.host.token_hint}."
         )
@@ -117,7 +131,7 @@ class RateLimitedError(GitHubError):
     def __init__(self, host: GitHubHost | None = None) -> None:
         self.host = host or GitHubHost.dotcom()
         super().__init__(
-            f"GitHub API rate limit exceeded for {self.host.name}.\n"
+            f"GitHub API rate limit exceeded for {scope_label(self.host.name)}.\n"
             "Wait for the limit to reset (see the X-RateLimit-Reset header) and retry.\n"
             f"Authenticating raises the limit: {self.host.token_hint} or run {self.host.login_hint}."
         )
