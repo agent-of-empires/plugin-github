@@ -58,6 +58,9 @@ class GitHubHost:
     def for_account(self, login: str) -> GitHubHost:
         return replace(self, name=f"{self.name}#{login}")
 
+    def for_login(self, login: str | None) -> GitHubHost:
+        return self if login is None else self.for_account(login)
+
     @property
     def login_hint(self) -> str:
         return "gh auth login" if self.kind == "dotcom" else f"gh auth login --hostname {self.name}"

@@ -5386,11 +5386,7 @@ def _identity_transport(requests, *, empty_owners=(), limit=None, limited=("work
             owner, repo = variables.get("owner", ""), variables.get("repo", "")
         is_stack = request.url.path.endswith("/stacks")
         kind = "stack" if is_stack else "graphql" if request.method == "POST" else "rest"
-        requests.append(
-            SimpleNamespace(
-                host=request.url.host, owner=owner.lower(), kind=kind, bearer=bearer, number=variables.get("number")
-            )
-        )
+        requests.append(SimpleNamespace(host=request.url.host, owner=owner.lower(), kind=kind, bearer=bearer))
         if bearer in rejected:
             return httpx.Response(401)
         is_limited = bearer in limited and limit is not None
@@ -5686,7 +5682,6 @@ def test_numbered_lookups_of_a_mapped_owner_use_its_token(tmp_path, via):
         transport=_identity_transport(requests),
         settings=_WORK_ONLY,
     )
-    assert {r.bearer for r in requests if r.number == 7} == {"work-tok"}
     assert {r.bearer for r in requests} == {"work-tok"}
     assert 7 in [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]]
 

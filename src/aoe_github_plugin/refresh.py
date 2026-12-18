@@ -2342,7 +2342,7 @@ class _Group:
 
     @property
     def scope(self) -> str:
-        return self.host.name if self.login is None else self.host.for_account(self.login).name
+        return self.host.for_login(self.login).name
 
 
 @dataclass
@@ -2351,8 +2351,9 @@ class _Identity:
     opened: GitHubClient | AccountTokenError
 
     @property
-    def authenticated(self) -> bool:
-        return isinstance(self.opened, GitHubClient) and self.opened.authenticated
+    def authed_client(self) -> GitHubClient | None:
+        opened = self.opened
+        return opened if isinstance(opened, GitHubClient) and opened.authenticated else None
 
 
 def _group_by_login(keys: list[_K], host_name: str, accounts: OwnerAccounts) -> dict[str | None, list[_K]]:
@@ -2450,8 +2451,8 @@ def _resolve_numbered(
     flags: _NormalizeFlags,
     force: bool,
 ) -> None:
-    client, group = identity.opened, identity.group
-    if not isinstance(client, GitHubClient) or not client.authenticated:
+    client, group = identity.authed_client, identity.group
+    if client is None:
         # Without a token a link cannot be looked up at all. That is an
         # unanswered dependency, not a confirmed miss: recording it keeps
         # the Session from reading as current on a PR nobody resolved, and
@@ -2537,7 +2538,7 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
             results_by_checkout = _checkout_results(by_checkout, fetched)
             for identity in identities:
                 _resolve_numbered(identity, results_by_checkout, linked_results, flags=flags, force=force)
-        has_token = all(identity.authenticated for identity in identities if identity.group.login is None)
+        has_token = all(identity.authed_client is not None for identity in identities if identity.group.login is None)
         return host_name, has_token, results_by_checkout, linked_results
 
     with ThreadPoolExecutor(max_workers=min(HOST_FETCH_WORKERS, len(by_host))) as pool:

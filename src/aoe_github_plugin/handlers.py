@@ -50,11 +50,8 @@ def _resolve_optional_token(env: TokenEnvironment | None, host: GitHubHost | Non
 def identity_client(
     host: GitHubHost, login: str | None, env: TokenEnvironment | None, transport: httpx.BaseTransport | None
 ) -> GitHubClient:
-    if login is None:
-        return GitHubClient(host=host, token=_resolve_optional_token(env, host), transport=transport)
-    return GitHubClient(
-        host=host.for_account(login), token=resolve_account_token(env, host, login), transport=transport
-    )
+    token = _resolve_optional_token(env, host) if login is None else resolve_account_token(env, host, login)
+    return GitHubClient(host=host.for_login(login), token=token, transport=transport)
 
 
 def _client_factory(
