@@ -1563,3 +1563,18 @@ def test_upstream_stack_navigation_uses_destination_not_checkout_origin(host):
         f"https://{host}/upstream/r/pull/6",
         f"https://{host}/upstream/r/pull/7",
     ]
+
+
+# --- per-owner accounts (#91) ---
+
+
+def test_no_token_note_ignores_repos_of_a_mapped_account():
+    mapped = {**_repo(name="a", repo="acme/a"), "account": "work"}
+    unmapped = {**_repo(name="b", repo="o/b"), "account": None}
+
+    def warn_notes(repos):
+        params = uistate.snapshot_ui_state_params(_auth_snapshot(_session(repos=repos), present=False))
+        return [b for b in _pane(params)["payload"]["blocks"] if b.get("kind") == "note" and b.get("tone") == "warn"]
+
+    assert warn_notes([mapped]) == []
+    assert len(warn_notes([mapped, unmapped])) == 1
