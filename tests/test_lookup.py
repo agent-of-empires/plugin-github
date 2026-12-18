@@ -717,12 +717,7 @@ def test_owned_pr_past_bounded_rich_page_is_fetched_by_number(tmp_path):
     assert [(d["owner"], d["repo"], d["number"]) for d in details] == [("upstream", "r", 8)]
 
 
-# --- per-owner accounts (#91) -------------------------------------------------
-
-
 class _PullsClient:
-    """One identity's client: answers each destination's pulls list from a table."""
-
     def __init__(self, name, pulls_by_repo=None):
         self.name = name
         self.pulls_by_repo = pulls_by_repo or {}

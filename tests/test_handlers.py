@@ -399,20 +399,12 @@ def test_status_and_open_share_gh_discovery(monkeypatch):
     assert calls == ["."]
 
 
-# --- per-owner accounts (#91) -------------------------------------------------
-
 ORIGIN_PULLS = "/repos/alice/r/pulls"
 UPSTREAM_PULLS = "/repos/upstream/r/pulls"
 NOT_SIGNED_IN = (False, "", "no oauth token found for github.com account {user}")
 
 
 class _AccountsEnv(TokenEnvironment):
-    """GH_TOKEN as the default identity; ``gh auth token --user`` per login.
-
-    A login in ``failing`` is not signed in. ``user_calls`` records every
-    per-account lookup so a test can tell a default-token path from a mapped one.
-    """
-
     def __init__(self, failing=(), env=None):
         self.failing = set(failing)
         self.env = {"GH_TOKEN": "default-token", **(env or {})}
@@ -480,8 +472,6 @@ def _origin_pull(host="github.com"):
 
 
 class _Recorder:
-    """MockTransport handler that logs (path, Authorization) and serves canned lists."""
-
     def __init__(self, by_path=None, status_by_path=None):
         self.by_path = by_path or {}
         self.status_by_path = status_by_path or {}

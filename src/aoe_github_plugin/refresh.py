@@ -61,7 +61,6 @@ from aoe_github_plugin.auth import OwnerAccounts
 from aoe_github_plugin.auth import TokenEnvironment
 from aoe_github_plugin.auth import SystemEnvironment
 from aoe_github_plugin.auth import account_for
-from aoe_github_plugin.auth import resolve_account_token
 from aoe_github_plugin.hosts import GitHubHost
 from aoe_github_plugin.hosts import scope_host
 from aoe_github_plugin.hosts import scope_label
@@ -72,7 +71,7 @@ from aoe_github_plugin.errors import GitHubError
 from aoe_github_plugin.errors import NotFoundError
 from aoe_github_plugin.errors import RateLimitedError
 from aoe_github_plugin.errors import AccountTokenError
-from aoe_github_plugin.handlers import _resolve_optional_token
+from aoe_github_plugin.handlers import identity_client
 from aoe_github_plugin.utils.gitctx import parse_owner_repo
 from aoe_github_plugin.utils.gitctx import checkout_environment
 
@@ -197,8 +196,6 @@ class SnapshotSettings:
     ignored_commenters: frozenset[str] = frozenset()
     approved_overrides_stale_block: bool = False
     ignore_bot_approval_recommendations: bool = False
-    # Owner -> `gh` account login, as ordered pairs so the frozen dataclass
-    # stays hashable (#91). Empty means one token per host.
     owner_accounts: OwnerAccounts = ()
 
 
@@ -2337,24 +2334,25 @@ _K = TypeVar("_K", bound=tuple[str, ...])
 
 @dataclass
 class _Group:
-    """The keys of one host that one token reads. ``login`` is ``None`` for the host's default identity."""
-
     login: str | None
     host: GitHubHost
     keys: list[RepoKey]
     checkouts: list[CheckoutKey]
     links: list[CheckoutKey]
 
+    @property
+    def scope(self) -> str:
+        return self.host.name if self.login is None else self.host.for_account(self.login).name
+
 
 @dataclass
 class _Identity:
-    """A group with its client. A mapped login whose token failed keeps ``failure``
-    and ``token=None`` and is never asked to fetch."""
-
     group: _Group
-    client: GitHubClient
-    token: str | None
-    failure: AccountTokenError | None
+    opened: GitHubClient | AccountTokenError
+
+    @property
+    def authenticated(self) -> bool:
+        return isinstance(self.opened, GitHubClient) and self.opened.authenticated
 
 
 def _group_by_login(keys: list[_K], host_name: str, accounts: OwnerAccounts) -> dict[str | None, list[_K]]:
@@ -2393,40 +2391,33 @@ def _open_identities(
     env: TokenEnvironment | None,
     transport: httpx.BaseTransport | None,
 ) -> list[_Identity]:
-    """Give each group its token and client. A mapped login that cannot produce a
-    token keeps the failure and is never fetched: it must not borrow another
-    identity's token."""
     identities: list[_Identity] = []
     for group in groups:
-        token = None
-        failure = None
         try:
-            if group.login is None:
-                token = _resolve_optional_token(env, group.host)
-            else:
-                token = resolve_account_token(env, group.host, group.login)
+            opened: GitHubClient | AccountTokenError = stack.enter_context(
+                identity_client(group.host, group.login, env, transport)
+            )
         except AccountTokenError as exc:
-            failure = exc
-        host = group.host if group.login is None else group.host.for_account(group.login)
-        client = stack.enter_context(GitHubClient(host=host, token=token, transport=transport))
-        identities.append(_Identity(group, client, token, failure))
+            opened = exc
+        identities.append(_Identity(group, opened))
     return identities
 
 
 def _fetch_identity(identity: _Identity, *, force: bool, flags: _NormalizeFlags) -> dict[RepoKey, dict[str, Any]]:
-    """Fetch the identity's keys. Its caches and gates are keyed by its client's host
-    name, so the keys go in under that scope and come back under the real host."""
-    keys, client = identity.group.keys, identity.client
-    if identity.failure is not None:
-        return {key: _error_entry(identity.failure) for key in keys}
-    scoped = [(client.host.name, *key[1:]) for key in keys]
-    if identity.token is not None:
+    """Its caches and gates are keyed by the identity's scoped host name, so the keys
+    go in under that scope and come back under the real host."""
+    keys, client = identity.group.keys, identity.opened
+    if isinstance(client, AccountTokenError):
+        return {key: _error_entry(client) for key in keys}
+    scope = identity.group.scope
+    scoped = [(scope, *key[1:]) for key in keys]
+    if client.authenticated:
         fetched = _fetch_rich(client, scoped, force=force, flags=flags)
         _attach_stacks(client, scoped, fetched, force=force)
     else:
         with ThreadPoolExecutor(max_workers=REST_PROBE_WORKERS) as pool:
             fetched = dict(zip(scoped, pool.map(lambda key: _fetch_one_basic(client, key), scoped), strict=True))
-    return {(scope_host(client.host.name), *key[1:]): fetched[key] for key in scoped}
+    return {(scope_host(scope), *key[1:]): fetched[key] for key in scoped}
 
 
 def _add_numbered_scoped(  # noqa: PLR0913 - the seams of _add_numbered_pulls
@@ -2459,15 +2450,15 @@ def _resolve_numbered(
     flags: _NormalizeFlags,
     force: bool,
 ) -> None:
-    client, group = identity.client, identity.group
-    if identity.token is None:
+    client, group = identity.opened, identity.group
+    if not isinstance(client, GitHubClient) or not client.authenticated:
         # Without a token a link cannot be looked up at all. That is an
         # unanswered dependency, not a confirmed miss: recording it keeps
         # the Session from reading as current on a PR nobody resolved, and
         # the last answer the by-number cache holds stays on the row so a
         # temporary auth failure does not blank it.
         for key in group.links:
-            last = _last_numbered_pulls((client.host.name, *key[1:]), flags=flags)
+            last = _last_numbered_pulls((group.scope, *key[1:]), flags=flags)
             linked[key] = _pulls_result(last, fresh=False, stale=True)
         return
     # A checkout named after its PR (``pr-<n>``) has no branch the branch-keyed
@@ -2546,7 +2537,7 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
             results_by_checkout = _checkout_results(by_checkout, fetched)
             for identity in identities:
                 _resolve_numbered(identity, results_by_checkout, linked_results, flags=flags, force=force)
-        has_token = all(identity.token is not None for identity in identities if identity.group.login is None)
+        has_token = all(identity.authenticated for identity in identities if identity.group.login is None)
         return host_name, has_token, results_by_checkout, linked_results
 
     with ThreadPoolExecutor(max_workers=min(HOST_FETCH_WORKERS, len(by_host))) as pool:

@@ -949,9 +949,6 @@ def test_rpc_status_and_open_keep_cli_discovery_on_public_github(tmp_path, monke
         assert all("/supplement/" not in request.url.path for request in requests)
 
 
-# --- per-owner accounts setting (#91) ----------------------------------------
-
-
 def _owner_accounts_from(reply):
     rt = main.Runtime(send=lambda _m: None)
     rt.call_host = lambda *_a, **_kw: reply
@@ -970,13 +967,25 @@ def test_owner_accounts_reads_rows_in_order():
 
 
 def test_owner_accounts_absent_setting_is_empty():
-    # Empty means "one token for everything", i.e. the pre-#91 behaviour.
     assert _owner_accounts_from(None) == ()
     assert _owner_accounts_from({"value": None}) == ()
 
 
+def test_owner_accounts_failed_read_keeps_the_last_mapping():
+    rt = main.Runtime(send=lambda _m: None)
+    rt._owner_accounts = (("acme-corp", "work-acct"),)
+    rt.call_host = lambda *_a, **_kw: None
+    assert rt.resolve_owner_accounts() == (("acme-corp", "work-acct"),)
+
+
+def test_owner_accounts_null_value_clears_the_mapping():
+    rt = main.Runtime(send=lambda _m: None)
+    rt._owner_accounts = (("acme-corp", "work-acct"),)
+    rt.call_host = lambda *_a, **_kw: {"value": None}
+    assert rt.resolve_owner_accounts() == ()
+
+
 def test_owner_accounts_skips_half_filled_and_malformed_rows():
-    # A row mid-edit in the settings UI must not cost the user every badge.
     rows = [
         {"id": "a", "owner": "acme-corp"},
         {"id": "b", "gh_account": "home-acct"},
@@ -1011,9 +1020,6 @@ def test_owner_accounts_reach_refresh(monkeypatch):
     )
     rt.run_refresh(sessions=[])
     assert seen == [(("hobby-org", "home-acct"),)]
-
-
-# --- per-owner accounts (#91): handlers get the runtime's mapping -------------
 
 
 class _NoGhEnv(TokenEnvironment):

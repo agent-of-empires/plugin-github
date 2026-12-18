@@ -21,8 +21,10 @@ from aoe_github_plugin import lookup
 from aoe_github_plugin import graphql
 from aoe_github_plugin import refresh
 from aoe_github_plugin import uistate
+from aoe_github_plugin import handlers
 from aoe_github_plugin.auth import TokenEnvironment
 from aoe_github_plugin.hosts import GitHubHost
+from aoe_github_plugin.client import GitHubClient
 from aoe_github_plugin.errors import ApiError
 from aoe_github_plugin.errors import RateLimitedError
 from aoe_github_plugin.utils.gitctx import remote_owner_repos
@@ -5346,16 +5348,12 @@ def test_numbered_pull_replaces_an_origin_error_when_it_resolves(tmp_path):
     assert [pull["number"] for pull in repo["pulls"]] == [5058]
 
 
-# --- per-owner accounts (#91) ---
-
 _ETAG = 'W/"v1"'
 _TOKEN_NUMBERS = {"default-tok": 1, "work-tok": 2, "home-tok": 3, "corp-tok": 4}
 _WORK_ONLY = refresh.SnapshotSettings(owner_accounts=(("acme", "work"),))
 
 
 class _AccountsEnv(TokenEnvironment):
-    """Signed-in ``gh`` accounts: one default token per host, one per login."""
-
     def __init__(self, defaults=None, accounts=None):
         self.defaults = {"github.com": "default-tok"} if defaults is None else defaults
         self.accounts = {} if accounts is None else accounts
@@ -5375,15 +5373,12 @@ class _AccountsEnv(TokenEnvironment):
         return True, f"{token}\n", ""
 
 
-def _identity_transport(requests, *, empty_owners=(), limit=None):
-    """Answers each request by the token it carries (the PR number names the
-    identity) and records ``(host, owner, kind, bearer)``. ``limit`` makes the
-    ``work-tok`` identity alone hit one rate limit."""
+def _identity_transport(requests, *, empty_owners=(), limit=None, limited=("work-tok",), rejected=()):
 
     def handler(request):  # noqa: PLR0911
         bearer = request.headers.get("Authorization", "").removeprefix("Bearer ")
-        number = _TOKEN_NUMBERS.get(bearer, 9)
         variables = json.loads(request.content)["variables"] if request.method == "POST" else {}
+        number = variables.get("number") or _TOKEN_NUMBERS.get(bearer, 9)
         parts = request.url.path.split("/")
         if "repos" in parts:
             owner, repo = parts[parts.index("repos") + 1 : parts.index("repos") + 3]
@@ -5391,17 +5386,23 @@ def _identity_transport(requests, *, empty_owners=(), limit=None):
             owner, repo = variables.get("owner", ""), variables.get("repo", "")
         is_stack = request.url.path.endswith("/stacks")
         kind = "stack" if is_stack else "graphql" if request.method == "POST" else "rest"
-        requests.append(SimpleNamespace(host=request.url.host, owner=owner.lower(), kind=kind, bearer=bearer))
-        limited = bearer == "work-tok" and limit is not None
+        requests.append(
+            SimpleNamespace(
+                host=request.url.host, owner=owner.lower(), kind=kind, bearer=bearer, number=variables.get("number")
+            )
+        )
+        if bearer in rejected:
+            return httpx.Response(401)
+        is_limited = bearer in limited and limit is not None
         if is_stack:
-            return httpx.Response(429) if limited and limit == "stack" else httpx.Response(200, json=[])
+            return httpx.Response(429) if is_limited and limit == "stack" else httpx.Response(200, json=[])
         empty = owner.lower() in empty_owners
         node = _gql_node(number=number)
         node["url"] = f"https://{request.url.host}/{owner}/{repo}/pull/{number}"
         node["headRepository"] = {"name": repo, "owner": {"login": owner}}
         nodes = [] if empty else [node]
         if kind == "rest":
-            if limited and limit == "rest":
+            if is_limited and limit == "rest":
                 return httpx.Response(429)
             if request.headers.get("If-None-Match") == _ETAG:
                 return httpx.Response(304)
@@ -5409,9 +5410,9 @@ def _identity_transport(requests, *, empty_owners=(), limit=None):
             return httpx.Response(200, headers={"ETag": _ETAG}, json=listed)
         if _graphql_kind(request) in {"discover", "detail"}:
             return _passthrough(request, nodes)
-        if limited and limit == "graphql":
+        if is_limited and limit == "graphql":
             return httpx.Response(200, json={"errors": [{"type": "RATE_LIMITED", "message": "slow down"}]})
-        remaining = 10 if limited and limit == "budget" else 5000
+        remaining = 10 if is_limited and limit == "budget" else 5000
         body = {
             "data": {
                 "rateLimit": {"cost": 1, "remaining": remaining, "resetAt": "x"},
@@ -5577,6 +5578,60 @@ def test_rate_limit_notice_names_the_account_not_the_internal_key(tmp_path):
     assert "github.com#" not in text + hint
 
 
+def test_default_identity_token_is_present_when_a_mapped_account_is_signed_out(tmp_path):
+    sessions = _accounts_sessions(tmp_path, "https://github.com/acme/r.git", "https://github.com/o/r.git")
+    snap = refresh.build_snapshot(sessions, env=_AccountsEnv(), transport=_identity_transport([]), settings=_WORK_ONLY)
+    assert snap["auth"]["github.com"]["present"] is True
+    assert _rows_by_repo(snap)["acme/r"]["error"]["kind"] == "account_token"
+
+
+def test_every_rate_limited_identity_is_named_by_its_account(tmp_path):
+    sessions = _accounts_sessions(tmp_path, "https://github.com/acme/r.git", "https://github.com/o/r.git")
+    snap = refresh.build_snapshot(
+        sessions,
+        env=_AccountsEnv(accounts={"work": "work-tok"}),
+        transport=_identity_transport([], limit="rest", limited=("default-tok", "work-tok")),
+        settings=_WORK_ONLY,
+    )
+    assert snap["rate_limit"]["hosts"] == ["github.com", "github.com (work)"]
+
+
+def test_a_rejected_mapped_token_names_the_account_not_the_internal_key(tmp_path):
+    sessions = _accounts_sessions(tmp_path, "https://github.com/acme/r.git", "https://github.com/o/r.git")
+    snap = refresh.build_snapshot(
+        sessions,
+        env=_AccountsEnv(accounts={"work": "work-tok"}),
+        transport=_identity_transport([], rejected=("work-tok",)),
+        settings=_WORK_ONLY,
+    )
+    rows = _rows_by_repo(snap)
+    assert rows["acme/r"]["error"]["kind"] == "unauthorized"
+    assert "github.com (work)" in rows["acme/r"]["error"]["hint"]
+    assert "github.com#" not in rows["acme/r"]["error"]["hint"]
+    assert rows["o/r"]["error"] is None
+
+
+def test_owners_mapped_to_one_login_build_one_client_for_it(tmp_path, monkeypatch):
+    built = []
+
+    class _SpyClient(GitHubClient):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            built.append(self.host.name)
+
+    monkeypatch.setattr(handlers, "GitHubClient", _SpyClient)
+    sessions = _accounts_sessions(
+        tmp_path, "https://github.com/acme/r.git", "https://github.com/acme-labs/r.git", "https://github.com/o/r.git"
+    )
+    refresh.build_snapshot(
+        sessions,
+        env=_AccountsEnv(accounts={"work": "work-tok"}),
+        transport=_identity_transport([]),
+        settings=refresh.SnapshotSettings(owner_accounts=(("acme", "work"), ("acme-labs", "work"))),
+    )
+    assert sorted(built) == ["github.com", "github.com#work"]
+
+
 def test_remapping_an_owner_discards_results_fetched_under_the_previous_identity(tmp_path):
     sessions = _accounts_sessions(tmp_path, "https://github.com/acme/r.git")
     env = _AccountsEnv(accounts={"work": "work-tok", "home": "home-tok"})
@@ -5612,3 +5667,43 @@ def test_rows_do_not_apply_to_an_enterprise_host(tmp_path):
     assert by_host["github.com"]["account"] == "work"
     assert by_host["a.corp"]["account"] is None
     assert [pull["number"] for pull in by_host["a.corp"]["pulls"]] == [4]
+
+
+def _numbered_accounts_session(tmp_path, via):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r", remote="https://github.com/acme/r.git", branch="pr-7" if via == "checkout" else "feature")
+    link = {"provider_id": "agent-of-empires.github", "id": "abc", "source_url": "https://github.com/acme/r/pull/7"}
+    return [{"id": "s1", "project_path": str(ws), **({"suggestion": link} if via == "link" else {})}]
+
+
+@pytest.mark.parametrize("via", ["checkout", "link"])
+def test_numbered_lookups_of_a_mapped_owner_use_its_token(tmp_path, via):
+    requests = []
+    snap = refresh.build_snapshot(
+        _numbered_accounts_session(tmp_path, via),
+        env=_AccountsEnv(accounts={"work": "work-tok"}),
+        transport=_identity_transport(requests),
+        settings=_WORK_ONLY,
+    )
+    assert {r.bearer for r in requests if r.number == 7} == {"work-tok"}
+    assert {r.bearer for r in requests} == {"work-tok"}
+    assert 7 in [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]]
+
+
+@pytest.mark.parametrize(("via", "numbers", "error_kind"), [("checkout", [], "account_token"), ("link", [7], None)])
+def test_numbered_lookups_of_a_signed_out_mapped_owner_make_no_request(tmp_path, via, numbers, error_kind):
+    sessions = _numbered_accounts_session(tmp_path, via)
+    requests = []
+    transport = _identity_transport(requests)
+    refresh.build_snapshot(
+        sessions, env=_AccountsEnv(accounts={"work": "work-tok"}), transport=transport, settings=_WORK_ONLY
+    )
+    before = len(requests)
+    snap = refresh.build_snapshot(sessions, env=_AccountsEnv(), transport=transport, settings=_WORK_ONLY, force=True)
+    assert requests[before:] == []
+    session = snap["sessions"][0]
+    assert session["freshness"]["stale"] is True
+    repo = session["repos"][0]
+    assert [pull["number"] for pull in repo["pulls"]] == numbers
+    assert (repo["error"] or {}).get("kind") == error_kind

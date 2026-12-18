@@ -206,12 +206,7 @@ def test_unauthorized_hint_replaces_the_higher_priority_token():
     assert "overrides GITHUB_TOKEN" in message
 
 
-# --- per-owner accounts (#91) -------------------------------------------------
-
-
 class _UserEnv(FakeEnv):
-    """Answers only a named-account ``gh auth token``; the active account must not be consulted."""
-
     def gh_auth_token(self, hostname="github.com", user=None):
         if user is None:
             raise AssertionError("the account path must not fall back to the default gh token")
@@ -231,8 +226,6 @@ def test_account_token_comes_from_gh_for_that_login():
 
 
 def test_account_token_ignores_env_vars():
-    """``GITHUB_TOKEN`` carries no account identity, so honouring it here would
-    authenticate as the wrong user -- the exact bug per-owner accounts fix."""
     env = _UserEnv(github_token="global", gh_token="global", gh_available=True, gh_user_result=(True, "acct-tok", ""))
     assert auth.resolve_token_for_account(env, DOTCOM, "octocat") == ("acct-tok", "gh-cli:octocat")
 
@@ -268,6 +261,25 @@ def test_account_token_oserror_becomes_command_failed():
     env = _UserEnv(gh_available=True, gh_user_result=OSError("boom"))
     with pytest.raises(errors.GhCommandFailedError):
         auth.resolve_token_for_account(env, DOTCOM, "octocat")
+
+
+@pytest.mark.parametrize(
+    ("result", "reason"),
+    [
+        ((False, "", "unknown flag: --user"), "gh auth token failed"),
+        ((False, "", "no oauth token found for github.com account octocat"), "not authenticated"),
+        ((True, "  ", ""), "empty token"),
+    ],
+)
+def test_account_token_error_says_why_the_lookup_failed(result, reason):
+    env = _UserEnv(gh_available=True, gh_user_result=result)
+    with pytest.raises(errors.AccountTokenError) as excinfo:
+        auth.resolve_account_token(env, DOTCOM, "octocat")
+    first, second, third = str(excinfo.value).splitlines()
+    assert first == "No usable GitHub CLI token for the account octocat on github.com."
+    assert reason in second
+    assert third == "Sign in as octocat with: gh auth login"
+    assert "unknown flag" not in str(excinfo.value)
 
 
 def test_system_environment_passes_user_flag_and_strips_token_env(monkeypatch):

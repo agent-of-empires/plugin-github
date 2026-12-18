@@ -78,10 +78,10 @@ class AccountTokenError(GitHubAuthError):
 
     def __init__(self, host: GitHubHost, login: str, cause: GitHubAuthError) -> None:
         self.host = host
-        self.login = login
-        self.cause = cause
+        reason = str(cause).splitlines()[0]
         super().__init__(
             f"No usable GitHub CLI token for the account {login} on {host.name}.\n"
+            f"{reason}\n"
             f"Sign in as {login} with: {host.login_hint}"
         )
 

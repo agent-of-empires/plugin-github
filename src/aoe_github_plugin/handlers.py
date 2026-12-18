@@ -47,6 +47,16 @@ def _resolve_optional_token(env: TokenEnvironment | None, host: GitHubHost | Non
     return None
 
 
+def identity_client(
+    host: GitHubHost, login: str | None, env: TokenEnvironment | None, transport: httpx.BaseTransport | None
+) -> GitHubClient:
+    if login is None:
+        return GitHubClient(host=host, token=_resolve_optional_token(env, host), transport=transport)
+    return GitHubClient(
+        host=host.for_account(login), token=resolve_account_token(env, host, login), transport=transport
+    )
+
+
 def _client_factory(
     stack: contextlib.ExitStack,
     host: GitHubHost,
@@ -54,28 +64,13 @@ def _client_factory(
     transport: httpx.BaseTransport | None,
     accounts: OwnerAccounts,
 ) -> Callable[[lookup.PullKey], GitHubClient]:
-    """Pick the client for a destination by its owner's identity.
-
-    Each identity's client opens on first use and at most once. A mapped login
-    that has no token raises ``AccountTokenError`` for every key it owns and
-    never falls back to the default token.
-    """
     opened: dict[str | None, GitHubClient | AccountTokenError] = {}
-
-    def open_client(login: str | None) -> GitHubClient:
-        if login is None:
-            return GitHubClient(host=host, token=_resolve_optional_token(env, host), transport=transport)
-        return GitHubClient(
-            host=host.for_account(login),
-            token=resolve_account_token(env, host, login),
-            transport=transport,
-        )
 
     def client_for(key: lookup.PullKey) -> GitHubClient:
         login = account_for(host.name, key[0], accounts)
         if login not in opened:
             try:
-                opened[login] = stack.enter_context(open_client(login))
+                opened[login] = stack.enter_context(identity_client(host, login, env, transport))
             except AccountTokenError as exc:
                 opened[login] = exc
         found = opened[login]

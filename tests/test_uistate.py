@@ -1565,9 +1565,6 @@ def test_upstream_stack_navigation_uses_destination_not_checkout_origin(host):
     ]
 
 
-# --- per-owner accounts (#91) ---
-
-
 def test_no_token_note_ignores_repos_of_a_mapped_account():
     mapped = {**_repo(name="a", repo="acme/a"), "account": "work"}
     unmapped = {**_repo(name="b", repo="o/b"), "account": None}

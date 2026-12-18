@@ -3,12 +3,6 @@
 Tokens are resolved per host on each refresh. Enterprise environment tokens
 require a matching GH_HOST; gh's stored-token fallback cannot inherit token
 variables, or gh itself would broadcast them to multiple enterprise servers.
-
-``resolve_token_for_account`` is the per-owner variant (#91): it asks ``gh`` for
-ONE named account's token (``gh auth token --user <login>``) and deliberately
-skips the environment variables, because ``GITHUB_TOKEN`` carries no account
-identity -- honouring it would hand back whichever identity the env happens to
-hold while the caller asked for a specific one.
 """
 
 from __future__ import annotations
@@ -52,8 +46,7 @@ class TokenEnvironment:
         return []
 
     def gh_auth_token(self, hostname: str = "github.com", user: str | None = None) -> tuple[bool, str, str]:
-        """Return ``(success, stdout, stderr)``, or raise ``OSError``. ``user``
-        names one ``gh`` account instead of the host's active one."""
+        """Return ``(success, stdout, stderr)``, or raise ``OSError``."""
         raise NotImplementedError
 
 
@@ -161,13 +154,6 @@ def resolve_token(env: TokenEnvironment, host: GitHubHost | None = None) -> tupl
 
 
 def resolve_token_for_account(env: TokenEnvironment, host: GitHubHost, login: str) -> tuple[str, str]:
-    """Resolve the token for ONE named ``gh`` account on ``host``.
-
-    Returns ``(token, source)`` with ``source`` of ``"gh-cli:<login>"``. Unlike
-    ``resolve_token`` this never reads the token variables: they are
-    account-agnostic, so using them would silently authenticate as the wrong
-    identity -- exactly the confusion per-owner accounts exist to remove.
-    """
     if not env.gh_available():
         raise NoTokenNoGhError(host)
 
