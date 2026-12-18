@@ -162,13 +162,30 @@ _LINKED_REFERENCE_FIELDS = (
     "{ ... on Issue { number url repository { nameWithOwner } } "
     "... on PullRequest { number url repository { nameWithOwner } } }"
 )
-_TIMELINE_LINKS_FIELD = (
-    "timelineItems(first: 50, itemTypes: [CROSS_REFERENCED_EVENT, CONNECTED_EVENT, DISCONNECTED_EVENT]) { nodes { "
+_TIMELINE_ITEM_TYPES = "[CROSS_REFERENCED_EVENT, CONNECTED_EVENT, DISCONNECTED_EVENT]"
+_TIMELINE_EVENT_FIELDS = (
+    "nodes { __typename createdAt "
     f"... on CrossReferencedEvent {{ source {_LINKED_REFERENCE_FIELDS} target {_LINKED_REFERENCE_FIELDS} }} "
     f"... on ConnectedEvent {{ subject {_LINKED_REFERENCE_FIELDS} }} "
     f"... on DisconnectedEvent {{ subject {_LINKED_REFERENCE_FIELDS} }} "
-    "} }"
+    "}"
 )
+_TIMELINE_LINKS_FIELD = (
+    f"timelineItems(first: 50, itemTypes: {_TIMELINE_ITEM_TYPES}) {{ {_TIMELINE_EVENT_FIELDS} {_PAGE_INFO} }}"
+)
+_TIMELINE_LINKS_PAGE_QUERY = f"""
+query($id: ID!, $after: String) {{
+  {_RATE}
+  node(id: $id) {{
+    ... on Issue {{ timelineItems(first: 50, after: $after, itemTypes: {_TIMELINE_ITEM_TYPES}) {{
+      {_TIMELINE_EVENT_FIELDS} {_PAGE_INFO}
+    }} }}
+    ... on PullRequest {{ timelineItems(first: 50, after: $after, itemTypes: {_TIMELINE_ITEM_TYPES}) {{
+      {_TIMELINE_EVENT_FIELDS} {_PAGE_INFO}
+    }} }}
+  }}
+}}
+"""
 _PR_FIELDS = (
     """
         id number title body url updatedAt headRefName baseRefName
@@ -231,7 +248,7 @@ query($query: String!, $after: String) {{
     pageInfo {{ hasNextPage endCursor }}
     nodes {{
       ... on Issue {{
-        number title body url createdAt updatedAt
+        id number title body url createdAt updatedAt
         repository {{ nameWithOwner viewerPermission }}
         author {{ login }}
         labels(first: 20) {{ nodes {{ name }} }}
@@ -246,9 +263,10 @@ _VIEWER_QUERY = f"query {{ {_RATE} viewer {{ login }} }}"
 # GraphQL requires one leaf type per response name across fragments, and ``IssueState`` and
 # ``PullRequestState`` are different types, so each half answers under its own alias.
 _STATE_FIELDS = (
-    "... on Issue { issueState: state } ... on Issue { body " + _TIMELINE_LINKS_FIELD + " } "
+    "... on Issue { issueState: state } ... on Issue { id body " + _TIMELINE_LINKS_FIELD + " } "
     "... on PullRequest { pullState: state } "
-    "... on PullRequest { body headRefName baseRefName repository { nameWithOwner } headRepository { nameWithOwner } "
+    "... on PullRequest { id body headRefName baseRefName repository { nameWithOwner } "
+    "headRepository { nameWithOwner } "
     "closingIssuesReferences(first: 50) { nodes { number url repository { nameWithOwner } } } "
     + _TIMELINE_LINKS_FIELD
     + " stack { id number entries(first: 100) { nodes { position "
@@ -505,7 +523,9 @@ def _search(client: GitHubClient, document: str, query: str, *, broad: bool = Fa
         search = data.get("search")
         if not isinstance(search, dict) or not isinstance(search.get("nodes"), list):
             raise TypeError("GitHub returned an invalid search")
-        nodes.extend(node for node in search["nodes"] if isinstance(node, dict) and node.get("url"))
+        nodes.extend(
+            _complete_timeline(client, node) for node in search["nodes"] if isinstance(node, dict) and node.get("url")
+        )
         info = search.get("pageInfo") or {}
         if not info.get("hasNextPage"):
             return nodes
@@ -819,6 +839,7 @@ def _state_lookup(
             node = repository.get("issueOrPullRequest") if isinstance(repository, dict) else None
             if not isinstance(node, dict):
                 continue
+            node = _complete_timeline(client, node)
             details[target] = node
             state = node.get("issueState") or node.get("pullState")
             if isinstance(state, str):
@@ -1399,6 +1420,57 @@ def _canonical_identity(value: Any) -> tuple[str, int] | None:
     return None
 
 
+def _complete_timeline(client: GitHubClient, node: dict[str, Any]) -> dict[str, Any]:
+    """The node with every page of its timeline reference, connect and disconnect events."""
+    connection = node.get("timelineItems")
+    if not isinstance(connection, dict):
+        return node
+    page_info = connection.get("pageInfo")
+    if not isinstance(page_info, dict) or page_info.get("hasNextPage") is not True:
+        return node
+    events = connection.get("nodes")
+    if not isinstance(events, list):
+        raise TypeError("GitHub returned invalid timeline items")
+    all_events = list(events)
+    pages = 1
+    while page_info.get("hasNextPage"):
+        if pages >= MAX_PAGES:
+            logging.getLogger(__name__).warning(
+                "GitHub timeline exceeded the complete pagination limit; keeping the first %d pages", pages
+            )
+            break
+        cursor = page_info.get("endCursor")
+        node_id = node.get("id")
+        if not isinstance(node_id, str) or not isinstance(cursor, str):
+            raise TypeError("GitHub returned an invalid timeline cursor")
+        detail = _data(client.post_graphql(_TIMELINE_LINKS_PAGE_QUERY, {"id": node_id, "after": cursor})).get("node")
+        connection = detail.get("timelineItems") if isinstance(detail, dict) else None
+        if not isinstance(connection, dict) or not isinstance(connection.get("nodes"), list):
+            raise TypeError("GitHub returned invalid timeline items")
+        all_events.extend(connection["nodes"])
+        page_info = connection.get("pageInfo")
+        if not isinstance(page_info, dict) or not isinstance(page_info.get("hasNextPage"), bool):
+            raise TypeError("GitHub returned an invalid timeline page")
+        pages += 1
+    return {**node, "timelineItems": {"nodes": all_events}}
+
+
+def _apply_timeline_event(links: set[tuple[str, int]], event: dict[str, Any], repo: str) -> None:
+    kind = event.get("__typename")
+    if kind in {"ConnectedEvent", "DisconnectedEvent"}:
+        identity = _ref_from_node(event.get("subject"), repo)
+        if identity is not None:
+            if kind == "ConnectedEvent":
+                links.add(identity)
+            else:
+                links.discard(identity)
+        return
+    for field in ("source", "target", "subject", "closer", "pullRequest", "issue"):
+        identity = _ref_from_node(event.get(field), repo)
+        if identity is not None:
+            links.add(identity)
+
+
 def _timeline_links(node: dict[str, Any], repo: str) -> set[tuple[str, int]]:
     links: set[tuple[str, int]] = set()
     for key in ("timelineItems", "crossReferences", "linkedPullRequests"):
@@ -1407,12 +1479,8 @@ def _timeline_links(node: dict[str, Any], repo: str) -> set[tuple[str, int]]:
         if not isinstance(events, list):
             continue
         for event in events:
-            if not isinstance(event, dict):
-                continue
-            for field in ("source", "target", "subject", "closer", "pullRequest", "issue"):
-                identity = _ref_from_node(event.get(field), repo)
-                if identity is not None:
-                    links.add(identity)
+            if isinstance(event, dict):
+                _apply_timeline_event(links, event, repo)
     return links
 
 
@@ -2122,14 +2190,79 @@ def _prompt_deliverable(kind: str) -> str:
     return entry[2] if entry is not None else ""
 
 
+def _budgeted_url_list(urls: list[str], keep: int) -> str:
+    """Whole URLs kept for one requirement group, plus the count of the rest."""
+    if keep <= 0:
+        return f"all {len(urls)} items"
+    text = ", ".join(urls[:keep])
+    rest = len(urls) - keep
+    return f"{text} (and {rest} more)" if rest else text
+
+
+def _requirement_fields(entries: list[tuple[list[str], str, str]], keeps: list[int]) -> tuple[str, str]:
+    """The deliverable and boundary text, each URL kept associated with its own requirement."""
+    deliverable = "; ".join(
+        f"For {_budgeted_url_list(member_urls, keep)}: {requirement_deliverable}"
+        for (member_urls, requirement_deliverable, _), keep in zip(entries, keeps, strict=True)
+    )
+    boundary = " ".join(
+        f"For {_budgeted_url_list(member_urls, keep)}: {requirement_boundary}"
+        for (member_urls, _, requirement_boundary), keep in zip(entries, keeps, strict=True)
+    )
+    return deliverable, boundary
+
+
+def _budget_requirement_fields(
+    entries: list[tuple[list[str], str, str]], reads: str, head: str, urls: list[str]
+) -> tuple[str, str]:
+    """Requirement fields whose paired URL lists fit the prompt without clipping instructions."""
+    keeps = [0] * len(entries)
+    deliverable, boundary = _requirement_fields(entries, keeps)
+    limit = PROMPT_BYTES - len(UNTRUSTED) - 1
+    # Reserve the subject's first URL summary, then share the rest between both
+    # requirement association lists until no further whole URL fits.
+    subject_reserve = len(urls[0].encode()) + (len(f" (and {len(urls) - 1} more)".encode()) if len(urls) > 1 else 0)
+    used = len(_draft_prompt(head + ".", reads, deliverable, boundary).encode())
+    while True:
+        progressed = False
+        for position, (member_urls, _, _) in enumerate(entries):
+            if keeps[position] >= len(member_urls):
+                continue
+            old = _budgeted_url_list(member_urls, keeps[position])
+            new = _budgeted_url_list(member_urls, keeps[position] + 1)
+            delta = 2 * (len(new.encode()) - len(old.encode()))
+            if used + delta + subject_reserve <= limit:
+                keeps[position] += 1
+                used += delta
+                progressed = True
+        if not progressed:
+            break
+    return _requirement_fields(entries, keeps)
+
+
+def _stack_head(
+    anchor: dict[str, Any], urls: list[str], *, is_stack: bool, authored_only: bool, review_only: bool
+) -> str:
+    if is_stack and authored_only:
+        return (
+            f"On {anchor['source_url']}, this PR is yours and is one of {len(urls)} stacked PRs, from the base upward: "
+        )
+    if is_stack and review_only:
+        return f"Review the stack of {len(urls)} PRs, from the base upward: "
+    if is_stack:
+        return f"Work on the stack of {len(urls)} PRs, from the base upward: "
+    return f"Work on these {len(urls)} linked items: "
+
+
 def _stack_prompt(
     items: list[dict[str, Any]], order: list[int], anchor_index: int, *, is_stack: bool | None = None
 ) -> str:
     """One draft prompt for the whole group, with every member URL and requirement.
 
     The read, deliverable and boundary cover every member's own requirement, not just the
-    criterion each member was ranked under, and the URL list is the only part shortened on
-    a group too large to name in full.
+    criterion each member was ranked under. The URL lists in the subject and in both
+    requirement associations are shortened on a group too large to name in full, while the
+    instructions and side-effect boundaries are always kept.
     """
     anchor = items[anchor_index]
     urls = [items[index]["source_url"] for index in order]
@@ -2139,6 +2272,7 @@ def _stack_prompt(
     authored_only = bool(kinds) and all(kind in AUTHORED_CRITERIA for kind in kinds)
     review_only = bool(kinds) and all(kind in _REVIEW_KINDS for kind in kinds)
     reads = "; ".join(dict.fromkeys(read for kind in kinds if (read := _prompt_read(kind))))
+    head = _stack_head(anchor, urls, is_stack=is_stack, authored_only=authored_only, review_only=review_only)
     requirements: dict[tuple[str, str], list[str]] = {}
     for index in order:
         _, deliverable, boundary = _member_requirement(_item_kinds(items[index]))
@@ -2146,26 +2280,16 @@ def _stack_prompt(
     if len(requirements) <= 1:
         deliverable, boundary = next(iter(requirements), ("", OWN_PR_BOUNDARY))
     else:
-        deliverable = "; ".join(
-            f"For {', '.join(member_urls)}: {requirement_deliverable}"
-            for (requirement_deliverable, _), member_urls in requirements.items()
-        )
-        boundary = " ".join(
-            f"For {', '.join(member_urls)}: {requirement_boundary}"
-            for (_, requirement_boundary), member_urls in requirements.items()
-        )
-    if is_stack and authored_only:
-        head = (
-            f"On {anchor['source_url']}, this PR is yours and is one of {len(urls)} stacked PRs, from the base upward: "
-        )
-    elif is_stack and review_only:
-        head = f"Review the stack of {len(urls)} PRs, from the base upward: "
-    elif is_stack:
-        head = f"Work on the stack of {len(urls)} PRs, from the base upward: "
-    else:
-        head = f"Work on these {len(urls)} linked items: "
+        entries = [
+            (member_urls, requirement_deliverable, requirement_boundary)
+            for (requirement_deliverable, requirement_boundary), member_urls in requirements.items()
+        ]
+        deliverable, boundary = _budget_requirement_fields(entries, reads, head, urls)
     budget = _stack_subject_budget(reads, deliverable, boundary) - len((head + ".").encode())
-    return _fitted(head + _stack_urls(urls, budget) + ".", reads, deliverable, boundary)
+    url_text = _stack_urls(urls, budget) if budget > 0 else ""
+    if len(url_text.encode()) > budget:
+        url_text = ""
+    return _fitted(head + url_text + ".", reads, deliverable, boundary)
 
 
 def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:

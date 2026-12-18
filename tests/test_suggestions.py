@@ -55,6 +55,7 @@ class FakeClient:
         review_pages=None,
         thread_pages=None,
         context_pages=None,
+        timeline_pages=None,
         states=None,
         stacks=None,
     ):
@@ -67,13 +68,14 @@ class FakeClient:
         self.review_pages = list(review_pages or [])
         self.thread_pages = list(thread_pages or [])
         self.context_pages = list(context_pages or [])
+        self.timeline_pages = list(timeline_pages or [])
         self.stacks = stacks if stacks is not None else []
         self.queries = []
         self.node_ids = []
         self.rest = []
         self.notifications_status = 200
 
-    def post_graphql(self, query, variables):  # noqa: PLR0911 - one branch per query shape
+    def post_graphql(self, query, variables):  # noqa: C901, PLR0911 - one branch per query shape
         if " viewer {" in query:
             self.queries.append("viewer")
             return {"data": {"viewer": {"login": self.login}}}
@@ -84,6 +86,10 @@ class FakeClient:
             self.queries.append("contexts")
             self.node_ids.append(variables["id"])
             return self.context_pages.pop(0)
+        if "timelineItems(first: 50, after" in query:
+            self.queries.append("timeline")
+            self.node_ids.append(variables["id"])
+            return self.timeline_pages.pop(0)
         if "node(id:" in query:
             self.queries.append("reviews")
             return self.review_pages.pop(0)
@@ -1427,6 +1433,101 @@ def test_grouping_queries_select_timeline_cross_references():
     for query in (state_query, suggestions._ISSUE_QUERY, suggestions._PR_FIELDS):
         assert "timelineItems" in query
         assert "CROSS_REFERENCED_EVENT" in query
+        assert "CONNECTED_EVENT" in query
+        assert "DISCONNECTED_EVENT" in query
+        assert "pageInfo" in query
+
+
+def test_a_timeline_link_on_a_later_page_groups_the_items(monkeypatch):
+    issue = _issue(number=7, body="")
+    issue["id"] = "ISSUE_7"
+    issue["timelineItems"] = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}
+    pr = _pr(body="")
+    client = FakeClient({" review-requested:@me": [pr], "assignee:@me": [issue]})
+    client.timeline_pages = [
+        {
+            "data": {
+                "rateLimit": {"cost": 1, "remaining": 4000},
+                "node": {
+                    "timelineItems": {
+                        "nodes": [
+                            {
+                                "__typename": "CrossReferencedEvent",
+                                "source": {
+                                    "number": 42,
+                                    "url": "https://github.com/acme/widgets/pull/42",
+                                    "repository": {"nameWithOwner": "acme/widgets"},
+                                },
+                            }
+                        ],
+                        "pageInfo": PAGE_DONE,
+                    }
+                },
+            }
+        }
+    ]
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested", "assigned_issues"},
+        repos_raw="",
+        orgs_raw="",
+    )
+    assert len(items) == 1
+    assert items[0]["reason"].startswith("Linked 2 items: #42, #7;")
+    assert client.queries.count("timeline") == 1
+    assert client.node_ids == ["ISSUE_7"]
+
+
+def test_a_disconnect_event_removes_its_timeline_link(monkeypatch):
+    target = {
+        "number": 42,
+        "url": "https://github.com/acme/widgets/pull/42",
+        "repository": {"nameWithOwner": "acme/widgets"},
+    }
+    issue = _issue(number=7, body="")
+    issue["timelineItems"] = {
+        "nodes": [
+            {"__typename": "ConnectedEvent", "subject": target},
+            {"__typename": "DisconnectedEvent", "subject": target},
+        ]
+    }
+    pr = _pr(body="")
+    client = FakeClient({" review-requested:@me": [pr], "assignee:@me": [issue]})
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested", "assigned_issues"},
+        repos_raw="",
+        orgs_raw="",
+    )
+    assert len(items) == 2
+
+
+def test_a_later_connect_event_restores_a_timeline_link(monkeypatch):
+    target = {
+        "number": 42,
+        "url": "https://github.com/acme/widgets/pull/42",
+        "repository": {"nameWithOwner": "acme/widgets"},
+    }
+    issue = _issue(number=7, body="")
+    issue["timelineItems"] = {
+        "nodes": [
+            {"__typename": "DisconnectedEvent", "subject": target},
+            {"__typename": "ConnectedEvent", "subject": target},
+        ]
+    }
+    pr = _pr(body="")
+    client = FakeClient({" review-requested:@me": [pr], "assignee:@me": [issue]})
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested", "assigned_issues"},
+        repos_raw="",
+        orgs_raw="",
+    )
+    assert len(items) == 1
+    assert items[0]["reason"].startswith("Linked 2 items: #42, #7;")
 
 
 def test_a_missing_middle_stack_member_does_not_split_the_card(monkeypatch):
@@ -1781,6 +1882,44 @@ def test_a_stack_too_large_to_name_in_full_keeps_its_boundary():
     )
     assert len(prompt.encode()) <= suggestions.PROMPT_BYTES
     assert suggestions.REVIEW_BOUNDARY in prompt
+    assert "(and " in prompt
+    assert "more)" in prompt
+
+
+def test_a_group_prompt_budgets_both_url_association_lists_within_the_limit():
+    repo = "acme/" + "r" * 95
+    items = [
+        {
+            "source_url": f"https://github.com/{repo}/issues/{number}",
+            suggestions.STACK_KEY: {
+                "repo": repo,
+                "number": number,
+                "kind": "issue",
+                "kinds": ["assigned_issues"],
+            },
+        }
+        for number in range(1, 251)
+    ] + [
+        {
+            "source_url": f"https://github.com/{repo}/issues/{number}",
+            suggestions.STACK_KEY: {
+                "repo": repo,
+                "number": number,
+                "kind": "issue",
+                "kinds": ["new_issues"],
+            },
+        }
+        for number in range(251, 501)
+    ]
+    prompt = suggestions._stack_prompt(items, list(range(len(items))), 0, is_stack=False)
+    full = f"{suggestions.UNTRUSTED} {prompt}"
+    assert len(full.encode()) <= suggestions.PROMPT_BYTES
+    assert suggestions.CONVENTIONS in prompt
+    for criterion in ("assigned_issues", "new_issues"):
+        assert suggestions._PROMPTS[criterion][2] in prompt
+        assert suggestions._PROMPTS[criterion][3] in prompt
+    assert f"For https://github.com/{repo}/issues/1" in prompt
+    assert f"For https://github.com/{repo}/issues/251" in prompt
     assert "(and " in prompt
     assert "more)" in prompt
 
