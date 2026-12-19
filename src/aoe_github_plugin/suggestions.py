@@ -1534,10 +1534,9 @@ def _stack_prompt(items: list[dict[str, Any]], order: list[int], anchor_index: i
 def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """One item per stack, at the stack's best-ranked position; every other item unchanged.
 
-    The card is the best-ranked member in every displayed field (source_url, source_ref, title,
-    criterion, variables, prompt), so a session started from it binds to the PR it shows. Only its
-    id differs: it hashes the stack's lowest-numbered PR URL, so recency swaps do not re-key the
-    card. The id still changes if the lowest member merges or closes, or a lower-numbered PR joins.
+    The card is the best-ranked member in every field, id included (source_url, source_ref, title,
+    criterion, variables, prompt), so a session started from it binds to the PR its id names. A
+    ranking swap inside a stack, or the best member leaving, therefore re-keys the card once.
     An id hashes the canonical URL (plus the criterion for ``review_requested`` and ``re_review``),
     so the first refresh after the change from criterion-based ids re-keys every existing
     suggestion once. It runs after revalidation, so the members it merges are the ones GitHub
@@ -1550,10 +1549,6 @@ def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     stacked_indices_to_replacement: dict[int, dict[str, Any]] = {}
     for indices in groups:
         stacked_indices.update(indices)
-        # Anchor on the stack's lowest-numbered PR: membership changes (a member joining
-        # or leaving) or recency swaps must not change the card's ID. Its canonical URL
-        # is therefore stable even when members exchange `updatedAt` order.
-        anchor_index = min(indices, key=lambda i: (_state_target(items[i]) or ("", 0))[1])
         # ``items`` is already rank-sorted, so the earliest index in the group is the
         # best-ranked member.
         best_index = min(indices)
@@ -1561,7 +1556,6 @@ def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         prompt = _stack_prompt(items, order, best_index)
         merged_item = {
             **items[best_index],
-            "id": _item_id(items[best_index]["criterion"], items[anchor_index]["source_url"]),
             "reason": _stack_reason(items, order, items[best_index]),
             "draft": {
                 **items[best_index]["draft"],
