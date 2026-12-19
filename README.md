@@ -101,8 +101,9 @@ branch of the same name is not it; the upper PR may come from a fork, because
 its base names a branch the repository really has. Issues and PRs that reference
 each other also join one card: a PR's closing issue links, a body or comment
 reference (`#12` or `owner/repo#12`), and timeline cross-references are the
-edges, and only between items that are themselves suggestions (two unrelated
-items that cite the same third reference stay separate). Grouping crosses the
+edges, and only between items that are themselves suggestions: two items that
+merely cite the same third reference stay separate, but two PRs that both close
+the same issue share one card. Grouping crosses the
 own-PR and review sides, so one card's prompt keeps the boundary for every member
 it covers. The card is one displayed member, the best-ranked one, in every
 displayed field (position, criterion, variables, `source_url`, `source_ref`), so
