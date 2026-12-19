@@ -524,7 +524,11 @@ def _search(client: GitHubClient, document: str, query: str, *, broad: bool = Fa
         if not isinstance(search, dict) or not isinstance(search.get("nodes"), list):
             raise TypeError("GitHub returned an invalid search")
         nodes.extend(
-            _complete_timeline(client, node) for node in search["nodes"] if isinstance(node, dict) and node.get("url")
+            completed
+            for node in search["nodes"]
+            if isinstance(node, dict) and node.get("url")
+            for completed in [_complete_timeline(client, node)]
+            if completed is not None
         )
         info = search.get("pageInfo") or {}
         if not info.get("hasNextPage"):
@@ -840,6 +844,8 @@ def _state_lookup(
             if not isinstance(node, dict):
                 continue
             node = _complete_timeline(client, node)
+            if node is None:
+                continue
             details[target] = node
             state = node.get("issueState") or node.get("pullState")
             if isinstance(state, str):
@@ -1420,8 +1426,13 @@ def _canonical_identity(value: Any) -> tuple[str, int] | None:
     return None
 
 
-def _complete_timeline(client: GitHubClient, node: dict[str, Any]) -> dict[str, Any]:
-    """The node with every page of its timeline reference, connect and disconnect events."""
+def _complete_timeline(client: GitHubClient, node: dict[str, Any]) -> dict[str, Any] | None:
+    """The node with every page of its timeline reference, connect and disconnect events.
+
+    Returns ``None`` when a continuation page is unavailable (the target was deleted or
+    became unreadable between pages), so the caller drops the item instead of failing
+    the whole refresh over one item's incomplete relationship read.
+    """
     connection = node.get("timelineItems")
     if not isinstance(connection, dict):
         return node
@@ -1446,11 +1457,17 @@ def _complete_timeline(client: GitHubClient, node: dict[str, Any]) -> dict[str, 
         detail = _data(client.post_graphql(_TIMELINE_LINKS_PAGE_QUERY, {"id": node_id, "after": cursor})).get("node")
         connection = detail.get("timelineItems") if isinstance(detail, dict) else None
         if not isinstance(connection, dict) or not isinstance(connection.get("nodes"), list):
-            raise TypeError("GitHub returned invalid timeline items")
+            logging.getLogger(__name__).warning(
+                "GitHub timeline continuation unavailable for node %s; dropping the item", node_id
+            )
+            return None
         all_events.extend(connection["nodes"])
         page_info = connection.get("pageInfo")
         if not isinstance(page_info, dict) or not isinstance(page_info.get("hasNextPage"), bool):
-            raise TypeError("GitHub returned an invalid timeline page")
+            logging.getLogger(__name__).warning(
+                "GitHub timeline continuation page invalid for node %s; dropping the item", node_id
+            )
+            return None
         pages += 1
     return {**node, "timelineItems": {"nodes": all_events}}
 
@@ -1809,10 +1826,30 @@ def _union_stack_members(
                 union(index, identities[member])
 
 
+def _closing_links(item: dict[str, Any]) -> set[tuple[str, int]]:
+    """The closing-issue identities an item names, as canonical identities."""
+    links: set[tuple[str, int]] = set()
+    sources = _item_info(item).get("link_sources")
+    if isinstance(sources, dict):
+        for raw in sources.get("closing") or []:
+            identity = _canonical_identity(raw)
+            if identity is not None:
+                links.add(identity)
+    return links
+
+
 def _union_references(
     items: list[dict[str, Any]], identities: dict[tuple[str, int], int], union: Callable[[int, int], None]
 ) -> None:
-    owners: dict[tuple[str, int], int] = {}
+    """Union items that share a reference that resolves to a known candidate.
+
+    Only references whose canonical identity is present in ``identities`` cause a union
+    with the item that reference names; two items that close the same issue share that
+    closing link even when the issue itself is not a candidate. References that are not
+    members of the candidate set are ignored, preventing an external epic or tracking
+    issue from fusing unrelated items.
+    """
+    closing_owner: dict[tuple[str, int], int] = {}
     for index, item in enumerate(items):
         for raw_ref in _item_info(item).get("links") or []:
             ref = _canonical_identity(raw_ref)
@@ -1821,10 +1858,11 @@ def _union_references(
             target = identities.get(ref)
             if target is not None and target != index:
                 union(index, target)
-            if ref in owners:
-                union(index, owners[ref])
+        for closing in _closing_links(item):
+            if closing in closing_owner:
+                union(index, closing_owner[closing])
             else:
-                owners[ref] = index
+                closing_owner[closing] = index
 
 
 def _stack_roots(items: list[dict[str, Any]]) -> list[int]:
@@ -2043,36 +2081,49 @@ def _attach_native_stack(client: GitHubClient, info: dict[str, Any], repo: str) 
 
 
 def _include_native_stack_members(kept: list[dict[str, Any]], candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Add ranked candidates that a kept item's native stack lists as members."""
+    """Add ranked candidates that a kept item's native stack lists as members.
+
+    After the first pass that restores members from kept items' native stacks,
+    repeatedly admit any cut candidate whose ``links`` reference an already
+    admitted identity.  This allows a chain of linked cut candidates to be
+    restored as long as they connect to the stack.
+    """
     kept_ids = {id(item) for item in kept}
-    sources: dict[tuple[str, int], dict[str, Any]] = {}
+    admitted: dict[tuple[str, int], dict[str, Any]] = {}
     for item in kept:
-        source_info = _item_info(item)
-        for raw in source_info.get("stack_members") or []:
+        info = _item_info(item)
+        for raw in info.get("stack_members") or []:
             member = _canonical_identity(raw)
             if member is not None:
-                sources.setdefault(member, source_info)
-    included: list[dict[str, Any]] = []
-    for item in candidates:
-        if id(item) in kept_ids:
-            included.append(item)
-            continue
-        identity = _item_identity(item)
-        source = sources.get(identity) if identity is not None else None
-        candidate_info = item.get(STACK_KEY)
-        if source is None or identity is None or not isinstance(candidate_info, dict):
-            continue
-        members = [
-            member for member in map(_canonical_identity, source.get("stack_members") or []) if member is not None
-        ]
-        order = [member for member in map(_canonical_identity, source.get("stack_order") or []) if member is not None]
-        candidate_info["stack_key"] = source.get("stack_key")
-        candidate_info["stack_members"] = members
-        candidate_info["stack_order"] = order
-        if identity in order:
-            candidate_info["position"] = order.index(identity) + 1
-        included.append(item)
-    return included
+                admitted[member] = info
+
+    admitted_ids = set(kept_ids)
+    remaining = list(candidates)
+    changed = True
+    while changed:
+        changed = False
+        next_remaining: list[dict[str, Any]] = []
+        for item in remaining:
+            if id(item) in admitted_ids:
+                continue
+            identity = _item_identity(item)
+            candidate_info = item.get(STACK_KEY)
+            if identity is None:
+                next_remaining.append(item)
+                continue
+            if not isinstance(candidate_info, dict):
+                next_remaining.append(item)
+                continue
+            links = {link for link in map(_canonical_identity, candidate_info.get("links") or []) if link}
+            if identity in admitted or links & admitted.keys():
+                admitted_ids.add(id(item))
+                admitted[identity] = candidate_info
+                changed = True
+            else:
+                next_remaining.append(item)
+        remaining = next_remaining
+
+    return [item for item in candidates if id(item) in admitted_ids]
 
 
 def _stack_reason(items: list[dict[str, Any]], order: list[int], anchor: dict[str, Any]) -> str:

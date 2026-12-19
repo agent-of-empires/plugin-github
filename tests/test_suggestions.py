@@ -1401,6 +1401,22 @@ def test_a_pr_body_reference_to_an_issue_groups_without_closing_field(monkeypatc
     assert "issues/7" in items[0]["draft"]["prompt"]
 
 
+def test_an_unrelated_pair_citing_one_epic_stays_separate(monkeypatch):
+    first = _pr(number=42, url="https://github.com/acme/widgets/pull/42", body="Fixes #100")
+    second = _pr(number=43, url="https://github.com/acme/widgets/pull/43", body="See #100")
+    client = FakeClient({" review-requested:@me": [first, second]})
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested"},
+        repos_raw="",
+        orgs_raw="",
+    )
+    # Two unrelated items both citing epic #100 (not a candidate) must stay separate.
+    assert len(items) == 2
+    assert {item["source_ref"] for item in items} == {"acme/widgets#42", "acme/widgets#43"}
+
+
 def test_a_timeline_cross_reference_groups_without_body_or_closing_fields(monkeypatch):
     issue = _issue(body="")
     issue["timelineItems"] = {
@@ -1475,6 +1491,30 @@ def test_a_timeline_link_on_a_later_page_groups_the_items(monkeypatch):
     )
     assert len(items) == 1
     assert items[0]["reason"].startswith("Linked 2 items: #42, #7;")
+    assert client.queries.count("timeline") == 1
+    assert client.node_ids == ["ISSUE_7"]
+
+
+def test_a_timeline_continuation_that_returns_null_drops_the_item(monkeypatch):
+    """When a timeline continuation page returns a null node, the item is dropped
+    instead of aborting the whole refresh."""
+    issue = _issue(number=7, body="")
+    issue["id"] = "ISSUE_7"
+    issue["timelineItems"] = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}
+    pr = _pr(body="")
+    client = FakeClient({" review-requested:@me": [pr], "assignee:@me": [issue]})
+    # The first (and only) timeline continuation page returns no node (deleted target).
+    client.timeline_pages = [{"data": {"rateLimit": {"cost": 1, "remaining": 4000}, "node": None}}]
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested", "assigned_issues"},
+        repos_raw="",
+        orgs_raw="",
+    )
+    # The issue is dropped; only the PR remains.
+    assert len(items) == 1
+    assert items[0]["source_ref"] == "acme/widgets#42"
     assert client.queries.count("timeline") == 1
     assert client.node_ids == ["ISSUE_7"]
 
