@@ -105,7 +105,7 @@ edges, and only between items that are themselves suggestions in the same
 repository (a cross-repository reference never merges, since a session works in
 one checkout): two items that merely cite the same third reference stay separate,
 but two PRs that both close the same issue share one card. A group of more than 6
-items held together by references is not merged, so a tracking issue that many
+units (a whole stack counts as one unit) held together by references is not merged, so a tracking issue that many
 items cite leaves them as separate cards; a stack inside it stays one card, and a
 stack has no size cap. Two PRs closing one issue share a card only inside one
 repository. Grouping crosses the
