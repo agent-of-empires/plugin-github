@@ -843,8 +843,8 @@ def _item_id(criterion: str, url: str) -> str:
     """Hash of the canonical URL, so one source keeps one id as it moves between criteria.
 
     ``review_requested`` and ``re_review`` hash their criterion in as well: a re-review is new
-    work on a PR the viewer already reviewed, so it must not reuse the id the host's once-only
-    auto-start ledger saw for the review request.
+    work on a PR the viewer already reviewed, so its first occurrence must not reuse the id the
+    host's once-only auto-start ledger saw for the review request.
     """
     key = f"{criterion}:{url}" if criterion in {"review_requested", "re_review"} else url
     return hashlib.sha256(key.encode()).hexdigest()[:24]
@@ -1539,8 +1539,8 @@ def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     its id names. Its reason and draft prompt name every PR in the stack. A ranking swap inside a
     stack, or the best member leaving, therefore re-keys the card once. An id hashes the canonical
     URL (plus the criterion for ``review_requested`` and ``re_review``), so the first refresh
-    after the change from criterion-based ids re-keys every existing suggestion once. It runs
-    after revalidation, so the members it merges are the ones GitHub still reports as open.
+    after the change from criterion-based ids re-keys every existing suggestion except those two
+    kinds once. It runs after revalidation, so the members it merges are the ones GitHub still reports as open.
     """
     groups = _stack_groups(items)
     if not groups:

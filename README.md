@@ -104,7 +104,7 @@ ranking swap inside the stack (or the best-ranked PR merging) therefore re-keys 
 card once. A suggestion's `id` hashes its canonical URL, so one PR keeps one id as
 its criterion changes, except that `review_requested` and `re_review` also hash their
 criterion so a re-review still auto-starts. Upgrading from the older criterion-based ids re-keys every existing
-suggestion once: the host keys its once-only auto-start ledger, dismissals and
+suggestion except `review_requested` and `re_review` (whose ids do not change) once: the host keys its once-only auto-start ledger, dismissals and
 session links by `id`, so the backlog counts as new a single time (no `previous_ids`
 until the host supports them);
 its `reason` lists the stack's PRs from the base branch upward and its draft
