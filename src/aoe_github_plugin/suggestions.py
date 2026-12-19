@@ -1545,8 +1545,8 @@ def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     groups = _stack_groups(items)
     if not groups:
         return items
-    merged_items: list[dict[str, Any]] = []
     merged_index: set[int] = set()
+    merged_index_to_replacement: dict[int, dict[str, Any]] = {}
     for indices in groups:
         merged_index.update(indices)
         # Anchor on the stack's lowest-numbered PR: membership changes (a member joining
@@ -1569,10 +1569,18 @@ def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "prompt": f"{UNTRUSTED} {clamp(prompt, PROMPT_BYTES - len(UNTRUSTED) - 1)}",
             },
         }
-        merged_items.append(merged_item)
+        merged_index_to_replacement[best_index] = merged_item
     # Items outside any stack pass through unchanged.
-    merged_items.extend(item for index, item in enumerate(items) if index not in merged_index)
-    return merged_items
+    # Emit items in original order: if this index is a merged card's best_index,
+    # emit the merged replacement there; otherwise emit the original item if it's not
+    # part of any stack (i.e., not in merged_index).
+    merged: list[dict[str, Any]] = []
+    for index, item in enumerate(items):
+        if index in merged_index_to_replacement:
+            merged.append(merged_index_to_replacement[index])
+        elif index not in merged_index:
+            merged.append(item)
+    return merged
 
 
 def _rank(  # noqa: PLR0913 - keyword-only scope plumbing

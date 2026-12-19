@@ -1472,6 +1472,32 @@ def test_stack_anchor_uses_lowest_number_not_best_rank(monkeypatch):
     assert len(items) == 1
     assert items[0]["id"] == hashlib.sha256(b"https://github.com/acme/widgets/pull/42").hexdigest()[:24]
 
+    # Regression: same two PRs swap `updatedAt` order but the card keeps its identity
+    # because it hashes the lowest-numbered member's URL, not the best-ranked one.
+    def pair(newer_number):
+        return [
+            _pr(number=42, url="https://github.com/acme/widgets/pull/42", headRefName="part-1"),
+            _pr(
+                number=43,
+                url="https://github.com/acme/widgets/pull/43",
+                headRefName="part-2",
+                baseRefName="part-1",
+                updatedAt="2026-10-22T10:00:00Z" if newer_number == 43 else "2026-10-20T10:00:00Z",
+            ),
+        ]
+
+    ids = []
+    for members in (pair(43), pair(42)):
+        client = FakeClient({" review-requested:@me": members})
+        items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+        assert len(items) == 1
+        ids.append(items[0]["id"])
+    expected = hashlib.sha256(b"https://github.com/acme/widgets/pull/42").hexdigest()[:24]
+    assert ids[0] == ids[1] == expected
+
+
+
+
 
 def test_an_item_whose_state_cannot_be_read_is_dropped(monkeypatch):
     client = FakeClient({"review-requested:@me": [_pr()]}, states={"acme/widgets#42": None})
