@@ -2461,6 +2461,8 @@ def _resolve_numbered(
         for key in group.links:
             last = _last_numbered_pulls((group.scope, *key[1:]), flags=flags)
             linked[key] = _pulls_result(last, fresh=False, stale=True)
+            if not last and isinstance(identity.opened, AccountTokenError):
+                linked[key] |= _error_entry(identity.opened)
         return
     # A checkout named after its PR (``pr-<n>``) has no branch the branch-keyed
     # lookups can match; resolve its number here, while this identity's client is
@@ -2648,6 +2650,9 @@ def _merge_suggested_pull(
     result = fetched.get(key) or {}
     pulls = _display_pulls(result.get("pulls") or [], settings)
     if not pulls:
+        if (result.get("error") or {}).get("kind") == AccountTokenError.kind:
+            for row in covering:
+                row.entry["error"] = row.entry.get("error") or result["error"]
         return True
     linked_by_url = {pull.get("url"): pull for pull in pulls if pull.get("url")}
     linked_stale = bool(result.get("_stale"))

@@ -5702,3 +5702,12 @@ def test_numbered_lookups_of_a_signed_out_mapped_owner_make_no_request(tmp_path,
     repo = session["repos"][0]
     assert [pull["number"] for pull in repo["pulls"]] == numbers
     assert (repo["error"] or {}).get("kind") == error_kind
+
+
+def test_a_detached_link_of_a_signed_out_mapped_owner_with_nothing_cached_says_why(tmp_path):
+    sessions = _numbered_accounts_session(tmp_path, "link")
+    _git(tmp_path / "ws" / "r", "checkout", "-q", "--detach")
+    snap = refresh.build_snapshot(sessions, env=_AccountsEnv(), transport=_identity_transport([]), settings=_WORK_ONLY)
+    repo = snap["sessions"][0]["repos"][0]
+    assert repo["pulls"] == []
+    assert (repo["error"] or {}).get("kind") == "account_token"
