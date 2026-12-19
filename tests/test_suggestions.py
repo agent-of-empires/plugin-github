@@ -1652,6 +1652,32 @@ def test_a_long_stack_and_its_issue_still_merge_above_the_size_cap(monkeypatch):
     assert len(items) == 1
 
 
+def test_a_mixed_native_and_branch_stack_orders_by_branch_depth(monkeypatch):
+    def pr(number, head, base, stack):
+        return _pr(
+            number=number,
+            url=f"https://github.com/acme/widgets/pull/{number}",
+            headRefName=head,
+            baseRefName=base,
+            stack=stack,
+        )
+
+    native = {
+        "id": "S1",
+        "entries": {
+            "nodes": [
+                {"position": 1, "pullRequest": {"number": 2, "url": "https://github.com/acme/widgets/pull/2"}},
+                {"position": 2, "pullRequest": {"number": 3, "url": "https://github.com/acme/widgets/pull/3"}},
+            ]
+        },
+    }
+    prs = [pr(1, "part-1", "main", None), pr(2, "part-2", "part-1", native), pr(3, "part-3", "part-2", native)]
+    client = FakeClient({" review-requested:@me": prs})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1
+    assert "#1 -> #2 -> #3" in items[0]["reason"]
+
+
 def test_a_closed_mention_holds_no_slot_before_the_cut(monkeypatch):
     client = FakeClient(
         {"assignee:@me": [_issue(number=7)]},

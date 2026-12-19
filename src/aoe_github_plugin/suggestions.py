@@ -2041,14 +2041,11 @@ def _stack_order(items: list[dict[str, Any]], indices: list[int]) -> list[int]:
         for index in indices
         if isinstance(_item_info(items[index]).get("position"), int)
     }
-    if positions:
-        positioned = sorted(
-            (index for index in indices if index in positions), key=lambda index: (positions[index], index)
-        )
-        rest = sorted(
-            (index for index in indices if index not in positions), key=lambda index: (depth(index, frozenset()), index)
-        )
-        return positioned + rest
+    # Native positions only order PRs inside one stack that covers every member; a mixed or
+    # multi-stack group falls back to branch depth, where the positions of two stacks interleave.
+    stack_keys = {_item_info(items[index]).get("stack_key") for index in indices}
+    if len(positions) == len(indices) and len(stack_keys) == 1 and None not in stack_keys:
+        return sorted(indices, key=lambda index: (positions[index], index))
     return sorted(indices, key=lambda index: (depth(index, frozenset()), index))
 
 

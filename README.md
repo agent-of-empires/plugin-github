@@ -94,9 +94,9 @@ per group instead of one per source. A stack is a run of suggested PRs in one
 repository where one PR's base branch is another's head branch in that same
 repository, or PRs that share a GitHub native stack. Native stack membership
 keeps one card together when an intermediate PR is missing from the suggestion
-items; the stack fields on the PR search cover it, and a small REST stack lookup
-fills it in for mentioned PRs or older result shapes (cached, and skipped on
-failure). A lower PR's head branch must be the repository's own, since a fork's
+items; the stack fields on the PR search and on the state read cover it, and a
+small REST stack lookup (cached, and skipped on failure) is only the fallback for
+a stack the GraphQL read returned without entries. A lower PR's head branch must be the repository's own, since a fork's
 branch of the same name is not it; the upper PR may come from a fork, because
 its base names a branch the repository really has. Issues and PRs that reference
 each other also join one card: a PR's closing issue links, a body or comment
