@@ -795,7 +795,11 @@ def test_mentions_come_from_unread_mention_notifications_with_comment_preview():
 
 
 def test_a_mentioned_draft_pull_request_is_dropped_on_revalidation(monkeypatch):
-    client = FakeClient(notifications=[_notification()], states={"acme/widgets#42": "DRAFT"})
+    client = FakeClient(
+        notifications=[_notification()],
+        comments={"https://api.github.com/repos/acme/widgets/issues/comments/9": {"body": "hi", "html_url": "u"}},
+        states={"acme/widgets#42": "DRAFT"},
+    )
     assert _fetch_items(monkeypatch, client, enabled={"mentioned"}, repos_raw="", orgs_raw="") == []
 
 
