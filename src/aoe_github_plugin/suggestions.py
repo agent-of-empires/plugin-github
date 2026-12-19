@@ -149,9 +149,9 @@ CRITERIA: tuple[str, ...] = (
 # Repository permissions that make an incoming issue the viewer's to triage. ADMIN covers a repository
 # they own (including their own account), MAINTAIN one they help run.
 NEW_ISSUE_PERMISSIONS = frozenset({"ADMIN", "MAINTAIN"})
-# Criteria served by the single ``author:@me`` PR search, in reason order.
-# A linked group larger than this publishes as separate cards.
+# A group linked by references that is larger than this publishes as separate cards (a stack is exempt).
 MAX_GROUP_SIZE = 6
+# Criteria served by the single ``author:@me`` PR search, in reason order.
 AUTHORED_CRITERIA: tuple[str, ...] = ("changes_requested", "review_thread_reply", "merge_conflict", "ci_failed")
 
 _RATE = "rateLimit { cost remaining resetAt }"
@@ -1921,7 +1921,7 @@ def _union_references(
     members of the candidate set are ignored, preventing an external epic or tracking
     issue from fusing unrelated items.
     """
-    closing_owner: dict[tuple[str, int], int] = {}
+    closing_owner: dict[tuple[str, tuple[str, int]], int] = {}
     for index, item in enumerate(items):
         for raw_ref in _item_info(item).get("links") or []:
             ref = _canonical_identity(raw_ref)
@@ -1932,14 +1932,16 @@ def _union_references(
             if target is not None and target != index and ref[0] == _item_repo(item):
                 union(index, target)
         for closing in _closing_links(item):
-            if closing in closing_owner:
-                union(index, closing_owner[closing])
+            # Keyed by the item's repository too: two repositories' PRs never share a card.
+            key = (_item_repo(item), closing)
+            if key in closing_owner:
+                union(index, closing_owner[key])
             else:
-                closing_owner[closing] = index
+                closing_owner[key] = index
 
 
-def _stack_roots(items: list[dict[str, Any]]) -> list[int]:
-    """Union-find over branch lineage, native stacks and issue/PR references."""
+def _stack_roots(items: list[dict[str, Any]], *, references: bool = True) -> list[int]:
+    """Union-find over branch lineage, native stacks and (unless ``references`` is off) issue/PR references."""
     parent = list(range(len(items)))
 
     def find(index: int) -> int:
@@ -1960,7 +1962,8 @@ def _stack_roots(items: list[dict[str, Any]]) -> list[int]:
             identities[identity] = index
     _union_branch_links([_stack_link(item) for item in items], union)
     _union_stack_members(items, identities, union)
-    _union_references(items, identities, union)
+    if references:
+        _union_references(items, identities, union)
     return [find(index) for index in range(len(items))]
 
 
@@ -1972,12 +1975,28 @@ def _stack_groups(items: list[dict[str, Any]]) -> list[list[int]]:
     timeline cross-references). Missing intermediate stack members do not split a stack,
     and a mention or an issue joins the PRs it belongs with.
     """
-    roots = _stack_roots(items)
+    full = _group_by_root(_stack_roots(items))
+    groups: list[list[int]] = []
+    structural: list[int] | None = None
+    for indices in full:
+        if len(indices) <= MAX_GROUP_SIZE:
+            groups.append(indices)
+            continue
+        # A group above the cap is too broad to be one task (a tracking issue many items cite):
+        # its references are dropped, but a stack inside it stays one card, however long.
+        structural = structural or _stack_roots(items, references=False)
+        by_root: dict[int, list[int]] = {}
+        for index in indices:
+            by_root.setdefault(structural[index], []).append(index)
+        groups.extend(by_root.values())
+    return [group for group in groups if len(group) > 1]
+
+
+def _group_by_root(roots: list[int]) -> list[list[int]]:
     grouped: dict[int, list[int]] = {}
     for index, root in enumerate(roots):
         grouped.setdefault(root, []).append(index)
-    # A group above the cap is too broad to be one task (a tracking issue many items cite).
-    return [indices for indices in grouped.values() if 1 < len(indices) <= MAX_GROUP_SIZE]
+    return list(grouped.values())
 
 
 def _stack_order(items: list[dict[str, Any]], indices: list[int]) -> list[int]:

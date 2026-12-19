@@ -1592,6 +1592,47 @@ def test_a_group_above_the_size_cap_stays_separate_cards(monkeypatch):
     assert len(items) == suggestions.MAX_GROUP_SIZE + 1
 
 
+def test_a_long_stack_stays_one_card_above_the_size_cap(monkeypatch):
+    count = suggestions.MAX_GROUP_SIZE + 2
+    prs = [
+        _pr(
+            number=42 + index,
+            url=f"https://github.com/acme/widgets/pull/{42 + index}",
+            headRefName=f"part-{index}",
+            baseRefName="main" if index == 0 else f"part-{index - 1}",
+        )
+        for index in range(count)
+    ]
+    client = FakeClient({" review-requested:@me": prs})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1
+
+
+def test_a_stack_inside_an_over_cap_reference_group_stays_one_card(monkeypatch):
+    bottom = _pr(number=42, url="https://github.com/acme/widgets/pull/42", headRefName="part-1", body="")
+    top = _pr(
+        number=43, url="https://github.com/acme/widgets/pull/43", headRefName="part-2", baseRefName="part-1", body=""
+    )
+    citing = [
+        _pr(number=50 + index, url=f"https://github.com/acme/widgets/pull/{50 + index}", body="Part of #42")
+        for index in range(suggestions.MAX_GROUP_SIZE)
+    ]
+    client = FakeClient({" review-requested:@me": [bottom, top, *citing]})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1 + suggestions.MAX_GROUP_SIZE
+
+
+def test_two_prs_in_different_repositories_closing_one_issue_stay_separate(monkeypatch):
+    closing = {"nodes": [{"number": 1, "url": "https://github.com/acme/tracker/issues/1"}]}
+    api = _pr(number=5, url="https://github.com/acme/api/pull/5", repository={"nameWithOwner": "acme/api"})
+    api["closingIssuesReferences"] = closing
+    web = _pr(number=9, url="https://github.com/acme/web/pull/9", repository={"nameWithOwner": "acme/web"})
+    web["closingIssuesReferences"] = closing
+    client = FakeClient({" review-requested:@me": [api, web]})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 2
+
+
 def test_a_closed_mention_holds_no_slot_before_the_cut(monkeypatch):
     client = FakeClient(
         {"assignee:@me": [_issue(number=7)]},
