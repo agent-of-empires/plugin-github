@@ -307,3 +307,23 @@ def test_system_environment_user_timeout_degrades(monkeypatch):
     ok, _, err = SystemEnvironment().gh_auth_token("github.com", user="octocat")
     assert ok is False
     assert "timed out" in err
+
+
+@pytest.mark.parametrize("kind", ["dotcom", "ghes"])
+@pytest.mark.parametrize(
+    "error",
+    [errors.UnauthorizedError, errors.RateLimitedError, errors.GhNotAuthenticatedError],
+)
+def test_mapped_account_hints_do_not_advise_env_tokens(kind, error):
+    base = GitHubHost.dotcom() if kind == "dotcom" else GitHubHost.enterprise("gh.corp")
+    message = str(error(base.for_account("alice")))
+    assert "GH_TOKEN" not in message
+    assert "GH_ENTERPRISE_TOKEN" not in message
+    assert f"gh auth login --hostname {base.name}" in message
+    assert "#" not in message.split("gh auth login")[1].split("\n", maxsplit=1)[0]
+
+
+def test_mapped_account_scope_hint_names_account():
+    message = str(errors.InsufficientScopeError("repo", GitHubHost.dotcom().for_account("alice")))
+    assert "GH_TOKEN" not in message
+    assert "gh auth login --hostname github.com --scopes repo (sign in as alice)" in message

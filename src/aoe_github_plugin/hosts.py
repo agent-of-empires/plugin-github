@@ -62,11 +62,21 @@ class GitHubHost:
         return self if login is None else self.for_account(login)
 
     @property
+    def account(self) -> str | None:
+        return self.name.partition("#")[2] or None
+
+    @property
     def login_hint(self) -> str:
+        bare = scope_host(self.name)
+        if self.account:
+            return f"gh auth login --hostname {bare}"
         return "gh auth login" if self.kind == "dotcom" else f"gh auth login --hostname {self.name}"
 
     @property
     def token_hint(self) -> str:
+        """Empty for a mapped account: its token comes from `gh` only, env tokens are ignored."""
+        if self.account:
+            return ""
         if self.kind == "dotcom":
             return "export GH_TOKEN=<token> (overrides GITHUB_TOKEN)"
         return f"export GH_HOST={self.name} GH_ENTERPRISE_TOKEN=<token> (or GITHUB_ENTERPRISE_TOKEN)"

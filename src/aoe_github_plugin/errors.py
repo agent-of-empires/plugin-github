@@ -12,6 +12,14 @@ from aoe_github_plugin.hosts import GitHubHost
 from aoe_github_plugin.hosts import scope_label
 
 
+def _or_token(host: GitHubHost) -> str:
+    return f"\nOr set a token directly: {host.token_hint}." if host.token_hint else ""
+
+
+def _as_account(host: GitHubHost) -> str:
+    return f" (sign in as {host.account})" if host.account else ""
+
+
 class GitHubError(Exception):
     """Base for every GitHub client / auth failure."""
 
@@ -32,8 +40,7 @@ class NoTokenNoGhError(GitHubAuthError):
         super().__init__(
             "No GitHub token found and the GitHub CLI is not installed.\n"
             "Install the GitHub CLI (macOS: brew install gh).\n"
-            f"Sign in with: {self.host.login_hint}\n"
-            f"Or set a token directly: {self.host.token_hint}."
+            f"Sign in with: {self.host.login_hint}" + _or_token(self.host)
         )
 
 
@@ -44,8 +51,7 @@ class GhNotAuthenticatedError(GitHubAuthError):
         self.host = host or GitHubHost.dotcom()
         super().__init__(
             "The GitHub CLI is installed but not authenticated.\n"
-            f"Sign in with: {self.host.login_hint}\n"
-            f"Or set a token directly: {self.host.token_hint}."
+            f"Sign in with: {self.host.login_hint}" + _or_token(self.host)
         )
 
 
@@ -55,9 +61,7 @@ class GhReturnedEmptyTokenError(GitHubAuthError):
     def __init__(self, host: GitHubHost | None = None) -> None:
         self.host = host or GitHubHost.dotcom()
         super().__init__(
-            "The GitHub CLI returned an empty token.\n"
-            f"Sign in with: {self.host.login_hint}\n"
-            f"Or set a token directly: {self.host.token_hint}."
+            f"The GitHub CLI returned an empty token.\nSign in with: {self.host.login_hint}" + _or_token(self.host)
         )
 
 
@@ -67,9 +71,7 @@ class GhCommandFailedError(GitHubAuthError):
     def __init__(self, detail: str, host: GitHubHost | None = None) -> None:
         self.host = host or GitHubHost.dotcom()
         super().__init__(
-            f"Failed to run the GitHub CLI: {detail}\n"
-            f"Sign in with: {self.host.login_hint}\n"
-            f"Or set a token directly: {self.host.token_hint}."
+            f"Failed to run the GitHub CLI: {detail}\nSign in with: {self.host.login_hint}" + _or_token(self.host)
         )
 
 
@@ -106,7 +108,8 @@ class UnauthorizedError(GitHubError):
         super().__init__(
             f"GitHub rejected the credentials for {scope_label(self.host.name)} (HTTP 401).\n"
             "The token is missing, invalid, or expired.\n"
-            f"Re-authenticate with: {self.host.login_hint}, or {self.host.token_hint}."
+            f"Re-authenticate with: {self.host.login_hint}{_as_account(self.host)}"
+            + (f", or {self.host.token_hint}." if self.host.token_hint else ".")
         )
 
 
@@ -120,8 +123,8 @@ class InsufficientScopeError(GitHubError):
             "GitHub token is missing a required scope (HTTP 403).\n"
             f"This operation needs one of: {scopes}.\n"
             "Re-authenticate with a token that carries it, for example:\n"
-            f"  {self.host.login_hint} --scopes {scopes}\n"
-            f"or {self.host.token_hint} with that scope."
+            f"  {self.host.login_hint} --scopes {scopes}{_as_account(self.host)}"
+            + (f"\nor {self.host.token_hint} with that scope." if self.host.token_hint else "")
         )
 
 
@@ -133,7 +136,9 @@ class RateLimitedError(GitHubError):
         super().__init__(
             f"GitHub API rate limit exceeded for {scope_label(self.host.name)}.\n"
             "Wait for the limit to reset (see the X-RateLimit-Reset header) and retry.\n"
-            f"Authenticating raises the limit: {self.host.token_hint} or run {self.host.login_hint}."
+            "Authenticating raises the limit: "
+            + (f"{self.host.token_hint} or run " if self.host.token_hint else "run ")
+            + f"{self.host.login_hint}{_as_account(self.host)}."
         )
 
 
