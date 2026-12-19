@@ -1534,41 +1534,37 @@ def _stack_prompt(items: list[dict[str, Any]], order: list[int], anchor_index: i
 def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """One item per stack, at the stack's best-ranked position; every other item unchanged.
 
-    The card is the best-ranked member in every field, id included (source_url, source_ref, title,
-    criterion, variables, prompt), so a session started from it binds to the PR its id names. A
-    ranking swap inside a stack, or the best member leaving, therefore re-keys the card once.
-    An id hashes the canonical URL (plus the criterion for ``review_requested`` and ``re_review``),
-    so the first refresh after the change from criterion-based ids re-keys every existing
-    suggestion once. It runs after revalidation, so the members it merges are the ones GitHub
-    still reports as open.
+    The item keeps the best-ranked member's id, source_url, criterion and variables (the host
+    checks them against the source's declaration), so a session started from it binds to the PR
+    its id names. Its reason and draft prompt name every PR in the stack. A ranking swap inside a
+    stack, or the best member leaving, therefore re-keys the card once. An id hashes the canonical
+    URL (plus the criterion for ``review_requested`` and ``re_review``), so the first refresh
+    after the change from criterion-based ids re-keys every existing suggestion once. It runs
+    after revalidation, so the members it merges are the ones GitHub still reports as open.
     """
     groups = _stack_groups(items)
     if not groups:
         return items
-    stacked_indices: set[int] = set()
-    stacked_indices_to_replacement: dict[int, dict[str, Any]] = {}
+    merged_at: dict[int, dict[str, Any]] = {}
+    covered: set[int] = set()
     for indices in groups:
-        stacked_indices.update(indices)
-        # ``items`` is already rank-sorted, so the earliest index in the group is the
-        # best-ranked member.
-        best_index = min(indices)
+        anchor_index = min(indices)
         order = _stack_order(items, indices)
-        prompt = _stack_prompt(items, order, best_index)
-        merged_item = {
-            **items[best_index],
-            "reason": _stack_reason(items, order, items[best_index]),
+        anchor = items[anchor_index]
+        prompt = _stack_prompt(items, order, anchor_index)
+        merged_at[anchor_index] = {
+            **anchor,
+            "reason": _stack_reason(items, order, anchor),
             "draft": {
-                **items[best_index]["draft"],
+                **anchor["draft"],
                 "prompt": f"{UNTRUSTED} {clamp(prompt, PROMPT_BYTES - len(UNTRUSTED) - 1)}",
             },
         }
-        stacked_indices_to_replacement[best_index] = merged_item
+        covered.update(index for index in indices if index != anchor_index)
     merged: list[dict[str, Any]] = []
     for index, item in enumerate(items):
-        if index in stacked_indices_to_replacement:
-            merged.append(stacked_indices_to_replacement[index])
-        elif index not in stacked_indices:
-            merged.append(item)
+        if index not in covered:
+            merged.append(merged_at.get(index, item))
     return merged
 
 
