@@ -1678,6 +1678,30 @@ def test_a_mixed_native_and_branch_stack_orders_by_branch_depth(monkeypatch):
     assert "#1 -> #2 -> #3" in items[0]["reason"]
 
 
+def test_a_native_stack_with_a_missing_middle_member_keeps_base_upward_order(monkeypatch):
+    def entry(number, position):
+        return {
+            "position": position,
+            "pullRequest": {"number": number, "url": f"https://github.com/acme/widgets/pull/{number}"},
+        }
+
+    native = {"id": "S1", "entries": {"nodes": [entry(1, 1), entry(2, 2), entry(3, 3), entry(4, 4)]}}
+    prs = [
+        _pr(
+            number=number,
+            url=f"https://github.com/acme/widgets/pull/{number}",
+            headRefName=f"b{number}",
+            baseRefName="main" if number == 1 else f"b{number - 1}",
+            stack=native,
+        )
+        for number in (1, 2, 4)
+    ]
+    client = FakeClient({" review-requested:@me": prs})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1
+    assert "#1 -> #2 -> #4" in items[0]["reason"]
+
+
 def test_a_closed_mention_holds_no_slot_before_the_cut(monkeypatch):
     client = FakeClient(
         {"assignee:@me": [_issue(number=7)]},

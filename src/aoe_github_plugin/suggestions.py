@@ -2010,6 +2010,32 @@ def _group_by_root(roots: list[int]) -> list[list[int]]:
     return list(grouped.values())
 
 
+def _branch_ancestors(
+    positions: dict[int, int],
+    links: dict[int, tuple[str, str, str, str] | None],
+    by_head: dict[tuple[str, str], int],
+) -> set[int]:
+    """Unpositioned PRs that sit below a positioned member through the branch chain."""
+    below: set[int] = set()
+    for index in positions:
+        link = links[index]
+        parent = by_head.get((link[0].lower(), link[3])) if link is not None else None
+        while parent is not None and parent not in below and parent not in positions:
+            below.add(parent)
+            link = links[parent]
+            parent = by_head.get((link[0].lower(), link[3])) if link is not None else None
+    return below
+
+
+def _native_positions(items: list[dict[str, Any]], indices: list[int]) -> dict[int, int]:
+    positions: dict[int, int] = {}
+    for index in indices:
+        position = _item_info(items[index]).get("position")
+        if isinstance(position, int):
+            positions[index] = position
+    return positions
+
+
 def _stack_order(items: list[dict[str, Any]], indices: list[int]) -> list[int]:
     """``indices`` from the base branch upward, keeping the rank order within a level.
 
@@ -2036,18 +2062,19 @@ def _stack_order(items: list[dict[str, Any]], indices: list[int]) -> list[int]:
         depths[index] = value
         return value
 
-    positions = {
-        index: _item_info(items[index]).get("position")
-        for index in indices
-        if isinstance(_item_info(items[index]).get("position"), int)
-    }
-    # Branch depth leads; a native position breaks ties between PRs at one depth (unpositioned last),
-    # so a PR below a native stack through its branch still comes first.
+    positions = _native_positions(items, indices)
+    # A native position orders the members of a stack even when a middle PR is missing (branch depth
+    # breaks there). A PR below a positioned member through its branch comes first, by depth; any
+    # other unpositioned member (a linked PR) comes last.
     if positions:
-        return sorted(
-            indices,
-            key=lambda index: (depth(index, frozenset()), positions.get(index, len(items) + 1), index),
-        )
+        below = _branch_ancestors(positions, links, by_head)
+
+        def key(index: int) -> tuple[int, int, int]:
+            if index in positions:
+                return 1, positions[index], index
+            return (0 if index in below else 2), depth(index, frozenset()), index
+
+        return sorted(indices, key=key)
     return sorted(indices, key=lambda index: (depth(index, frozenset()), index))
 
 
