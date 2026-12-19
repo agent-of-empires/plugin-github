@@ -244,3 +244,12 @@ def test_aoe_version_admits_the_prerelease_host_that_ships_this_api_version():
     # Still bounded on both sides: below the floor and past the tested major.
     assert not _aoe_version_matches(req, "1.25.9"), req
     assert not _aoe_version_matches(req, "2.0.0"), req
+
+
+def test_owner_accounts_leaves_the_item_id_key_undeclared():
+    setting = next(s for s in _manifest()["settings"] if s["key"] == "owner_accounts")
+    assert setting["type"] == "object_list"
+    assert setting["item_id_key"] == "id"
+    keys = [field["key"] for field in setting["fields"]]
+    assert keys == ["owner", "gh_account"]
+    assert setting["item_id_key"] not in keys

@@ -329,6 +329,30 @@ description = "Draw each session-row PR chip as a single-character state mark wi
 type = "boolean"
 default = false
 
+# `id` is deliberately undeclared: the host rejects a field whose key equals `item_id_key`.
+[[settings]]
+key = "owner_accounts"
+label = "Per-owner GitHub accounts"
+description = "Fetch a github.com repository owner's PRs with a specific `gh` account instead of the default token. Needed when work and personal repos live under different GitHub accounts; requires `gh auth login` for each account."
+type = "object_list"
+item_id_key = "id"
+max_items = 20
+advanced = true
+
+[[settings.fields]]
+key = "owner"
+label = "Repository owner"
+description = "GitHub user or organization, e.g. `acme-corp`. Matched case-insensitively."
+type = "string"
+required = true
+
+[[settings.fields]]
+key = "gh_account"
+label = "gh account"
+description = "The `gh` CLI account to authenticate as, as shown by `gh auth status`."
+type = "string"
+required = true
+
 [[settings]]
 key = "ignore_submodules"
 label = "Ignore Git submodules"

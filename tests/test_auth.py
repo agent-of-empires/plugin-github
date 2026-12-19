@@ -17,10 +17,12 @@ class FakeEnv(TokenEnvironment):
     """``gh_result`` is ``(success, stdout, stderr)`` or an Exception to raise;
     ``None`` means ``gh`` must not be consulted (raises if it is)."""
 
-    def __init__(self, github_token=None, gh_token=None, gh_available=False, gh_result=None):
+    def __init__(self, github_token=None, gh_token=None, gh_available=False, gh_result=None, gh_user_result=None):
         self._vars = {"GITHUB_TOKEN": github_token, "GH_TOKEN": gh_token}
         self._gh_available = gh_available
         self._gh_result = gh_result
+        self._gh_user_result = gh_user_result
+        self.asked_for = []
 
     def env_var(self, key):
         return self._vars.get(key)
@@ -202,3 +204,126 @@ def test_unauthorized_hint_replaces_the_higher_priority_token():
     message = str(errors.UnauthorizedError())
     assert "export GH_TOKEN=<token>" in message
     assert "overrides GITHUB_TOKEN" in message
+
+
+class _UserEnv(FakeEnv):
+    def gh_auth_token(self, hostname="github.com", user=None):
+        if user is None:
+            raise AssertionError("the account path must not fall back to the default gh token")
+        self.asked_for.append((hostname, user))
+        if isinstance(self._gh_user_result, Exception):
+            raise self._gh_user_result
+        return self._gh_user_result
+
+
+DOTCOM = GitHubHost.dotcom()
+
+
+def test_account_token_comes_from_gh_for_that_login():
+    env = _UserEnv(gh_available=True, gh_user_result=(True, "acct-tok\n", ""))
+    assert auth.resolve_token_for_account(env, DOTCOM, "octocat") == ("acct-tok", "gh-cli:octocat")
+    assert env.asked_for == [("github.com", "octocat")]
+
+
+def test_account_token_ignores_env_vars():
+    env = _UserEnv(github_token="global", gh_token="global", gh_available=True, gh_user_result=(True, "acct-tok", ""))
+    assert auth.resolve_token_for_account(env, DOTCOM, "octocat") == ("acct-tok", "gh-cli:octocat")
+
+
+def test_account_token_without_gh_raises_no_gh():
+    env = _UserEnv(github_token="global", gh_available=False)
+    with pytest.raises(errors.NoTokenNoGhError):
+        auth.resolve_token_for_account(env, DOTCOM, "octocat")
+
+
+@pytest.mark.parametrize("stderr", ["no oauth token found for github.com account octocat", ""])
+def test_account_token_not_signed_in(stderr):
+    env = _UserEnv(gh_available=True, gh_user_result=(False, "", stderr))
+    with pytest.raises(errors.GhNotAuthenticatedError):
+        auth.resolve_token_for_account(env, DOTCOM, "octocat")
+
+
+def test_account_token_empty_output():
+    env = _UserEnv(gh_available=True, gh_user_result=(True, "   ", ""))
+    with pytest.raises(errors.GhReturnedEmptyTokenError):
+        auth.resolve_token_for_account(env, DOTCOM, "octocat")
+
+
+@pytest.mark.parametrize("stderr", ["unknown flag: --user", "secret-credential"])
+def test_account_token_real_gh_failure_is_not_mislabeled(stderr):
+    env = _UserEnv(gh_available=True, gh_user_result=(False, "", stderr))
+    with pytest.raises(errors.GhCommandFailedError) as excinfo:
+        auth.resolve_token_for_account(env, DOTCOM, "octocat")
+    assert stderr not in str(excinfo.value)
+
+
+def test_account_token_oserror_becomes_command_failed():
+    env = _UserEnv(gh_available=True, gh_user_result=OSError("boom"))
+    with pytest.raises(errors.GhCommandFailedError):
+        auth.resolve_token_for_account(env, DOTCOM, "octocat")
+
+
+@pytest.mark.parametrize(
+    ("result", "reason"),
+    [
+        ((False, "", "unknown flag: --user"), "gh auth token failed"),
+        ((False, "", "no oauth token found for github.com account octocat"), "not authenticated"),
+        ((True, "  ", ""), "empty token"),
+    ],
+)
+def test_account_token_error_says_why_the_lookup_failed(result, reason):
+    env = _UserEnv(gh_available=True, gh_user_result=result)
+    with pytest.raises(errors.AccountTokenError) as excinfo:
+        auth.resolve_account_token(env, DOTCOM, "octocat")
+    first, second, third = str(excinfo.value).splitlines()
+    assert first == "No usable GitHub CLI token for the account octocat on github.com."
+    assert reason in second
+    assert third == "Sign in as octocat with: gh auth login"
+    assert "unknown flag" not in str(excinfo.value)
+
+
+def test_system_environment_passes_user_flag_and_strips_token_env(monkeypatch):
+    for key in auth.TOKEN_VARIABLES:
+        monkeypatch.setenv(key, "secret")
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        seen["argv"] = argv
+        seen["env"] = kwargs["env"]
+        return subprocess.CompletedProcess(argv, 0, "tok", "")
+
+    monkeypatch.setattr(auth.subprocess, "run", fake_run)
+    ok, out, _ = SystemEnvironment().gh_auth_token("github.com", user="octocat")
+    assert (ok, out) == (True, "tok")
+    assert seen["argv"] == ["gh", "auth", "token", "--hostname", "github.com", "--user", "octocat"]
+    assert not any(key in seen["env"] for key in auth.TOKEN_VARIABLES)
+
+
+def test_system_environment_user_timeout_degrades(monkeypatch):
+    def fake_run(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, 5.0)
+
+    monkeypatch.setattr(auth.subprocess, "run", fake_run)
+    ok, _, err = SystemEnvironment().gh_auth_token("github.com", user="octocat")
+    assert ok is False
+    assert "timed out" in err
+
+
+@pytest.mark.parametrize("kind", ["dotcom", "ghes"])
+@pytest.mark.parametrize(
+    "error",
+    [errors.UnauthorizedError, errors.RateLimitedError, errors.GhNotAuthenticatedError],
+)
+def test_mapped_account_hints_do_not_advise_env_tokens(kind, error):
+    base = GitHubHost.dotcom() if kind == "dotcom" else GitHubHost.enterprise("gh.corp")
+    message = str(error(base.for_account("alice")))
+    assert "GH_TOKEN" not in message
+    assert "GH_ENTERPRISE_TOKEN" not in message
+    assert f"gh auth login --hostname {base.name}" in message
+    assert "#" not in message.split("gh auth login")[1].split("\n", maxsplit=1)[0]
+
+
+def test_mapped_account_scope_hint_names_account():
+    message = str(errors.InsufficientScopeError("repo", GitHubHost.dotcom().for_account("alice")))
+    assert "GH_TOKEN" not in message
+    assert "gh auth login --hostname github.com --scopes repo (sign in as alice)" in message

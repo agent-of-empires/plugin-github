@@ -7,11 +7,13 @@ from collections import Counter
 import httpx
 import pytest
 
+from aoe_github_plugin import errors
 from aoe_github_plugin import lookup
 from aoe_github_plugin import refresh
 from aoe_github_plugin import uistate
 from aoe_github_plugin import handlers
 from aoe_github_plugin.auth import TokenEnvironment
+from aoe_github_plugin.hosts import GitHubHost
 
 
 class _Env(TokenEnvironment):
@@ -713,3 +715,92 @@ def test_owned_pr_past_bounded_rich_page_is_fetched_by_number(tmp_path):
     # Exactly the missing PR was fetched: no extra spend for the ones the page
     # already carried, and foreign heads never trigger a fetch.
     assert [(d["owner"], d["repo"], d["number"]) for d in details] == [("upstream", "r", 8)]
+
+
+class _PullsClient:
+    def __init__(self, name, pulls_by_repo=None):
+        self.name = name
+        self.pulls_by_repo = pulls_by_repo or {}
+        self.paths = []
+
+    def get_json(self, path, params=None):
+        self.paths.append(path)
+        return self.pulls_by_repo.get(path, [])
+
+
+def _rest_pull(destination, number, branch="feature", head_owner="alice", head_repo="r"):
+    return {
+        "number": number,
+        "html_url": f"https://github.com/{destination}/pull/{number}",
+        "title": f"PR {number}",
+        "state": "open",
+        "draft": False,
+        "head": {"ref": branch, "repo": {"name": head_repo, "owner": {"login": head_owner}}},
+    }
+
+
+def _keys():
+    return lookup.pull_keys([("alice", "r"), ("upstream", "r")], "feature")
+
+
+def test_open_pulls_asks_client_for_each_key_and_uses_that_client():
+    origin = _PullsClient("origin", {"/repos/alice/r/pulls": [_rest_pull("alice/r", 1)]})
+    upstream = _PullsClient("upstream", {"/repos/upstream/r/pulls": [_rest_pull("upstream/r", 2)]})
+    asked = []
+
+    def client_for(key):
+        asked.append(key)
+        return origin if key[0] == "alice" else upstream
+
+    pulls = lookup.open_pulls(client_for, _keys())
+
+    assert asked == _keys()
+    assert [p["number"] for p in pulls] == [1, 2]
+    assert origin.paths == ["/repos/alice/r/pulls"]
+    assert upstream.paths == ["/repos/upstream/r/pulls"]
+
+
+def test_open_pulls_origin_client_failure_surfaces_when_nothing_else_found():
+    upstream = _PullsClient("upstream")
+
+    def client_for(key):
+        if key[0] == "alice":
+            raise errors.GhNotAuthenticatedError(GitHubHost.dotcom())
+        return upstream
+
+    with pytest.raises(errors.GhNotAuthenticatedError):
+        lookup.open_pulls(client_for, _keys())
+    assert upstream.paths == ["/repos/upstream/r/pulls"]
+
+
+def test_open_pulls_origin_client_failure_does_not_hide_an_upstream_pull():
+    upstream = _PullsClient("upstream", {"/repos/upstream/r/pulls": [_rest_pull("upstream/r", 2)]})
+
+    def client_for(key):
+        if key[0] == "alice":
+            raise errors.GhNotAuthenticatedError(GitHubHost.dotcom())
+        return upstream
+
+    assert [p["number"] for p in lookup.open_pulls(client_for, _keys())] == [2]
+
+
+def test_open_pulls_upstream_client_failure_is_skipped_like_any_upstream_failure():
+    origin = _PullsClient("origin", {"/repos/alice/r/pulls": [_rest_pull("alice/r", 1)]})
+
+    def client_for(key):
+        if key[0] == "upstream":
+            raise errors.GhNotAuthenticatedError(GitHubHost.dotcom())
+        return origin
+
+    assert [p["number"] for p in lookup.open_pulls(client_for, _keys())] == [1]
+
+
+def test_open_pulls_upstream_client_failure_with_no_pull_is_an_empty_result():
+    origin = _PullsClient("origin")
+
+    def client_for(key):
+        if key[0] == "upstream":
+            raise errors.GhNotAuthenticatedError(GitHubHost.dotcom())
+        return origin
+
+    assert lookup.open_pulls(client_for, _keys()) == []
