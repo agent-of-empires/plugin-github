@@ -160,13 +160,12 @@ _CONTEXT_FIELDS = f"""nodes {{
           ... on StatusContext {{ __typename context state createdAt }}
         }} {_PAGE_INFO}"""
 _PR_FIELDS = """
-        id number title body url updatedAt headRefName baseRefName isDraft
+        id number title body url updatedAt headRefName baseRefName
         repository { nameWithOwner }
         headRepository { nameWithOwner }
         author { login }
-        isDraft
         reviews(first: 100) {
-          nodes { author { login } state commit { oid } }
+          nodes { author { login } state commit { oid} }
           pageInfo { hasNextPage endCursor }
         }
 """
@@ -820,7 +819,7 @@ def _pr_variables(pr: dict[str, Any]) -> dict[str, str]:
 def _non_draft(prs: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
     """Yield only non-draft PRs from a search generator."""
     for pr in prs:
-        if not pr.get("draft", False):
+        if not pr.get("isDraft", False):
             yield pr
 
 
@@ -974,7 +973,7 @@ def _review_side(
             _search_scoped(client, _REVIEW_PR_QUERY, "is:open is:pr review-requested:@me", terms, excludes)
         ):
             identity = _identity(pr)
-            if identity is None or pr.get("isDraft") is True:
+            if identity is None:
                 continue
             if suppress_decided_reviews and _review_already_decided(client, pr, viewer()):
                 continue
@@ -999,7 +998,7 @@ def _review_side(
         query = "is:open is:pr reviewed-by:@me -author:@me -review-requested:@me"
         for pr in _non_draft(_search_scoped(client, _REVIEW_PR_QUERY, query, terms, excludes)):
             identity = _identity(pr)
-            if identity is None or pr.get("isDraft") is True or pr["url"] in items:
+            if identity is None or pr["url"] in items:
                 continue
             complete = _complete_review_history(client, pr)
             reviewed = _my_last_review(complete, login)
@@ -1109,7 +1108,7 @@ def _authored(
     items: list[dict[str, Any]] = []
     for pr in _non_draft(_search_scoped(client, _AUTHORED_PR_QUERY, "is:open is:pr author:@me", terms, excludes)):
         identity = _identity(pr)
-        if identity is None or pr.get("isDraft") is True:
+        if identity is None:
             continue
         # Only changes_requested reads review verdicts; skip the extra pages when it is off.
         complete = _complete_review_history(client, pr) if "changes_requested" in wanted else pr
