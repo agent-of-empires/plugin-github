@@ -165,7 +165,7 @@ _PR_FIELDS = """
         headRepository { nameWithOwner }
         author { login }
         reviews(first: 100) {
-          nodes { author { login } state commit { oid} }
+          nodes { author { login } state commit { oid } }
           pageInfo { hasNextPage endCursor }
         }
 """
@@ -222,7 +222,8 @@ _VIEWER_QUERY = f"query {{ {_RATE} viewer {{ login }} }}"
 # Both halves of the union expose ``state``; a merged pull request reports ``MERGED``.
 # GraphQL requires one leaf type per response name across fragments, and ``IssueState`` and
 # ``PullRequestState`` are different types, so each half answers under its own alias.
-_STATE_FIELDS = "... on Issue { issueState: state } ... on PullRequest { pullState: state }"
+# A draft pull request is not actionable either (``mentioned`` items skip the search-side draft filter).
+_STATE_FIELDS = "... on Issue { issueState: state } ... on PullRequest { pullState: state pullDraft: isDraft }"
 _PULL_REQUEST_REVIEWS_QUERY = f"""
 query($id: ID!, $after: String) {{
   {_RATE}
@@ -767,6 +768,8 @@ def _state_query(targets: list[tuple[str, int]]) -> str:
 def _open_states(client: GitHubClient, targets: list[tuple[str, int]]) -> dict[tuple[str, int], str]:
     """Each candidate's current state, one aliased query per ``MAX_STATE_ALIASES`` targets.
 
+    An open draft pull request reports ``DRAFT``, so it fails the open check.
+
     A target whose repository or item is no longer readable has no state: the alias is null.
     """
     states: dict[tuple[str, int], str] = {}
@@ -778,8 +781,9 @@ def _open_states(client: GitHubClient, targets: list[tuple[str, int]]) -> dict[t
             repository = data.get(f"s{index}")
             node = repository.get("issueOrPullRequest") if isinstance(repository, dict) else None
             state = (node.get("issueState") or node.get("pullState")) if isinstance(node, dict) else None
-            if isinstance(state, str):
-                states[target] = state
+            if isinstance(state, str) and isinstance(node, dict):
+                # A draft reports OPEN, so it gets its own state to fail the OPEN check.
+                states[target] = "DRAFT" if state == "OPEN" and node.get("pullDraft") is True else state
     return states
 
 
@@ -1536,10 +1540,12 @@ def _stack_prompt(items: list[dict[str, Any]], order: list[int], anchor_index: i
 def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """One item per stack, at the stack's best-ranked position; every other item unchanged.
 
-    The card keeps the best-ranked member's criterion and variables (the host checks them
-    against the source's declaration), while its identity fields (id, source_url,
-    source_ref) come from the stable anchor: the stack's lowest-numbered PR, so membership
-    changes or recency swaps do not re-key the card. It runs after revalidation, so the
+    The card sits at the best-ranked member's position and keeps its criterion and variables
+    (the host checks them against the source's declaration), while its identity fields (id,
+    source_url, source_ref) come from the stack's lowest-numbered PR, so recency swaps do not
+    re-key the card. The id still changes if the lowest member leaves or a lower-numbered PR
+    joins. An id is the hash of the canonical URL alone (it once included the criterion), so
+    the first refresh after that change re-keys every existing suggestion once. It runs after revalidation, so the
     members it merges are the ones GitHub still reports as open.
     """
     groups = _stack_groups(items)

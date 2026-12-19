@@ -38,7 +38,10 @@ def _state_answers(query, states):
         if state == "DROPPED":
             errors.append({"type": "NOT_FOUND", "path": [f"s{index}", "issueOrPullRequest"]})
             state = None
-        answers[f"s{index}"] = {"issueOrPullRequest": None if state is None else {"issueState": state}}
+        node = None if state is None else {"issueState": state}
+        if state == "DRAFT":
+            node = {"pullState": "OPEN", "pullDraft": True}
+        answers[f"s{index}"] = {"issueOrPullRequest": node}
     return answers, errors
 
 
@@ -768,6 +771,11 @@ def test_mentions_come_from_unread_mention_notifications_with_comment_preview():
     assert client.rest[0] == ("/notifications", {"per_page": "50", "page": "1"}, None)
 
 
+def test_a_mentioned_draft_pull_request_is_dropped_on_revalidation(monkeypatch):
+    client = FakeClient(notifications=[_notification()], states={"acme/widgets#42": "DRAFT"})
+    assert _fetch_items(monkeypatch, client, enabled={"mentioned"}, repos_raw="", orgs_raw="") == []
+
+
 def test_mentions_replay_cached_inbox_on_304():
     client = FakeClient(
         notifications=[
@@ -1471,6 +1479,9 @@ def test_stack_anchor_uses_lowest_number_not_best_rank(monkeypatch):
     items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
     assert len(items) == 1
     assert items[0]["id"] == hashlib.sha256(b"https://github.com/acme/widgets/pull/42").hexdigest()[:24]
+    assert items[0]["source_url"] == "https://github.com/acme/widgets/pull/42"
+    # Ranking data stays the best-ranked member's, not the anchor's.
+    assert items[0]["variables"]["pr_number"] == "43"
 
     # Regression: same two PRs swap `updatedAt` order but the card keeps its identity
     # because it hashes the lowest-numbered member's URL, not the best-ranked one.
@@ -1583,7 +1594,7 @@ def test_a_pull_request_state_arrives_under_its_own_alias(monkeypatch, state, ke
 def test_the_state_query_keeps_the_two_state_types_apart():
     query = suggestions._state_query([("acme/widgets", 42)])
     assert "... on Issue { issueState: state }" in query
-    assert "... on PullRequest { pullState: state }" in query
+    assert "... on PullRequest { pullState: state pullDraft: isDraft }" in query
 
 
 def test_a_rate_limited_state_lookup_arms_the_shared_gate(monkeypatch):
