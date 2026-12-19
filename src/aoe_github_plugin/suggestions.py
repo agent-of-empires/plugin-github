@@ -1882,8 +1882,15 @@ def _union_branch_links(links: list[tuple[str, str, str, str] | None], union: Ca
         # Only a head branch in the destination repository can be another PR's base.
         if link is not None and link[0].lower() == link[1].lower():
             heads.setdefault((link[0].lower(), link[2]), []).append(index)
-    for index, link in enumerate(links):
+    # A stack is a chain: a branch several PRs are based on (``develop``, a release branch) is a
+    # shared base, not a parent, so it joins nothing.
+    children: dict[tuple[str, str], int] = {}
+    for link in links:
         if link is not None:
+            key = (link[0].lower(), link[3])
+            children[key] = children.get(key, 0) + 1
+    for index, link in enumerate(links):
+        if link is not None and children[(link[0].lower(), link[3])] == 1:
             for base_index in heads.get((link[0].lower(), link[3]), []):
                 if base_index != index:
                     union(base_index, index)

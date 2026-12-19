@@ -1793,6 +1793,28 @@ def test_references_inside_a_stack_do_not_make_it_the_hub(monkeypatch):
     assert len(items) == 1 + 1 + len(cited)
 
 
+def test_prs_sharing_a_long_lived_base_branch_are_not_a_stack(monkeypatch):
+    release = _authored_pr(
+        number=42,
+        url="https://github.com/acme/widgets/pull/42",
+        headRefName="develop",
+        baseRefName="main",
+        commits=_failing(),
+    )
+    features = [
+        _pr(
+            number=43 + index,
+            url=f"https://github.com/acme/widgets/pull/{43 + index}",
+            headRefName=f"feature-{index}",
+            baseRefName="develop",
+        )
+        for index in range(3)
+    ]
+    client = FakeClient({" author:@me": [release], " review-requested:@me": features})
+    items = _fetch_items(monkeypatch, client, enabled={"ci_failed", "review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 4
+
+
 def test_a_closed_mention_holds_no_slot_before_the_cut(monkeypatch):
     client = FakeClient(
         {"assignee:@me": [_issue(number=7)]},
