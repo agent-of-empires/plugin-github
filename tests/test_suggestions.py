@@ -1597,6 +1597,12 @@ def test_a_closed_mention_holds_no_slot_before_the_cut(monkeypatch):
         {"assignee:@me": [_issue(number=7)]},
         notifications=[_notification()],
         states={"acme/widgets#42": "CLOSED"},
+        comments={
+            "https://api.github.com/repos/acme/widgets/issues/comments/9": {
+                "body": "ping",
+                "html_url": "https://github.com/acme/widgets/pull/42#issuecomment-9",
+            }
+        },
     )
     items = _fetch_items(
         monkeypatch, client, enabled={"mentioned", "assigned_issues"}, repos_raw="", orgs_raw="", limit_raw=1
@@ -1967,21 +1973,15 @@ def test_a_linked_pr_outside_the_stack_uses_the_linked_reason(monkeypatch):
         url="https://github.com/acme/widgets/pull/43",
         headRefName="part-2",
         baseRefName="part-1",
-        body="See acme/gadgets#42",
+        body="See #44",
     )
-    gadget = _pr(
-        number=42,
-        url="https://github.com/acme/gadgets/pull/42",
-        repository={"nameWithOwner": "acme/gadgets"},
-        headRepository={"nameWithOwner": "acme/gadgets"},
-        headRefName="gadget",
-    )
+    gadget = _pr(number=44, url="https://github.com/acme/widgets/pull/44", headRefName="gadget")
     client = FakeClient({" review-requested:@me": [bottom, top, gadget]})
     items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
     assert len(items) == 1
     reason = items[0]["reason"]
     assert reason.startswith("Linked 3 items: ")
-    assert "acme/gadgets#42" in reason
+    assert "#44" in reason
     assert "Stack of" not in reason
 
 
