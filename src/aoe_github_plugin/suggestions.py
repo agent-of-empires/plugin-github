@@ -21,6 +21,8 @@ from datetime import timezone
 from datetime import timedelta
 from urllib.parse import urlparse
 from collections.abc import Callable
+from collections.abc import Iterable
+from collections.abc import Iterator
 
 from aoe_github_plugin import graphql
 from aoe_github_plugin import refresh
@@ -158,10 +160,11 @@ _CONTEXT_FIELDS = f"""nodes {{
           ... on StatusContext {{ __typename context state createdAt }}
         }} {_PAGE_INFO}"""
 _PR_FIELDS = """
-        id number title body url updatedAt headRefName baseRefName
+        id number title body url updatedAt headRefName baseRefName isDraft
         repository { nameWithOwner }
         headRepository { nameWithOwner }
         author { login }
+        isDraft
         reviews(first: 100) {
           nodes { author { login } state commit { oid } }
           pageInfo { hasNextPage endCursor }
@@ -814,6 +817,30 @@ def _pr_variables(pr: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def _non_draft(prs: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Yield only non-draft PRs from a search generator."""
+    for pr in prs:
+        if not pr.get("draft", False):
+            yield pr
+
+
+def _pr_number_from_url(url: str) -> int:
+    """Extract the PR/issue number from a GitHub URL.
+
+    URLs are of the form:
+    https://github.com/owner/repo/pull/123
+    https://github.com/owner/repo/issues/456
+    """
+    try:
+        # Remove trailing slash if present
+        url = url.rstrip("/")
+        # The number is the last path component
+        return int(url.split("/")[-1])
+    except (ValueError, IndexError):
+        # Fallback: return a large number so it won't be chosen as anchor
+        return 10**9
+
+
 def _issue_variables(issue: dict[str, Any]) -> dict[str, str]:
     labels = [
         str(label.get("name")) for label in _nodes(issue, "labels") if isinstance(label, dict) and label.get("name")
@@ -849,9 +876,10 @@ def _item(  # noqa: PLR0913 - one call site per criterion, keyword-only
         "timestamp": str(timestamp or ""),
         **variables,
     }
+    # One source keeps one identity as it moves between criteria and stacks.
     # The host rejects the whole snapshot when one string exceeds its byte cap, so clamp them all.
     item: dict[str, Any] = {
-        "id": hashlib.sha256(f"{criterion}:{url}".encode()).hexdigest()[:24],
+        "id": hashlib.sha256(url.encode()).hexdigest()[:24],
         "title": clamp(title, TITLE_BYTES),
         "reason": clamp(reason, STRING_BYTES),
         "source_url": url,
@@ -942,9 +970,11 @@ def _review_side(
     items: dict[str, dict[str, Any]] = {}
     viewer = _ViewerLogin(client)
     if "review_requested" in enabled:
-        for pr in _search_scoped(client, _REVIEW_PR_QUERY, "is:open is:pr review-requested:@me", terms, excludes):
+        for pr in _non_draft(
+            _search_scoped(client, _REVIEW_PR_QUERY, "is:open is:pr review-requested:@me", terms, excludes)
+        ):
             identity = _identity(pr)
-            if identity is None:
+            if identity is None or pr.get("isDraft") is True:
                 continue
             if suppress_decided_reviews and _review_already_decided(client, pr, viewer()):
                 continue
@@ -967,9 +997,9 @@ def _review_side(
     if "re_review" in enabled:
         login = viewer()
         query = "is:open is:pr reviewed-by:@me -author:@me -review-requested:@me"
-        for pr in _search_scoped(client, _REVIEW_PR_QUERY, query, terms, excludes):
+        for pr in _non_draft(_search_scoped(client, _REVIEW_PR_QUERY, query, terms, excludes)):
             identity = _identity(pr)
-            if identity is None or pr["url"] in items:
+            if identity is None or pr.get("isDraft") is True or pr["url"] in items:
                 continue
             complete = _complete_review_history(client, pr)
             reviewed = _my_last_review(complete, login)
@@ -1077,9 +1107,9 @@ def _authored(
     if not wanted:
         return []
     items: list[dict[str, Any]] = []
-    for pr in _search_scoped(client, _AUTHORED_PR_QUERY, "is:open is:pr author:@me", terms, excludes):
+    for pr in _non_draft(_search_scoped(client, _AUTHORED_PR_QUERY, "is:open is:pr author:@me", terms, excludes)):
         identity = _identity(pr)
-        if identity is None:
+        if identity is None or pr.get("isDraft") is True:
             continue
         # Only changes_requested reads review verdicts; skip the extra pages when it is off.
         complete = _complete_review_history(client, pr) if "changes_requested" in wanted else pr
@@ -1518,7 +1548,10 @@ def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     merged_at: dict[int, dict[str, Any]] = {}
     covered: set[int] = set()
     for indices in groups:
-        anchor_index = min(indices)
+        # Anchor on the stack's lowest-numbered PR: membership changes (a member joining
+        # or leaving) or recency swaps must not change the card's ID. The anchor's own
+        # canonical URL is therefore stable even when members exchange `updatedAt` order.
+        anchor_index = min(indices, key=lambda i: _pr_number_from_url(items[i]["source_url"]))
         order = _stack_order(items, indices)
         anchor = items[anchor_index]
         prompt = _stack_prompt(items, order, anchor_index)
