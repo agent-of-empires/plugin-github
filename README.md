@@ -105,15 +105,20 @@ edges, and only between items that are themselves suggestions in the same
 repository (a cross-repository reference never merges, since a session works in
 one checkout): two items that merely cite the same third reference stay separate,
 but two PRs that both close the same issue share one card. A group of more than 6
-units (a whole stack counts as one unit) held together by references is not merged, so a tracking issue that many
-items cite leaves them as separate cards; a stack inside it stays one card, and a
-stack has no size cap. Two PRs closing one issue share a card only inside one
-repository. Grouping crosses the
+units (a whole stack counts as one unit) held together by references is too broad
+for one task: the item that pushes it over (the one with the most references, such
+as a tracking issue many items cite) loses all its reference edges and the rest
+regroup, so a direct pair such as a PR and the issue it closes still shares a card
+while the items that only cite the hub become separate cards. A stack has no size
+cap. Grouping crosses the
 own-PR and review sides, so one card's prompt keeps the boundary for every member
-it covers. The card is one displayed member, the best-ranked one, in every
-displayed field (position, criterion, variables, `source_url`, `source_ref`), so
+it covers. The card is one displayed member, the anchor, in every displayed
+field (position, criterion, variables, `source_url`, `source_ref`): the best-ranked
+own-work member (an authored-PR criterion or an assigned issue), or the best-ranked
+member when the group holds no own work, so a review request anchors a card only
+when it carries none. The card sits at the group's best-ranked position. So
 a session started from it binds to the item it shows, and its `id` hashes that
-member's URL. A ranking swap inside the group (or the best-ranked member merging
+member's URL. A change of anchor inside the group (a ranking swap, or the anchor merging
 or closing) therefore re-keys the card once. A suggestion's `id` hashes its
 canonical URL, so one PR keeps one id as its criterion changes, except that
 `review_requested` and `re_review` also hash their criterion so a re-review still

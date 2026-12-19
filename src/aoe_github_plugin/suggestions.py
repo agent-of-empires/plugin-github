@@ -153,6 +153,8 @@ NEW_ISSUE_PERMISSIONS = frozenset({"ADMIN", "MAINTAIN"})
 MAX_GROUP_SIZE = 6
 # Criteria served by the single ``author:@me`` PR search, in reason order.
 AUTHORED_CRITERIA: tuple[str, ...] = ("changes_requested", "review_thread_reply", "merge_conflict", "ci_failed")
+# Criteria whose item is the viewer's own work; a group anchors on one of these before a review item.
+OWN_WORK_CRITERIA = frozenset((*AUTHORED_CRITERIA, "assigned_issues"))
 
 _RATE = "rateLimit { cost remaining resetAt }"
 _PAGE_INFO = "pageInfo { hasNextPage endCursor }"
@@ -1910,41 +1912,50 @@ def _item_repo(item: dict[str, Any]) -> str:
     return repo.lower() if isinstance(repo, str) else ""
 
 
-def _union_references(
-    items: list[dict[str, Any]], identities: dict[tuple[str, int], int], union: Callable[[int, int], None]
-) -> None:
-    """Union items that share a reference that resolves to a known candidate.
+def _reference_pairs(items: list[dict[str, Any]], identities: dict[tuple[str, int], int]) -> list[tuple[int, int]]:
+    """Item pairs joined by a reference that resolves to a known candidate of the same repository.
 
-    Only references whose canonical identity is present in ``identities`` cause a union
-    with the item that reference names; two items that close the same issue share that
-    closing link even when the issue itself is not a candidate. References that are not
-    members of the candidate set are ignored, preventing an external epic or tracking
-    issue from fusing unrelated items.
+    Only references whose canonical identity is present in ``identities`` make a pair; two
+    items that close the same issue pair even when the issue itself is not a candidate.
+    References that are not members of the candidate set are ignored, so an external epic or
+    tracking issue cannot fuse unrelated items. A reference joins items of one repository only:
+    a session works in one checkout.
     """
-    closing_owner: dict[tuple[str, tuple[str, int]], int] = {}
-
-    def capped(index: int) -> bool:
-        return bool(_item_info(items[index]).get("reference_capped"))
-
+    pairs: list[tuple[int, int]] = []
+    closing_owners: dict[tuple[str, tuple[str, int]], list[int]] = {}
     for index, item in enumerate(items):
         for raw_ref in _item_info(item).get("links") or []:
             ref = _canonical_identity(raw_ref)
-            if ref is None:
-                continue
-            target = identities.get(ref)
-            # A reference joins items of one repository only: a session works in one checkout.
-            if target is None or target == index or ref[0] != _item_repo(item):
-                continue
-            if not (capped(index) or capped(target)):
-                union(index, target)
+            target = identities.get(ref) if ref is not None else None
+            if ref is not None and target is not None and target != index and ref[0] == _item_repo(item):
+                pairs.append((index, target))
         for closing in _closing_links(item):
-            # Keyed by the item's repository too: two repositories' PRs never share a card.
-            key = (_item_repo(item), closing)
-            if key in closing_owner:
-                if not (capped(index) or capped(closing_owner[key])):
-                    union(index, closing_owner[key])
-            else:
-                closing_owner[key] = index
+            owners = closing_owners.setdefault((_item_repo(item), closing), [])
+            pairs.extend((index, owner) for owner in owners)
+            owners.append(index)
+    return pairs
+
+
+def _is_capped(items: list[dict[str, Any]], index: int) -> bool:
+    return bool(_item_info(items[index]).get("reference_capped"))
+
+
+def _union_references(
+    items: list[dict[str, Any]], identities: dict[tuple[str, int], int], union: Callable[[int, int], None]
+) -> None:
+    """Union the reference pairs, skipping every edge of a hub item (see ``_stack_groups``)."""
+    for first, second in _reference_pairs(items, identities):
+        if not (_is_capped(items, first) or _is_capped(items, second)):
+            union(first, second)
+
+
+def _item_identities(items: list[dict[str, Any]]) -> dict[tuple[str, int], int]:
+    identities: dict[tuple[str, int], int] = {}
+    for index, item in enumerate(items):
+        identity = _item_identity(item)
+        if identity is not None:
+            identities[identity] = index
+    return identities
 
 
 def _stack_roots(items: list[dict[str, Any]], *, references: bool = True) -> list[int]:
@@ -1962,11 +1973,7 @@ def _stack_roots(items: list[dict[str, Any]], *, references: bool = True) -> lis
         if roots[0] != roots[1]:
             parent[roots[1]] = roots[0]
 
-    identities: dict[tuple[str, int], int] = {}
-    for index, item in enumerate(items):
-        identity = _item_identity(item)
-        if identity is not None:
-            identities[identity] = index
+    identities = _item_identities(items)
     _union_branch_links([_stack_link(item) for item in items], union)
     _union_stack_members(items, identities, union)
     if references:
@@ -1982,25 +1989,38 @@ def _stack_groups(items: list[dict[str, Any]]) -> list[list[int]]:
     timeline cross-references). Missing intermediate stack members do not split a stack,
     and a mention or an issue joins the PRs it belongs with.
     """
-    full = _group_by_root(_stack_roots(items))
-    groups: list[list[int]] = []
-    structural: list[int] | None = None
-    for indices in full:
-        structural = structural or _stack_roots(items, references=False)
-        by_root: dict[int, list[int]] = {}
-        for index in indices:
-            by_root.setdefault(structural[index], []).append(index)
-        # The cap counts units, a whole stack being one, so a long stack plus its issue still merges.
-        if len(by_root) <= MAX_GROUP_SIZE:
-            groups.append(indices)
-            continue
-        # A group above the cap is too broad to be one task (a tracking issue many items cite): its
-        # references are dropped for good (the flag keeps a later, partial regrouping from merging
-        # the survivors of a cut), but a stack inside it stays one card, however long.
-        for index in indices:
-            _item_info(items[index])["reference_capped"] = True
-        groups.extend(by_root.values())
+    structural = _stack_roots(items, references=False)
+    pairs = _reference_pairs(items, _item_identities(items))
+    groups = _group_by_root(_stack_roots(items))
+    # A group of more than MAX_GROUP_SIZE units (a whole stack being one) is too broad to be one
+    # task: the item whose references push it over (the one with the most) is a hub, and all its
+    # edges are dropped for good (the flag keeps a later, partial regrouping from merging the
+    # survivors of a cut). Direct pairs elsewhere in the group, such as ``Fixes #N``, still merge.
+    for _ in range(len(items)):
+        hubs = [
+            hub
+            for group in groups
+            if len({structural[index] for index in group}) > MAX_GROUP_SIZE
+            for hub in [_reference_hub(items, group, pairs)]
+            if hub is not None
+        ]
+        if not hubs:
+            break
+        for hub in hubs:
+            _item_info(items[hub])["reference_capped"] = True
+        groups = _group_by_root(_stack_roots(items))
     return [group for group in groups if len(group) > 1]
+
+
+def _reference_hub(items: list[dict[str, Any]], group: list[int], pairs: list[tuple[int, int]]) -> int | None:
+    """The member of ``group`` with the most live reference edges (lowest index on a tie)."""
+    members = set(group)
+    degree: dict[int, int] = {}
+    for first, second in pairs:
+        if first in members and second in members and not (_is_capped(items, first) or _is_capped(items, second)):
+            degree[first] = degree.get(first, 0) + 1
+            degree[second] = degree.get(second, 0) + 1
+    return max(degree, key=lambda index: (degree[index], -index)) if degree else None
 
 
 def _group_by_root(roots: list[int]) -> list[list[int]]:
@@ -2477,11 +2497,19 @@ def _stack_prompt(
     return _fitted(head + url_text + ".", reads, deliverable, boundary)
 
 
+def _anchor_index(items: list[dict[str, Any]], indices: list[int]) -> int:
+    """The member whose identity the card shows: the best-ranked own-work item, else the best-ranked."""
+    own = [index for index in indices if items[index]["criterion"] in OWN_WORK_CRITERIA]
+    return min(own or indices)
+
+
 def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """One item per linked group, at the group's best-ranked position; every other item unchanged.
 
-    The item is the best-ranked member in every displayed field (id, source_url, source_ref,
-    criterion and variables; the host checks them against the source's declaration), so a session
+    The item is one member, the anchor, in every displayed field (id, source_url, source_ref,
+    criterion and variables; the host checks them against the source's declaration): the best-ranked
+    own-work member (an authored PR criterion or an assigned issue), else the best-ranked one, so a
+    review-side PR anchors a card only when the group holds no own work. A session
     started from it binds to the member it shows, and its id hashes that member's URL. Its reason
     and draft prompt name every PR or issue in the group. A ranking swap inside a group, or the best
     member leaving, therefore re-keys the card once. An id hashes the canonical URL (plus the
@@ -2495,12 +2523,13 @@ def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     merged_at: dict[int, dict[str, Any]] = {}
     covered: set[int] = set()
     for indices in groups:
-        anchor_index = min(indices)
+        slot = min(indices)
+        anchor_index = _anchor_index(items, indices)
         order = _group_order(items, indices)
         anchor = items[anchor_index]
         is_stack = _is_stack_group(items, indices)
         prompt = _stack_prompt(items, order, anchor_index, is_stack=is_stack)
-        merged_at[anchor_index] = {
+        merged_at[slot] = {
             **anchor,
             "reason": _stack_reason(items, order, anchor) if is_stack else _linked_reason(items, order, anchor),
             "draft": {
@@ -2508,7 +2537,7 @@ def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "prompt": f"{UNTRUSTED} {clamp(prompt, PROMPT_BYTES - len(UNTRUSTED) - 1)}",
             },
         }
-        covered.update(index for index in indices if index != anchor_index)
+        covered.update(index for index in indices if index != slot)
     merged: list[dict[str, Any]] = []
     for index, item in enumerate(items):
         if index not in covered:

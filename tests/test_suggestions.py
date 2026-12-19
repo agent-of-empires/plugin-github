@@ -1293,8 +1293,10 @@ def test_a_stack_split_across_sides_keeps_one_card(monkeypatch):
     )
     assert len(items) == 1
     item = items[0]
-    assert item["source_ref"] == "acme/widgets#43"
-    assert item["reason"] == "Stack of 2 PRs: #42 -> #43; Review requested"
+    # The own-work member anchors the card, though the review request ranks higher.
+    assert item["source_ref"] == "acme/widgets#42"
+    assert item["criterion"] == "ci_failed"
+    assert item["reason"].startswith("Stack of 2 PRs: #42 -> #43; ")
     prompt = item["draft"]["prompt"]
     assert prompt.index("pull/42") < prompt.index("pull/43")
     assert suggestions.OWN_PR_BOUNDARY in prompt
@@ -1700,6 +1702,49 @@ def test_a_native_stack_with_a_missing_middle_member_keeps_base_upward_order(mon
     items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
     assert len(items) == 1
     assert "#1 -> #2 -> #4" in items[0]["reason"]
+
+
+def test_an_assigned_issue_anchors_a_card_over_a_review_request_that_cites_it(monkeypatch):
+    pr = _pr(number=42, url="https://github.com/acme/widgets/pull/42", body="Part of #7")
+    client = FakeClient({" review-requested:@me": [pr], "assignee:@me": [_issue(number=7, body="")]})
+    items = _fetch_items(
+        monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
+    )
+    assert len(items) == 1
+    assert items[0]["source_ref"] == "acme/widgets#7"
+    assert items[0]["criterion"] == "assigned_issues"
+
+
+def test_a_review_pr_anchors_a_card_that_holds_no_own_work(monkeypatch):
+    pr = _pr(number=42, url="https://github.com/acme/widgets/pull/42", body="")
+    other = _pr(number=43, url="https://github.com/acme/widgets/pull/43", body="See #42")
+    client = FakeClient({" review-requested:@me": [pr, other]})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1
+    assert items[0]["source_ref"] == "acme/widgets#42"
+    assert items[0]["criterion"] == "review_requested"
+
+
+def test_an_over_cap_group_drops_only_the_hubs_edges(monkeypatch):
+    closing = {"nodes": [{"number": 8, "url": "https://github.com/acme/widgets/issues/8"}]}
+    hub = _issue(number=7, url="https://github.com/acme/widgets/issues/7", body="")
+    other_issue = _issue(number=8, url="https://github.com/acme/widgets/issues/8", body="")
+    prs = [
+        _pr(number=42 + index, url=f"https://github.com/acme/widgets/pull/{42 + index}", body="Part of #7")
+        for index in range(suggestions.MAX_GROUP_SIZE + 1)
+    ]
+    prs[0]["closingIssuesReferences"] = closing
+    client = FakeClient({" review-requested:@me": prs, "assignee:@me": [hub, other_issue]})
+    items = _fetch_items(
+        monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
+    )
+    refs = {item["source_ref"] for item in items}
+    # #7 cites nobody but is cited by seven PRs: it is the hub, so those seven stay separate cards,
+    # while the direct pair PR #42 and issue #8 (Fixes #8) still shares one card.
+    assert "acme/widgets#7" in refs
+    assert len(items) == 1 + suggestions.MAX_GROUP_SIZE + 1
+    merged = [item for item in items if item["reason"].startswith("Linked 2 items")]
+    assert len(merged) == 1
 
 
 def test_a_closed_mention_holds_no_slot_before_the_cut(monkeypatch):
