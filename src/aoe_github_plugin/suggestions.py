@@ -781,9 +781,10 @@ def _open_states(client: GitHubClient, targets: list[tuple[str, int]]) -> dict[t
             repository = data.get(f"s{index}")
             node = repository.get("issueOrPullRequest") if isinstance(repository, dict) else None
             state = (node.get("issueState") or node.get("pullState")) if isinstance(node, dict) else None
-            if isinstance(state, str) and isinstance(node, dict):
+            if isinstance(state, str):
                 # A draft reports OPEN, so it gets its own state to fail the OPEN check.
-                states[target] = "DRAFT" if state == "OPEN" and node.get("pullDraft") is True else state
+                draft = isinstance(node, dict) and node.get("pullDraft") is True
+                states[target] = "DRAFT" if state == "OPEN" and draft else state
     return states
 
 
@@ -827,23 +828,6 @@ def _non_draft(prs: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
             yield pr
 
 
-def _pr_number_from_url(url: str) -> int:
-    """Extract the PR/issue number from a GitHub URL.
-
-    URLs are of the form:
-    https://github.com/owner/repo/pull/123
-    https://github.com/owner/repo/issues/456
-    """
-    try:
-        # Remove trailing slash if present
-        url = url.rstrip("/")
-        # The number is the last path component
-        return int(url.split("/")[-1])
-    except (ValueError, IndexError):
-        # Fallback: return a large number so it won't be chosen as anchor
-        return 10**9
-
-
 def _issue_variables(issue: dict[str, Any]) -> dict[str, str]:
     labels = [
         str(label.get("name")) for label in _nodes(issue, "labels") if isinstance(label, dict) and label.get("name")
@@ -853,6 +837,17 @@ def _issue_variables(issue: dict[str, Any]) -> dict[str, str]:
         "author": _login(issue.get("author")),
         "labels": ", ".join(labels),
     }
+
+
+def _item_id(criterion: str, url: str) -> str:
+    """Hash of the canonical URL, so one source keeps one id as it moves between criteria.
+
+    ``review_requested`` and ``re_review`` hash their criterion in as well: a re-review is new
+    work on a PR the viewer already reviewed, so it must not reuse the id the host's once-only
+    auto-start ledger saw for the review request.
+    """
+    key = f"{criterion}:{url}" if criterion in {"review_requested", "re_review"} else url
+    return hashlib.sha256(key.encode()).hexdigest()[:24]
 
 
 def _item(  # noqa: PLR0913 - one call site per criterion, keyword-only
@@ -879,10 +874,9 @@ def _item(  # noqa: PLR0913 - one call site per criterion, keyword-only
         "timestamp": str(timestamp or ""),
         **variables,
     }
-    # One source keeps one identity as it moves between criteria and stacks.
     # The host rejects the whole snapshot when one string exceeds its byte cap, so clamp them all.
     item: dict[str, Any] = {
-        "id": hashlib.sha256(url.encode()).hexdigest()[:24],
+        "id": _item_id(criterion, url),
         "title": clamp(title, TITLE_BYTES),
         "reason": clamp(reason, STRING_BYTES),
         "source_url": url,
@@ -1540,13 +1534,14 @@ def _stack_prompt(items: list[dict[str, Any]], order: list[int], anchor_index: i
 def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """One item per stack, at the stack's best-ranked position; every other item unchanged.
 
-    The card sits at the best-ranked member's position and keeps its criterion and variables
-    (the host checks them against the source's declaration), while its identity fields (id,
-    source_url, source_ref) come from the stack's lowest-numbered PR, so recency swaps do not
-    re-key the card. The id still changes if the lowest member leaves or a lower-numbered PR
-    joins. An id is the hash of the canonical URL alone (it once included the criterion), so
-    the first refresh after that change re-keys every existing suggestion once. It runs after revalidation, so the
-    members it merges are the ones GitHub still reports as open.
+    The card is the best-ranked member in every displayed field (source_url, source_ref, title,
+    criterion, variables, prompt), so a session started from it binds to the PR it shows. Only its
+    id differs: it hashes the stack's lowest-numbered PR URL, so recency swaps do not re-key the
+    card. The id still changes if the lowest member merges or closes, or a lower-numbered PR joins.
+    An id hashes the canonical URL (plus the criterion for ``review_requested`` and ``re_review``),
+    so the first refresh after the change from criterion-based ids re-keys every existing
+    suggestion once. It runs after revalidation, so the members it merges are the ones GitHub
+    still reports as open.
     """
     groups = _stack_groups(items)
     if not groups:
@@ -1558,7 +1553,7 @@ def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         # Anchor on the stack's lowest-numbered PR: membership changes (a member joining
         # or leaving) or recency swaps must not change the card's ID. Its canonical URL
         # is therefore stable even when members exchange `updatedAt` order.
-        anchor_index = min(indices, key=lambda i: _pr_number_from_url(items[i]["source_url"]))
+        anchor_index = min(indices, key=lambda i: (_state_target(items[i]) or ("", 0))[1])
         # ``items`` is already rank-sorted, so the earliest index in the group is the
         # best-ranked member.
         best_index = min(indices)
@@ -1566,9 +1561,7 @@ def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         prompt = _stack_prompt(items, order, best_index)
         merged_item = {
             **items[best_index],
-            "id": items[anchor_index]["id"],
-            "source_url": items[anchor_index]["source_url"],
-            "source_ref": items[anchor_index]["source_ref"],
+            "id": _item_id(items[best_index]["criterion"], items[anchor_index]["source_url"]),
             "reason": _stack_reason(items, order, items[best_index]),
             "draft": {
                 **items[best_index]["draft"],

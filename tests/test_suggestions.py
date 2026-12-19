@@ -222,6 +222,29 @@ def test_review_requested_reason_does_not_repeat_the_provider_name():
     assert items[0]["reason"] == "Review requested"
 
 
+def _rr_id(url):
+    return hashlib.sha256(f"review_requested:{url}".encode()).hexdigest()[:24]
+
+
+def test_re_review_has_a_different_id_than_a_review_request_for_the_same_pr():
+    args = {
+        "repo": "acme/widgets",
+        "number": 42,
+        "kind": "pr",
+        "title": "t",
+        "body": "",
+        "timestamp": "",
+        "reason": "",
+        "variables": {},
+        "draft_title": "t",
+        "prompt": "",
+    }
+    requested = suggestions._item("review_requested", **args)
+    again = suggestions._item("re_review", **args)
+    own = suggestions._item("ci_failed", **args)
+    assert len({requested["id"], again["id"], own["id"]}) == 3
+
+
 def test_pr_identity_is_the_canonical_url_across_criterion_transitions():
     # The same PR moves from changes_requested (with a conflict) to merge_conflict alone.
     both = suggestions._discover(
@@ -270,7 +293,7 @@ def test_stacked_pr_card_identity_uses_the_anchor_canonical_url(monkeypatch):
     items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
     assert len(items) == 1
     url = "https://github.com/acme/widgets/pull/42"
-    assert items[0]["id"] == hashlib.sha256(url.encode()).hexdigest()[:24]
+    assert items[0]["id"] == _rr_id(url)
 
 
 @pytest.mark.parametrize(
@@ -1478,10 +1501,12 @@ def test_stack_anchor_uses_lowest_number_not_best_rank(monkeypatch):
     client = FakeClient({" review-requested:@me": [bottom, top]})
     items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
     assert len(items) == 1
-    assert items[0]["id"] == hashlib.sha256(b"https://github.com/acme/widgets/pull/42").hexdigest()[:24]
-    assert items[0]["source_url"] == "https://github.com/acme/widgets/pull/42"
-    # Ranking data stays the best-ranked member's, not the anchor's.
+    assert items[0]["id"] == _rr_id("https://github.com/acme/widgets/pull/42")
+    # Every displayed field is the best-ranked member's, so the card is one coherent PR.
+    assert items[0]["source_url"] == "https://github.com/acme/widgets/pull/43"
+    assert items[0]["source_ref"] == "acme/widgets#43"
     assert items[0]["variables"]["pr_number"] == "43"
+    assert items[0]["variables"]["url"] == items[0]["source_url"]
 
     # Regression: same two PRs swap `updatedAt` order but the card keeps its identity
     # because it hashes the lowest-numbered member's URL, not the best-ranked one.
@@ -1503,8 +1528,7 @@ def test_stack_anchor_uses_lowest_number_not_best_rank(monkeypatch):
         items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
         assert len(items) == 1
         ids.append(items[0]["id"])
-    expected = hashlib.sha256(b"https://github.com/acme/widgets/pull/42").hexdigest()[:24]
-    assert ids[0] == ids[1] == expected
+    assert ids[0] == ids[1] == _rr_id("https://github.com/acme/widgets/pull/42")
 
 
 def test_an_item_whose_state_cannot_be_read_is_dropped(monkeypatch):

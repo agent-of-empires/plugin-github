@@ -97,14 +97,17 @@ must be the repository's own, since a fork's branch of the same name is not it;
 the upper PR may come from a fork, because its base names a branch the repository
 really has. Grouping happens within one side of the review, your
 own PRs together and the PRs you are reviewing together, so one card's draft
-prompt keeps one boundary. The item keeps the best-ranked member's position,
-criterion and variables (the host checks those against the source's declaration),
-while its `id` and `source_url` come from the stack's lowest-numbered PR, so a recency
-swap does not re-key it (the id still changes if that PR leaves or a lower-numbered PR
-joins). A suggestion's `id` hashes only its canonical URL, so one PR keeps one id as
-its criterion changes; upgrading from the older criterion-based ids re-keys every
-existing suggestion once, and the host's once-only ledger treats the backlog as new
-a single time;
+prompt keeps one boundary. The item is the best-ranked member in every displayed
+field (position, criterion, variables, `source_url`, `source_ref`), so a session
+started from it binds to the PR it shows (the host checks the criterion and variables
+against the source's declaration). Only its `id` differs: it hashes the stack's
+lowest-numbered PR URL, so a recency swap does not re-key the card; the id changes
+if that PR merges or closes or a lower-numbered PR joins. A suggestion's `id` hashes
+its canonical URL, so one PR keeps one id as its criterion changes, except that
+`review_requested` and `re_review` also hash their criterion so a re-review still
+auto-starts. Upgrading from the older criterion-based ids re-keys every existing
+suggestion once, and the host's once-only ledger treats the backlog as new a single
+time (no `previous_ids` until the host supports them);
 its `reason` lists the stack's PRs from the base branch upward and its draft
 prompt carries every member's requirement in that order, shortening the URL list
 rather than the draft-only boundary if the stack is too large to name in full. A
