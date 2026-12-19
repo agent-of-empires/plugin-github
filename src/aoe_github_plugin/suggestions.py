@@ -149,7 +149,7 @@ CRITERIA: tuple[str, ...] = (
 # Repository permissions that make an incoming issue the viewer's to triage. ADMIN covers a repository
 # they own (including their own account), MAINTAIN one they help run.
 NEW_ISSUE_PERMISSIONS = frozenset({"ADMIN", "MAINTAIN"})
-# A group linked by references that is larger than this publishes as separate cards (a stack is exempt).
+# A group of more than this many units (a whole stack counts as one) publishes as separate cards.
 MAX_GROUP_SIZE = 6
 # Criteria served by the single ``author:@me`` PR search, in reason order.
 AUTHORED_CRITERIA: tuple[str, ...] = ("changes_requested", "review_thread_reply", "merge_conflict", "ci_failed")
@@ -1922,6 +1922,10 @@ def _union_references(
     issue from fusing unrelated items.
     """
     closing_owner: dict[tuple[str, tuple[str, int]], int] = {}
+
+    def capped(index: int) -> bool:
+        return bool(_item_info(items[index]).get("reference_capped"))
+
     for index, item in enumerate(items):
         for raw_ref in _item_info(item).get("links") or []:
             ref = _canonical_identity(raw_ref)
@@ -1929,13 +1933,16 @@ def _union_references(
                 continue
             target = identities.get(ref)
             # A reference joins items of one repository only: a session works in one checkout.
-            if target is not None and target != index and ref[0] == _item_repo(item):
+            if target is None or target == index or ref[0] != _item_repo(item):
+                continue
+            if not (capped(index) or capped(target)):
                 union(index, target)
         for closing in _closing_links(item):
             # Keyed by the item's repository too: two repositories' PRs never share a card.
             key = (_item_repo(item), closing)
             if key in closing_owner:
-                union(index, closing_owner[key])
+                if not (capped(index) or capped(closing_owner[key])):
+                    union(index, closing_owner[key])
             else:
                 closing_owner[key] = index
 
@@ -1979,15 +1986,19 @@ def _stack_groups(items: list[dict[str, Any]]) -> list[list[int]]:
     groups: list[list[int]] = []
     structural: list[int] | None = None
     for indices in full:
-        if len(indices) <= MAX_GROUP_SIZE:
-            groups.append(indices)
-            continue
-        # A group above the cap is too broad to be one task (a tracking issue many items cite):
-        # its references are dropped, but a stack inside it stays one card, however long.
         structural = structural or _stack_roots(items, references=False)
         by_root: dict[int, list[int]] = {}
         for index in indices:
             by_root.setdefault(structural[index], []).append(index)
+        # The cap counts units, a whole stack being one, so a long stack plus its issue still merges.
+        if len(by_root) <= MAX_GROUP_SIZE:
+            groups.append(indices)
+            continue
+        # A group above the cap is too broad to be one task (a tracking issue many items cite): its
+        # references are dropped for good (the flag keeps a later, partial regrouping from merging
+        # the survivors of a cut), but a stack inside it stays one card, however long.
+        for index in indices:
+            _item_info(items[index])["reference_capped"] = True
         groups.extend(by_root.values())
     return [group for group in groups if len(group) > 1]
 
@@ -2207,7 +2218,11 @@ def _include_native_stack_members(kept: list[dict[str, Any]], candidates: list[d
             if not isinstance(candidate_info, dict):
                 next_remaining.append(item)
                 continue
-            links = {link for link in map(_canonical_identity, candidate_info.get("links") or []) if link}
+            links = {
+                link
+                for link in map(_canonical_identity, candidate_info.get("links") or [])
+                if link and link[0] == _item_repo(item)
+            }
             if identity in admitted or links & admitted.keys():
                 admitted_ids.add(id(item))
                 admitted[identity] = candidate_info

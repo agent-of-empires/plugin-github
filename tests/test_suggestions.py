@@ -1633,6 +1633,25 @@ def test_two_prs_in_different_repositories_closing_one_issue_stay_separate(monke
     assert len(items) == 2
 
 
+def test_a_long_stack_and_its_issue_still_merge_above_the_size_cap(monkeypatch):
+    count = suggestions.MAX_GROUP_SIZE + 2
+    prs = [
+        _pr(
+            number=42 + index,
+            url=f"https://github.com/acme/widgets/pull/{42 + index}",
+            headRefName=f"part-{index}",
+            baseRefName="main" if index == 0 else f"part-{index - 1}",
+            body="Fixes #7" if index == 0 else "",
+        )
+        for index in range(count)
+    ]
+    client = FakeClient({" review-requested:@me": prs, "assignee:@me": [_issue(number=7, body="")]})
+    items = _fetch_items(
+        monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
+    )
+    assert len(items) == 1
+
+
 def test_a_closed_mention_holds_no_slot_before_the_cut(monkeypatch):
     client = FakeClient(
         {"assignee:@me": [_issue(number=7)]},
