@@ -1815,6 +1815,53 @@ def test_prs_sharing_a_long_lived_base_branch_are_not_a_stack(monkeypatch):
     assert len(items) == 4
 
 
+def test_sibling_prs_that_reference_each_other_are_not_labeled_a_stack(monkeypatch):
+    release = _pr(
+        number=42,
+        url="https://github.com/acme/widgets/pull/42",
+        headRefName="develop",
+        baseRefName="main",
+        body="Includes #43 #44",
+    )
+    features = [
+        _pr(
+            number=43 + index,
+            url=f"https://github.com/acme/widgets/pull/{43 + index}",
+            headRefName=f"feature-{index}",
+            baseRefName="develop",
+        )
+        for index in range(2)
+    ]
+    client = FakeClient({" review-requested:@me": [release, *features]})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1
+    assert items[0]["reason"].startswith("Linked 3 items: ")
+    assert "Stack of" not in items[0]["reason"]
+
+
+def test_a_shared_base_stays_unlinked_after_the_cut_drops_a_sibling(monkeypatch):
+    release = _pr(
+        number=42,
+        url="https://github.com/acme/widgets/pull/42",
+        headRefName="develop",
+        baseRefName="main",
+    )
+    features = [
+        _pr(
+            number=43 + index,
+            url=f"https://github.com/acme/widgets/pull/{43 + index}",
+            headRefName=f"feature-{index}",
+            baseRefName="develop",
+        )
+        for index in range(2)
+    ]
+    other = _pr(number=50, url="https://github.com/acme/widgets/pull/50", headRefName="x", baseRefName="main")
+    client = FakeClient({" review-requested:@me": [release, features[0], features[1], other]})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="", limit_raw=2)
+    assert len(items) == 2
+    assert all(not item["reason"].startswith("Stack of") for item in items)
+
+
 def test_a_closed_mention_holds_no_slot_before_the_cut(monkeypatch):
     client = FakeClient(
         {"assignee:@me": [_issue(number=7)]},

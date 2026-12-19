@@ -1857,43 +1857,41 @@ def _item_identity(item: dict[str, Any]) -> tuple[str, int] | None:
     return (target[0].lower(), target[1]) if target is not None else None
 
 
-def _stack_pair(first: dict[str, Any], second: dict[str, Any]) -> bool:
-    """Whether two PR items belong to one stack by membership or branch lineage."""
-    first_info, second_info = _item_info(first), _item_info(second)
-    first_key, second_key = first_info.get("stack_key"), second_info.get("stack_key")
-    if first_key is not None and first_key == second_key:
-        return True
-    first_identity, second_identity = _item_identity(first), _item_identity(second)
-    if first_identity in (second_info.get("stack_members") or []):
-        return True
-    if second_identity in (first_info.get("stack_members") or []):
-        return True
-    first_link, second_link = _stack_link(first), _stack_link(second)
-    if first_link is None or second_link is None or first_link[0].lower() != second_link[0].lower():
-        return False
-    return (first_link[0].lower() == first_link[1].lower() and first_link[2] == second_link[3]) or (
-        second_link[0].lower() == second_link[1].lower() and second_link[2] == first_link[3]
-    )
-
-
-def _union_branch_links(links: list[tuple[str, str, str, str] | None], union: Callable[[int, int], None]) -> None:
+def _union_branch_links(
+    links: list[tuple[str, str, str, str] | None],
+    union: Callable[[int, int], None],
+    shared_base: set[int] | None = None,
+) -> None:
     heads: dict[tuple[str, str], list[int]] = {}
     for index, link in enumerate(links):
         # Only a head branch in the destination repository can be another PR's base.
         if link is not None and link[0].lower() == link[1].lower():
             heads.setdefault((link[0].lower(), link[2]), []).append(index)
-    # A stack is a chain: a branch several PRs are based on (``develop``, a release branch) is a
-    # shared base, not a parent, so it joins nothing.
+    for index, link in enumerate(links):
+        if link is None or index in (shared_base or ()):
+            continue
+        for base_index in heads.get((link[0].lower(), link[3]), []):
+            if base_index != index:
+                union(base_index, index)
+
+
+def _shared_base_members(items: list[dict[str, Any]]) -> set[int]:
+    """PRs whose base branch several candidates are based on: a shared base (``develop``, a release
+    branch), not a stack parent, so it joins nothing. The flag stays on the item, so a later regrouping
+    of a cut's survivors keeps the verdict the full candidate set gave."""
+    links = [_stack_link(item) for item in items]
     children: dict[tuple[str, str], int] = {}
     for link in links:
         if link is not None:
             key = (link[0].lower(), link[3])
             children[key] = children.get(key, 0) + 1
+    shared: set[int] = set()
     for index, link in enumerate(links):
-        if link is not None and children[(link[0].lower(), link[3])] == 1:
-            for base_index in heads.get((link[0].lower(), link[3]), []):
-                if base_index != index:
-                    union(base_index, index)
+        info = _item_info(items[index])
+        if link is not None and (info.get("shared_base") or children[(link[0].lower(), link[3])] > 1):
+            info["shared_base"] = True
+            shared.add(index)
+    return shared
 
 
 def _union_stack_members(
@@ -1993,7 +1991,7 @@ def _stack_roots(items: list[dict[str, Any]], *, references: bool = True) -> lis
             parent[roots[1]] = roots[0]
 
     identities = _item_identities(items)
-    _union_branch_links([_stack_link(item) for item in items], union)
+    _union_branch_links([_stack_link(item) for item in items], union, _shared_base_members(items))
     _union_stack_members(items, identities, union)
     if references:
         _union_references(items, identities, union)
@@ -2135,21 +2133,8 @@ def _is_stack_group(items: list[dict[str, Any]], indices: list[int]) -> bool:
     """Whether stack or branch edges alone connect every member of the group."""
     if not all(_item_kind(items[index]) == "pr" for index in indices) or len(indices) < 2:
         return False
-    parent = {index: index for index in indices}
-
-    def find(index: int) -> int:
-        while parent[index] != index:
-            parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
-
-    for first in range(len(indices)):
-        for second in range(first + 1, len(indices)):
-            if _stack_pair(items[indices[first]], items[indices[second]]):
-                roots = find(indices[first]), find(indices[second])
-                if roots[0] != roots[1]:
-                    parent[roots[1]] = roots[0]
-    return len({find(index) for index in indices}) == 1
+    structural = _stack_roots(items, references=False)
+    return len({structural[index] for index in indices}) == 1
 
 
 def _native_stack_numbers(response: Any, number: int) -> list[int] | None:
