@@ -97,8 +97,16 @@ must be the repository's own, since a fork's branch of the same name is not it;
 the upper PR may come from a fork, because its base names a branch the repository
 really has. Grouping happens within one side of the review, your
 own PRs together and the PRs you are reviewing together, so one card's draft
-prompt keeps one boundary. The item keeps the best-ranked member's identity,
-criterion and variables (the host checks those against the source's declaration);
+prompt keeps one boundary. The item is the best-ranked member in every displayed
+field (position, criterion, variables, `source_url`, `source_ref`), so a session
+started from it binds to the PR it shows, and its `id` hashes that PR's URL. A
+ranking swap inside the stack (or the best-ranked PR merging) therefore re-keys the
+card once. A suggestion's `id` hashes its canonical URL, so one PR keeps one id as
+its criterion changes, except that `review_requested` and `re_review` also hash their
+criterion so a re-review still auto-starts. Upgrading from the older criterion-based ids re-keys every existing
+suggestion except `review_requested` and `re_review` (whose ids do not change) once: the host keys its once-only auto-start ledger, dismissals and
+session links by `id`, so the backlog counts as new a single time (no `previous_ids`
+until the host supports them);
 its `reason` lists the stack's PRs from the base branch upward and its draft
 prompt carries every member's requirement in that order, shortening the URL list
 rather than the draft-only boundary if the stack is too large to name in full. A
