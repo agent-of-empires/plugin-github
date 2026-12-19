@@ -1546,7 +1546,9 @@ def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not groups:
         return items
     merged_items: list[dict[str, Any]] = []
+    merged_index: set[int] = set()
     for indices in groups:
+        merged_index.update(indices)
         # Anchor on the stack's lowest-numbered PR: membership changes (a member joining
         # or leaving) or recency swaps must not change the card's ID. Its canonical URL
         # is therefore stable even when members exchange `updatedAt` order.
@@ -1568,6 +1570,8 @@ def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             },
         }
         merged_items.append(merged_item)
+    # Items outside any stack pass through unchanged.
+    merged_items.extend(item for index, item in enumerate(items) if index not in merged_index)
     return merged_items
 
 
