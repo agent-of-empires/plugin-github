@@ -1481,7 +1481,10 @@ def _complete_timeline(client: GitHubClient, node: dict[str, Any]) -> dict[str, 
         node_id = node.get("id")
         if not isinstance(node_id, str) or not isinstance(cursor, str):
             raise TypeError("GitHub returned an invalid timeline cursor")
-        detail = _data(client.post_graphql(_TIMELINE_LINKS_PAGE_QUERY, {"id": node_id, "after": cursor})).get("node")
+        detail = _data(
+            client.post_graphql(_TIMELINE_LINKS_PAGE_QUERY, {"id": node_id, "after": cursor}),
+            null_targets=frozenset({"node"}),
+        ).get("node")
         connection = detail.get("timelineItems") if isinstance(detail, dict) else None
         if not isinstance(connection, dict) or not isinstance(connection.get("nodes"), list):
             logging.getLogger(__name__).warning(
@@ -1630,7 +1633,8 @@ def _stack_fields(node: dict[str, Any], repo: str, identity: tuple[str, int] | N
     if isinstance(raw, list):
         raw = {"pull_requests": raw}
     if not isinstance(raw, dict):
-        return {}
+        # A present ``stack: null`` is GitHub's answer that the PR is in no stack, so the REST lookup is skipped.
+        return {"stack_resolved": True} if "stack" in node and node["stack"] is None else {}
     members, positions = _stack_members(raw, repo)
     if not members:
         return {}
@@ -1741,7 +1745,7 @@ def _apply_pr_detail(info: dict[str, Any], detail: dict[str, Any], repo: str, id
         if isinstance(repo_name, str) and repo_name:
             info["repo"] = repo_name
     if "stack" in detail:
-        for key in ("stack_key", "stack_members", "position", "stack_order"):
+        for key in ("stack_key", "stack_members", "position", "stack_order", "stack_resolved"):
             info.pop(key, None)
         info.update(_stack_fields(detail, repo, identity))
 
@@ -2040,7 +2044,7 @@ def _fetch_native_stack(client: GitHubClient, repo: str, number: int) -> list[tu
         except TypeError:
             response = client.get_json(path, params)
     except RateLimitedError:
-        refresh.arm_backoff("rest")
+        # Optional enrichment: back off this lookup only, never the primary REST gate.
         _native_stack_backoff[host] = now + NATIVE_STACK_TTL
         return None
     except (GitHubError, KeyError, TypeError):
@@ -2094,7 +2098,7 @@ def _attach_native_stacks(
 def _attach_native_stack(client: GitHubClient, info: dict[str, Any], repo: str) -> None:
     """Fill one PR item's native stack fields when the REST lookup reports a stack."""
     number = info.get("number")
-    if not isinstance(number, int) or info.get("stack_key") is not None:
+    if not isinstance(number, int) or info.get("stack_key") is not None or info.get("stack_resolved"):
         return
     members = _fetch_native_stack(client, str(info.get("repo")), number)
     if not members:

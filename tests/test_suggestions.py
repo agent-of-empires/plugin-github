@@ -1523,6 +1523,42 @@ def test_an_unrelated_pair_citing_one_epic_stays_separate(monkeypatch):
     assert {item["source_ref"] for item in items} == {"acme/widgets#42", "acme/widgets#43"}
 
 
+def test_two_prs_closing_the_same_issue_share_one_card(monkeypatch):
+    closing = {"nodes": [{"number": 100, "url": "https://github.com/acme/widgets/issues/100"}]}
+    first = _pr(number=42, url="https://github.com/acme/widgets/pull/42", closingIssuesReferences=closing)
+    second = _pr(number=43, url="https://github.com/acme/widgets/pull/43", closingIssuesReferences=closing)
+    client = FakeClient({" review-requested:@me": [first, second]})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1
+
+
+def test_a_pr_outside_every_native_stack_skips_the_rest_stack_lookup(monkeypatch):
+    first = _pr(number=42, url="https://github.com/acme/widgets/pull/42", stack=None)
+    second = _pr(number=43, url="https://github.com/acme/widgets/pull/43", stack=None)
+    client = FakeClient({" review-requested:@me": [first, second]})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 2
+    assert [path for path, _, _ in client.rest if path.endswith("/stacks")] == []
+
+
+def test_a_not_found_timeline_continuation_drops_the_item(monkeypatch):
+    issue = _issue(number=7, body="")
+    issue["id"] = "ISSUE_7"
+    issue["timelineItems"] = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}
+    pr = _pr(body="")
+    client = FakeClient({" review-requested:@me": [pr], "assignee:@me": [issue]})
+    client.timeline_pages = [
+        {
+            "data": {"rateLimit": {"cost": 1, "remaining": 4000}, "node": None},
+            "errors": [{"type": "NOT_FOUND", "path": ["node"], "message": "gone"}],
+        }
+    ]
+    items = _fetch_items(
+        monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
+    )
+    assert [item["source_ref"] for item in items] == ["acme/widgets#42"]
+
+
 def test_a_timeline_cross_reference_groups_without_body_or_closing_fields(monkeypatch):
     issue = _issue(body="")
     issue["timelineItems"] = {
@@ -1915,7 +1951,7 @@ def test_optional_stack_requests_stop_after_a_rate_limit(monkeypatch):
     client = Client({" review-requested:@me": [bottom, top]})
     _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
     assert len(calls) == 1
-    assert armed == ["rest"]
+    assert armed == []
 
 
 def test_optional_stack_requests_skip_while_the_rest_backoff_is_armed(monkeypatch):
