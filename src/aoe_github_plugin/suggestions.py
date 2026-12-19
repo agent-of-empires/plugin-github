@@ -160,7 +160,7 @@ _CONTEXT_FIELDS = f"""nodes {{
           ... on StatusContext {{ __typename context state createdAt }}
         }} {_PAGE_INFO}"""
 _PR_FIELDS = """
-        id number title body url updatedAt headRefName baseRefName
+        id number title body url updatedAt headRefName baseRefName isDraft
         repository { nameWithOwner }
         headRepository { nameWithOwner }
         author { login }
@@ -1536,38 +1536,39 @@ def _stack_prompt(items: list[dict[str, Any]], order: list[int], anchor_index: i
 def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """One item per stack, at the stack's best-ranked position; every other item unchanged.
 
-    The item keeps the best-ranked member's identity, criterion and variables (the host
-    checks them against the source's declaration), and its reason and draft prompt name
-    every PR in the stack. It runs after revalidation, so the members it merges are the
-    ones GitHub still reports as open.
+    The card keeps the best-ranked member's criterion and variables (the host checks them
+    against the source's declaration), while its identity fields (id, source_url,
+    source_ref) come from the stable anchor: the stack's lowest-numbered PR, so membership
+    changes or recency swaps do not re-key the card. It runs after revalidation, so the
+    members it merges are the ones GitHub still reports as open.
     """
     groups = _stack_groups(items)
     if not groups:
         return items
-    merged_at: dict[int, dict[str, Any]] = {}
-    covered: set[int] = set()
+    merged_items: list[dict[str, Any]] = []
     for indices in groups:
         # Anchor on the stack's lowest-numbered PR: membership changes (a member joining
-        # or leaving) or recency swaps must not change the card's ID. The anchor's own
-        # canonical URL is therefore stable even when members exchange `updatedAt` order.
+        # or leaving) or recency swaps must not change the card's ID. Its canonical URL
+        # is therefore stable even when members exchange `updatedAt` order.
         anchor_index = min(indices, key=lambda i: _pr_number_from_url(items[i]["source_url"]))
+        # ``items`` is already rank-sorted, so the earliest index in the group is the
+        # best-ranked member.
+        best_index = min(indices)
         order = _stack_order(items, indices)
-        anchor = items[anchor_index]
-        prompt = _stack_prompt(items, order, anchor_index)
-        merged_at[anchor_index] = {
-            **anchor,
-            "reason": _stack_reason(items, order, anchor),
+        prompt = _stack_prompt(items, order, best_index)
+        merged_item = {
+            **items[best_index],
+            "id": items[anchor_index]["id"],
+            "source_url": items[anchor_index]["source_url"],
+            "source_ref": items[anchor_index]["source_ref"],
+            "reason": _stack_reason(items, order, items[best_index]),
             "draft": {
-                **anchor["draft"],
+                **items[best_index]["draft"],
                 "prompt": f"{UNTRUSTED} {clamp(prompt, PROMPT_BYTES - len(UNTRUSTED) - 1)}",
             },
         }
-        covered.update(index for index in indices if index != anchor_index)
-    merged: list[dict[str, Any]] = []
-    for index, item in enumerate(items):
-        if index not in covered:
-            merged.append(merged_at.get(index, item))
-    return merged
+        merged_items.append(merged_item)
+    return merged_items
 
 
 def _rank(  # noqa: PLR0913 - keyword-only scope plumbing

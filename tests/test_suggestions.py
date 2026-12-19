@@ -1457,6 +1457,22 @@ def test_a_draft_pull_request_is_excluded_even_when_open(monkeypatch):
     assert _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="") == []
 
 
+def test_stack_anchor_uses_lowest_number_not_best_rank(monkeypatch):
+    # #43 has the newest updatedAt (best-ranked), but #42 keeps the card identity.
+    bottom = _pr(number=42, url="https://github.com/acme/widgets/pull/42", headRefName="part-1")
+    top = _pr(
+        number=43,
+        url="https://github.com/acme/widgets/pull/43",
+        headRefName="part-2",
+        baseRefName="part-1",
+        updatedAt="2026-10-22T10:00:00Z",
+    )
+    client = FakeClient({" review-requested:@me": [bottom, top]})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1
+    assert items[0]["id"] == hashlib.sha256(b"https://github.com/acme/widgets/pull/42").hexdigest()[:24]
+
+
 def test_an_item_whose_state_cannot_be_read_is_dropped(monkeypatch):
     client = FakeClient({"review-requested:@me": [_pr()]}, states={"acme/widgets#42": None})
     assert _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="") == []
