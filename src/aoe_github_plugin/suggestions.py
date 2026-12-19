@@ -166,7 +166,7 @@ _LINKED_REFERENCE_FIELDS = (
 )
 _TIMELINE_ITEM_TYPES = "[CROSS_REFERENCED_EVENT, CONNECTED_EVENT, DISCONNECTED_EVENT]"
 _TIMELINE_EVENT_FIELDS = (
-    "nodes { __typename createdAt "
+    "nodes { __typename "
     f"... on CrossReferencedEvent {{ source {_LINKED_REFERENCE_FIELDS} target {_LINKED_REFERENCE_FIELDS} }} "
     f"... on ConnectedEvent {{ subject {_LINKED_REFERENCE_FIELDS} }} "
     f"... on DisconnectedEvent {{ subject {_LINKED_REFERENCE_FIELDS} }} "

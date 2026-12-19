@@ -122,8 +122,8 @@ shortening the URL list rather than the draft-only boundary if the group is too
 large to name in full. A group costs one slot of `suggestion_limit`, and every
 member is revalidated before the card is assembled, so a member that merged or
 closed meanwhile drops out alone and the rest still publish. Only items that
-matched an enabled criterion are grouped, so a missing intermediate PR splits what
-would otherwise be one card. Draft PRs are not suggested, so they never join a card.
+matched an enabled criterion are grouped, so a missing intermediate PR splits a
+branch-lineage stack (a native stack keeps it together). Draft PRs are not suggested, so they never join a card.
 
 Scope: `suggestion_repositories` (comma-separated `owner/repo`) and
 `suggestion_organizations` restrict the personal criteria, i.e. every criterion

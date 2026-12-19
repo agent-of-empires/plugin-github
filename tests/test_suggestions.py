@@ -1594,6 +1594,9 @@ def test_grouping_queries_select_timeline_cross_references():
         assert "CONNECTED_EVENT" in query
         assert "DISCONNECTED_EVENT" in query
         assert "pageInfo" in query
+    # timelineItems.nodes is a union: a field selected directly on it makes GitHub reject the document.
+    assert "nodes { __typename createdAt" not in suggestions._TIMELINE_LINKS_FIELD
+    assert "createdAt" not in suggestions._TIMELINE_EVENT_FIELDS
 
 
 def test_a_timeline_link_on_a_later_page_groups_the_items(monkeypatch):
