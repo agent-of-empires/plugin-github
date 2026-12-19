@@ -1765,6 +1765,34 @@ def test_an_unreadable_cross_organization_link_does_not_fail_the_search():
         suggestions._data(envelope)
 
 
+def test_references_inside_a_stack_do_not_make_it_the_hub(monkeypatch):
+    size = 5
+    stack = [
+        _pr(
+            number=42 + index,
+            url=f"https://github.com/acme/widgets/pull/{42 + index}",
+            headRefName=f"part-{index}",
+            baseRefName="main" if index == 0 else f"part-{index - 1}",
+            body="See " + " ".join(f"#{42 + other}" for other in range(size) if other != index),
+        )
+        for index in range(size)
+    ]
+    stack[0]["closingIssuesReferences"] = {"nodes": [{"number": 8, "url": "https://github.com/acme/widgets/issues/8"}]}
+    cited = [
+        _pr(number=60 + index, url=f"https://github.com/acme/widgets/pull/{60 + index}", body="")
+        for index in range(suggestions.MAX_GROUP_SIZE + 1)
+    ]
+    cites = [*(60 + index for index in range(len(cited))), 42]
+    epic = _issue(number=9, url="https://github.com/acme/widgets/issues/9", body=" ".join(f"#{n}" for n in cites))
+    closed = _issue(number=8, url="https://github.com/acme/widgets/issues/8", body="")
+    client = FakeClient({" review-requested:@me": [*stack, *cited], "assignee:@me": [epic, closed]})
+    items = _fetch_items(
+        monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
+    )
+    # The epic is the hub. The stack and the issue it closes stay one card; the cited PRs stay separate.
+    assert len(items) == 1 + 1 + len(cited)
+
+
 def test_a_closed_mention_holds_no_slot_before_the_cut(monkeypatch):
     client = FakeClient(
         {"assignee:@me": [_issue(number=7)]},

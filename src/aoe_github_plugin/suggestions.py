@@ -2013,7 +2013,7 @@ def _stack_groups(items: list[dict[str, Any]]) -> list[list[int]]:
             hub
             for group in groups
             if len({structural[index] for index in group}) > MAX_GROUP_SIZE
-            for hub in [_reference_hub(items, group, pairs)]
+            for hub in [_reference_hub(items, group, pairs, structural)]
             if hub is not None
         ]
         if not hubs:
@@ -2024,11 +2024,18 @@ def _stack_groups(items: list[dict[str, Any]]) -> list[list[int]]:
     return [group for group in groups if len(group) > 1]
 
 
-def _reference_hub(items: list[dict[str, Any]], group: list[int], pairs: list[tuple[int, int]]) -> int | None:
-    """The member of ``group`` with the most live reference edges (lowest index on a tie)."""
+def _reference_hub(
+    items: list[dict[str, Any]], group: list[int], pairs: list[tuple[int, int]], structural: list[int]
+) -> int | None:
+    """The member of ``group`` with the most live reference edges (lowest index on a tie).
+
+    Edges inside one stack do not count: they never join units, so they cannot make a hub.
+    """
     members = set(group)
     degree: dict[int, int] = {}
     for first, second in pairs:
+        if structural[first] == structural[second]:
+            continue
         if first in members and second in members and not (_is_capped(items, first) or _is_capped(items, second)):
             degree[first] = degree.get(first, 0) + 1
             degree[second] = degree.get(second, 0) + 1
