@@ -1496,9 +1496,6 @@ def test_stack_anchor_uses_lowest_number_not_best_rank(monkeypatch):
     assert ids[0] == ids[1] == expected
 
 
-
-
-
 def test_an_item_whose_state_cannot_be_read_is_dropped(monkeypatch):
     client = FakeClient({"review-requested:@me": [_pr()]}, states={"acme/widgets#42": None})
     assert _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="") == []
