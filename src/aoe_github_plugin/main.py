@@ -288,6 +288,7 @@ class Runtime:
         self._ignore_bot_approval_recommendations = False
         self._ignored_commenters = graphql.parse_ignored_commenters(DEFAULT_IGNORED_COMMENTERS)
         self._owner_accounts: OwnerAccounts = ()
+        self._held_requests: list[dict[str, Any]] | None = None
         self._next_network: float | None = None
         # Own deadline: session refreshes re-arm the network tick and must not postpone discovery.
         self._next_suggestions: float | None = None
@@ -349,6 +350,9 @@ class Runtime:
         if method == SUGGESTIONS_CHECKS_RUN:
             # Also a notification: the host only sends it when the user asks to recheck.
             self._checks_due = True
+            return
+        if self._held_requests is not None:
+            self._held_requests.append(msg)
             return
         try:
             result = dispatch(method, params, trusted=self.trusted_hosts, env=self.env, accounts=self._owner_accounts)
@@ -671,6 +675,13 @@ class Runtime:
             return graphql.parse_ignored_commenters(result["value"])
         return self._ignored_commenters
 
+    def load_owner_accounts(self) -> None:
+        self._held_requests = []
+        self._owner_accounts = self.resolve_owner_accounts()
+        held, self._held_requests = self._held_requests, None
+        for msg in held:
+            self.handle_inbound(msg)
+
     def resolve_owner_accounts(self) -> OwnerAccounts:
         if self.stopped:
             return self._owner_accounts
@@ -879,6 +890,7 @@ class Runtime:
 
     def run(self) -> None:
         threading.Thread(target=self._read_stdin, daemon=True).start()
+        self.load_owner_accounts()
         # Resolve chip-visibility settings before the first push so the startup
         # row reflects the user's choices, not the all-on default.
         self._chip_flags = self.resolve_chip_flags()
@@ -886,7 +898,6 @@ class Runtime:
         self._dense_glyphs = self.resolve_dense_glyphs()
         self._ignore_submodules = self.resolve_ignore_submodules()
         self._required_checks_only = self.resolve_required_checks_only()
-        self._owner_accounts = self.resolve_owner_accounts()
         # Paint last-known data instantly from the persisted snapshot, then run
         # the (cold, serial) network refresh that replaces it. One session list
         # feeds both so startup makes a single sessions.list call.

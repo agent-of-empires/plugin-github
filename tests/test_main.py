@@ -1022,6 +1022,21 @@ def test_owner_accounts_reach_refresh(monkeypatch):
     assert seen == [(("hobby-org", "home-acct"),)]
 
 
+def test_a_lookup_that_arrives_while_the_mapping_loads_waits_for_it(monkeypatch):
+    seen = []
+    monkeypatch.setattr(main, "dispatch", lambda _method, _params, **kwargs: seen.append(kwargs["accounts"]) or {})
+    rt = main.Runtime(send=lambda _m: None)
+    rows = [{"id": "a", "owner": "hobby-org", "gh_account": "home-acct"}]
+
+    def call_host(_method, _params, **_kw):
+        rt.handle_inbound({"jsonrpc": "2.0", "id": 1, "method": "github.status", "params": {}})
+        return {"value": rows}
+
+    rt.call_host = call_host
+    rt.load_owner_accounts()
+    assert seen == [(("hobby-org", "home-acct"),)]
+
+
 class _NoGhEnv(TokenEnvironment):
     def gh_config_hosts(self):
         return []
