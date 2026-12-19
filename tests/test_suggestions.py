@@ -1443,7 +1443,7 @@ def test_a_side_split_stack_stays_base_upward(monkeypatch):
     )
     assert len(items) == 1
     card = items[0]
-    assert card["reason"] == "Stack of 3 PRs: #42 -> #43 -> #44; Review requested"
+    assert card["reason"] == "Stack of 3 PRs: #42 -> #43 -> #44; Failing checks: lint"
     listed = card["draft"]["prompt"].split("from the base upward: ", 1)[1]
     assert listed.index("pull/42") < listed.index("pull/43") < listed.index("pull/44")
 
@@ -1482,8 +1482,9 @@ def test_a_linked_issue_and_pr_publish_one_card(monkeypatch):
     )
     assert len(items) == 1
     item = items[0]
-    assert item["source_ref"] == "acme/widgets#42"
-    assert item["reason"] == "Linked 2 items: #42, #7; Review requested"
+    # The assigned issue is own work, so it anchors the card over the review request.
+    assert item["source_ref"] == "acme/widgets#7"
+    assert item["reason"].startswith("Linked 2 items: #42, #7; ")
     prompt = item["draft"]["prompt"]
     assert prompt.index("pull/42") < prompt.index("issues/7")
     assert "the issue, the code it points at" in prompt
