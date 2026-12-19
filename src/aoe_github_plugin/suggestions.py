@@ -2041,11 +2041,13 @@ def _stack_order(items: list[dict[str, Any]], indices: list[int]) -> list[int]:
         for index in indices
         if isinstance(_item_info(items[index]).get("position"), int)
     }
-    # Native positions only order PRs inside one stack that covers every member; a mixed or
-    # multi-stack group falls back to branch depth, where the positions of two stacks interleave.
-    stack_keys = {_item_info(items[index]).get("stack_key") for index in indices}
-    if len(positions) == len(indices) and len(stack_keys) == 1 and None not in stack_keys:
-        return sorted(indices, key=lambda index: (positions[index], index))
+    # Branch depth leads; a native position breaks ties between PRs at one depth (unpositioned last),
+    # so a PR below a native stack through its branch still comes first.
+    if positions:
+        return sorted(
+            indices,
+            key=lambda index: (depth(index, frozenset()), positions.get(index, len(items) + 1), index),
+        )
     return sorted(indices, key=lambda index: (depth(index, frozenset()), index))
 
 
