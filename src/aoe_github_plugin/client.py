@@ -76,6 +76,7 @@ class GitHubClient:
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.host = host or GitHubHost.dotcom()
+        self.authenticated = bool(token)
         headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": user_agent,

@@ -6,6 +6,7 @@ import re
 import ipaddress
 from typing import TYPE_CHECKING
 from typing import Literal
+from dataclasses import replace
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -54,15 +55,40 @@ class GitHubHost:
         base = f"https://{canonical}"
         return cls(canonical, f"{base}/api/v3", f"{base}/api/graphql", base, "ghes")
 
+    def for_account(self, login: str) -> GitHubHost:
+        return replace(self, name=f"{self.name}#{login}")
+
+    def for_login(self, login: str | None) -> GitHubHost:
+        return self if login is None else self.for_account(login)
+
+    @property
+    def account(self) -> str | None:
+        return self.name.partition("#")[2] or None
+
     @property
     def login_hint(self) -> str:
+        bare = scope_host(self.name)
+        if self.account:
+            return f"gh auth login --hostname {bare}"
         return "gh auth login" if self.kind == "dotcom" else f"gh auth login --hostname {self.name}"
 
     @property
     def token_hint(self) -> str:
+        """Empty for a mapped account: its token comes from `gh` only, env tokens are ignored."""
+        if self.account:
+            return ""
         if self.kind == "dotcom":
             return "export GH_TOKEN=<token> (overrides GITHUB_TOKEN)"
         return f"export GH_HOST={self.name} GH_ENTERPRISE_TOKEN=<token> (or GITHUB_ENTERPRISE_TOKEN)"
+
+
+def scope_label(name: str) -> str:
+    host, _, login = name.partition("#")
+    return f"{host} ({login})" if login else host
+
+
+def scope_host(name: str) -> str:
+    return name.partition("#")[0]
 
 
 def discover_trusted_hosts(

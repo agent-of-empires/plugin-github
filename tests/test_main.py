@@ -947,3 +947,178 @@ def test_rpc_status_and_open_keep_cli_discovery_on_public_github(tmp_path, monke
     assert cli_calls == ([str(tmp_path)] if host == "github.com" else [])
     if host != "github.com":
         assert all("/supplement/" not in request.url.path for request in requests)
+
+
+def _owner_accounts_from(reply):
+    rt = main.Runtime(send=lambda _m: None)
+    rt.call_host = lambda *_a, **_kw: reply
+    return rt.resolve_owner_accounts()
+
+
+def test_owner_accounts_reads_rows_in_order():
+    rows = [
+        {"id": "a", "owner": "acme-corp", "gh_account": "work-acct"},
+        {"id": "b", "owner": "hobby-org", "gh_account": "home-acct"},
+    ]
+    assert _owner_accounts_from({"value": rows}) == (
+        ("acme-corp", "work-acct"),
+        ("hobby-org", "home-acct"),
+    )
+
+
+def test_owner_accounts_absent_setting_is_empty():
+    assert _owner_accounts_from(None) == ()
+
+
+def test_owner_accounts_failed_read_keeps_the_last_mapping():
+    rt = main.Runtime(send=lambda _m: None)
+    rt._owner_accounts = (("acme-corp", "work-acct"),)
+    rt.call_host = lambda *_a, **_kw: None
+    assert rt.resolve_owner_accounts() == (("acme-corp", "work-acct"),)
+
+
+def test_owner_accounts_null_value_clears_the_mapping():
+    rt = main.Runtime(send=lambda _m: None)
+    rt._owner_accounts = (("acme-corp", "work-acct"),)
+    rt.call_host = lambda *_a, **_kw: {"value": None}
+    assert rt.resolve_owner_accounts() == ()
+
+
+def test_owner_accounts_skips_half_filled_and_malformed_rows():
+    rows = [
+        {"id": "a", "owner": "acme-corp"},
+        {"id": "b", "gh_account": "home-acct"},
+        {"id": "c", "owner": "  ", "gh_account": "home-acct"},
+        {"id": "d", "owner": "eliraz", "gh_account": 7},
+        "not-a-row",
+        {"id": "e", "owner": " hobby-org ", "gh_account": " home-acct "},
+    ]
+    assert _owner_accounts_from({"value": rows}) == (("hobby-org", "home-acct"),)
+
+
+def test_owner_accounts_first_row_for_an_owner_wins():
+    rows = [
+        {"id": "a", "owner": "hobby-org", "gh_account": "home-acct"},
+        {"id": "b", "owner": "HOBBY-org", "gh_account": "other-acct"},
+    ]
+    assert _owner_accounts_from({"value": rows}) == (("hobby-org", "home-acct"),)
+
+
+def test_owner_accounts_reach_refresh(monkeypatch):
+    seen = []
+
+    def spy_build_snapshot(sessions, **kwargs):
+        seen.append(kwargs["settings"].owner_accounts)
+        return {"sessions": [], "auth": {"present": True}}
+
+    monkeypatch.setattr(main.refresh, "build_snapshot", spy_build_snapshot)
+    rt = main.Runtime(send=lambda _m: None)
+    rows = [{"id": "a", "owner": "hobby-org", "gh_account": "home-acct"}]
+    rt.call_host = lambda _method, params, **_kw: (
+        {"value": rows} if params.get("key") == "owner_accounts" else {"value": True}
+    )
+    rt.run_refresh(sessions=[])
+    assert seen == [(("hobby-org", "home-acct"),)]
+
+
+def test_a_lookup_that_arrives_while_the_mapping_loads_waits_for_it(monkeypatch):
+    seen = []
+    monkeypatch.setattr(main, "dispatch", lambda _method, _params, **kwargs: seen.append(kwargs["accounts"]) or {})
+    rt = main.Runtime(send=lambda _m: None)
+    rows = [{"id": "a", "owner": "hobby-org", "gh_account": "home-acct"}]
+
+    def call_host(_method, _params, **_kw):
+        rt.handle_inbound({"jsonrpc": "2.0", "id": 1, "method": "github.status", "params": {}})
+        return {"value": rows}
+
+    rt.call_host = call_host
+    rt.load_owner_accounts()
+    assert seen == [(("hobby-org", "home-acct"),)]
+
+
+class _NoGhEnv(TokenEnvironment):
+    def gh_config_hosts(self):
+        return []
+
+    def env_var(self, key):
+        return None
+
+    def gh_available(self):
+        return False
+
+
+def _accounts_runtime(rows):
+    rt = main.Runtime(send=lambda _m: None, env=_NoGhEnv())
+    state = {"rows": rows}
+    rt.call_host = lambda _method, params, **_kw: (
+        {"value": state["rows"]} if params.get("key") == "owner_accounts" else {"value": True}
+    )
+    return rt, state
+
+
+@pytest.mark.parametrize(
+    ("method", "handler"),
+    [("github.status", "github_status"), ("github.open", "github_open")],
+)
+def test_rpc_handlers_receive_the_runtimes_owner_accounts(monkeypatch, method, handler):
+    monkeypatch.setattr(main.refresh, "build_snapshot", lambda *_a, **_kw: {"version": 2, "sessions": [], "auth": {}})
+    rt, state = _accounts_runtime([{"id": "a", "owner": "hobby-org", "gh_account": "home-acct"}])
+    calls = []
+
+    def spy(path, **kwargs):
+        calls.append(kwargs)
+        return {}
+
+    monkeypatch.setattr(main.handlers, handler, spy)
+    sent = []
+    rt.send = sent.append
+
+    rt.run_refresh([])
+    rt.handle_inbound({"jsonrpc": "2.0", "id": 1, "method": method})
+    assert calls[-1]["accounts"] == (("hobby-org", "home-acct"),)
+    assert calls[-1]["trusted"] is rt.trusted_hosts
+    assert calls[-1]["env"] is rt.env
+
+    state["rows"] = [{"id": "b", "owner": "acme-corp", "gh_account": "work-acct"}]
+    rt.run_refresh([])
+    rt.handle_inbound({"jsonrpc": "2.0", "id": 2, "method": method})
+    assert calls[-1]["accounts"] == (("acme-corp", "work-acct"),)
+
+
+def test_rpc_handlers_get_no_accounts_when_the_setting_is_empty(monkeypatch):
+    rt, _ = _accounts_runtime(None)
+    seen = []
+    monkeypatch.setattr(main.handlers, "github_status", lambda _path, **kw: seen.append(kw) or {})
+    rt.send = lambda _m: None
+
+    rt.handle_inbound({"jsonrpc": "2.0", "id": 1, "method": "github.status"})
+
+    assert seen[-1]["accounts"] == ()
+
+
+def test_dispatch_forwards_accounts_to_the_handlers(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(main.handlers, "github_status", lambda _path, **kw: seen.setdefault("status", kw) and {})
+    monkeypatch.setattr(main.handlers, "github_open", lambda _path, **kw: seen.setdefault("open", kw) and {})
+    accounts = (("hobby-org", "home-acct"),)
+
+    main.dispatch("github.status", {}, accounts=accounts)
+    main.dispatch("github.open", {}, accounts=accounts)
+
+    assert seen["status"]["accounts"] == accounts
+    assert seen["open"]["accounts"] == accounts
+
+
+def test_startup_reads_owner_accounts_before_the_first_refresh(monkeypatch):
+    rows = [{"id": "a", "owner": "hobby-org", "gh_account": "home-acct"}]
+    rt, _ = _accounts_runtime(rows)
+    rt.stdin = iter([])
+    rt.list_sessions = lambda *_a, **_kw: None
+    seen = []
+    monkeypatch.setattr(rt, "run_refresh", lambda *_a, **_kw: seen.append(rt._owner_accounts))
+    monkeypatch.setattr(rt, "_refresh_suggestions", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rt, "_publish_checks", lambda *_a, **_kw: None)
+
+    rt.run()
+
+    assert seen == [(("hobby-org", "home-acct"),)]

@@ -16,10 +16,14 @@ import yaml
 
 from aoe_github_plugin.hosts import GitHubHost
 from aoe_github_plugin.hosts import canonical_hostname
+from aoe_github_plugin.errors import GitHubAuthError
 from aoe_github_plugin.errors import NoTokenNoGhError
+from aoe_github_plugin.errors import AccountTokenError
 from aoe_github_plugin.errors import GhCommandFailedError
 from aoe_github_plugin.errors import GhNotAuthenticatedError
 from aoe_github_plugin.errors import GhReturnedEmptyTokenError
+
+OwnerAccounts = tuple[tuple[str, str], ...]
 
 # Hard cap on the `gh auth token` shell-out. `gh` can block (keyring unlock, a
 # credential-helper network call, a slow auth backend); without a bound it would
@@ -41,7 +45,7 @@ class TokenEnvironment:
         """Offline host names; None means failure, [] means empty config."""
         return []
 
-    def gh_auth_token(self, hostname: str = "github.com") -> tuple[bool, str, str]:
+    def gh_auth_token(self, hostname: str = "github.com", user: str | None = None) -> tuple[bool, str, str]:
         """Return ``(success, stdout, stderr)``, or raise ``OSError``."""
         raise NotImplementedError
 
@@ -85,13 +89,13 @@ class SystemEnvironment(TokenEnvironment):
         except (OSError, UnicodeError, yaml.YAMLError):
             return None
 
-    def gh_auth_token(self, hostname: str = "github.com") -> tuple[bool, str, str]:
+    def gh_auth_token(self, hostname: str = "github.com", user: str | None = None) -> tuple[bool, str, str]:
         # TimeoutExpired is NOT an OSError, so resolve_token's `except OSError`
         # would not catch it; map it to a failure tuple here so the caller
         # falls back the same way it does for any other gh failure.
         try:
             proc = subprocess.run(
-                ["gh", "auth", "token", "--hostname", hostname],
+                ["gh", "auth", "token", "--hostname", hostname, *(("--user", user) if user else ())],
                 env={k: v for k, v in os.environ.items() if k not in TOKEN_VARIABLES},
                 capture_output=True,
                 text=True,
@@ -147,6 +151,46 @@ def resolve_token(env: TokenEnvironment, host: GitHubHost | None = None) -> tupl
     if not err or "no oauth token" in err.lower():
         raise GhNotAuthenticatedError(host)
     raise GhCommandFailedError("gh auth token failed (check CLI authentication or keyring)", host)
+
+
+def resolve_token_for_account(env: TokenEnvironment, host: GitHubHost, login: str) -> tuple[str, str]:
+    if not env.gh_available():
+        raise NoTokenNoGhError(host)
+
+    try:
+        success, stdout, stderr = env.gh_auth_token(host.name, user=login)
+    except OSError as exc:
+        raise GhCommandFailedError("could not execute gh auth token", host) from exc
+
+    if success:
+        token = stdout.strip()
+        if not token:
+            raise GhReturnedEmptyTokenError(host)
+        return token, f"gh-cli:{login}"
+
+    err = stderr.strip()
+    if not err or "no oauth token" in err.lower():
+        raise GhNotAuthenticatedError(host)
+    raise GhCommandFailedError("gh auth token failed (check CLI authentication or keyring)", host)
+
+
+def resolve_account_token(env: TokenEnvironment | None, host: GitHubHost, login: str) -> str:
+    try:
+        token, _ = resolve_token_for_account(env or SystemEnvironment(), host, login)
+    except GitHubAuthError as exc:
+        raise AccountTokenError(host, login, exc) from exc
+    return token
+
+
+def account_for(host_name: str, owner: str, accounts: OwnerAccounts) -> str | None:
+    if host_name != "github.com":
+        return None
+    folded = owner.casefold()
+    login = next((login for row_owner, login in accounts if row_owner.casefold() == folded), None)
+    if login is None:
+        return None
+    # gh matches --user case-sensitively, so the identity keeps the first spelling a row gave.
+    return next(spelled for _, spelled in accounts if spelled.casefold() == login.casefold())
 
 
 def resolve_token_from_system() -> tuple[str, str]:

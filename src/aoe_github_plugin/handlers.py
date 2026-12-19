@@ -12,19 +12,24 @@ from __future__ import annotations
 import contextlib
 from typing import Any
 from urllib.parse import quote
+from collections.abc import Callable
 
 import httpx
 
 from aoe_github_plugin import lookup
+from aoe_github_plugin.auth import OwnerAccounts
 from aoe_github_plugin.auth import TokenEnvironment
 from aoe_github_plugin.auth import SystemEnvironment
+from aoe_github_plugin.auth import account_for
 from aoe_github_plugin.auth import resolve_token
+from aoe_github_plugin.auth import resolve_account_token
 from aoe_github_plugin.hosts import GitHubHost
 from aoe_github_plugin.hosts import discover_trusted_hosts
 from aoe_github_plugin.utils import gh_cache
 from aoe_github_plugin.client import GitHubClient
 from aoe_github_plugin.errors import GitHubError
 from aoe_github_plugin.errors import GitHubAuthError
+from aoe_github_plugin.errors import AccountTokenError
 from aoe_github_plugin.utils.gitctx import current_branch
 from aoe_github_plugin.utils.gitctx import remote_owner_repo
 from aoe_github_plugin.utils.gitctx import remote_owner_repos
@@ -42,11 +47,43 @@ def _resolve_optional_token(env: TokenEnvironment | None, host: GitHubHost | Non
     return None
 
 
+def identity_client(
+    host: GitHubHost, login: str | None, env: TokenEnvironment | None, transport: httpx.BaseTransport | None
+) -> GitHubClient:
+    token = _resolve_optional_token(env, host) if login is None else resolve_account_token(env, host, login)
+    return GitHubClient(host=host.for_login(login), token=token, transport=transport)
+
+
+def _client_factory(
+    stack: contextlib.ExitStack,
+    host: GitHubHost,
+    env: TokenEnvironment | None,
+    transport: httpx.BaseTransport | None,
+    accounts: OwnerAccounts,
+) -> Callable[[lookup.PullKey], GitHubClient]:
+    opened: dict[str | None, GitHubClient | AccountTokenError] = {}
+
+    def client_for(key: lookup.PullKey) -> GitHubClient:
+        login = account_for(host.name, key[0], accounts)
+        if login not in opened:
+            try:
+                opened[login] = stack.enter_context(identity_client(host, login, env, transport))
+            except AccountTokenError as exc:
+                opened[login] = exc
+        found = opened[login]
+        if isinstance(found, AccountTokenError):
+            raise found
+        return found
+
+    return client_for
+
+
 def github_status(
     path: str = ".",
     env: TokenEnvironment | None = None,
     transport: httpx.BaseTransport | None = None,
     trusted: dict[str, GitHubHost] | None = None,
+    accounts: OwnerAccounts = (),
 ) -> dict[str, Any]:
     """Structured GitHub summary for the checkout at ``path``.
 
@@ -80,8 +117,8 @@ def github_status(
         if not branch or branch == "HEAD":
             result["summary"] = f"{owner}/{repo}: no open PR (detached HEAD)"
             return result
-        token = _resolve_optional_token(env, host)
-        with GitHubClient(host=host, token=token, transport=transport) as client:
+        with contextlib.ExitStack() as stack:
+            client_for = _client_factory(stack, host, env, transport, accounts)
             # lookup keys omit host identity, so scope them before using this
             # host's client and credentials, even for other trusted hosts.
             remotes = [
@@ -91,7 +128,7 @@ def github_status(
             if destination is not None:
                 remotes.append(destination)
             repos = lookup.repositories((owner, repo), remotes)
-            pulls = lookup.open_pulls(client, lookup.pull_keys(repos, branch))
+            pulls = lookup.open_pulls(client_for, lookup.pull_keys(repos, branch))
         result["pulls"] = pulls
         if pulls:
             where = "/".join(lookup.destination_of(pulls[0].get("url"), (owner, repo)))
@@ -109,6 +146,7 @@ def github_open(
     env: TokenEnvironment | None = None,
     transport: httpx.BaseTransport | None = None,
     trusted: dict[str, GitHubHost] | None = None,
+    accounts: OwnerAccounts = (),
 ) -> dict[str, Any]:
     """Resolve the GitHub URL to open for the checkout at ``path``.
 
@@ -125,8 +163,8 @@ def github_open(
     host, owner, repo = owner_repo
     branch = current_branch(path)
     with contextlib.suppress(GitHubError):
-        token = _resolve_optional_token(env, host)
-        with GitHubClient(host=host, token=token, transport=transport) as client:
+        with contextlib.ExitStack() as stack:
+            client_for = _client_factory(stack, host, env, transport, accounts)
             # lookup keys omit host identity, so scope them before using this
             # host's client and credentials, even for other trusted hosts.
             remotes = [
@@ -136,7 +174,7 @@ def github_open(
             if destination is not None:
                 remotes.append(destination)
             repos = lookup.repositories((owner, repo), remotes)
-            pulls = lookup.open_pulls(client, lookup.pull_keys(repos, branch))
+            pulls = lookup.open_pulls(client_for, lookup.pull_keys(repos, branch))
         if pulls:
             return {"url": pulls[0]["url"], "kind": "pull"}
     quoted = quote(branch, safe="")

@@ -220,7 +220,7 @@ def _page_pulls(client: GitHubClient, owner: str, repo: str, branch: str, head_o
     return raw
 
 
-def open_pulls(client: GitHubClient, keys: list[PullKey]) -> list[dict[str, Any]]:
+def open_pulls(client_for: Callable[[PullKey], GitHubClient], keys: list[PullKey]) -> list[dict[str, Any]]:
     """Open PRs matching every key, deduplicated by URL.
 
     Origin (``keys[0]``) is authoritative: a failing optional upstream must never
@@ -234,7 +234,7 @@ def open_pulls(client: GitHubClient, keys: list[PullKey]) -> list[dict[str, Any]
     for index, key in enumerate(keys):
         owner, repo, branch, head_owner, _ = key
         try:
-            raw = _page_pulls(client, owner, repo, branch, head_owner)
+            raw = _page_pulls(client_for(key), owner, repo, branch, head_owner)
         except GitHubError as exc:
             if index == 0:
                 origin_error = exc

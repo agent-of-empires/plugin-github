@@ -1562,7 +1562,7 @@ def _auth_notes(repos: list[dict[str, Any]], auth: dict[str, Any]) -> list[dict[
     noted: set[str] = set()
     for repo in repos:
         name = repo.get("host") or "github.com"
-        if name in noted or (auth.get(name) or {}).get("present", True):
+        if repo.get("account") or name in noted or (auth.get(name) or {}).get("present", True):
             continue
         noted.add(name)
         if name == "github.com":
