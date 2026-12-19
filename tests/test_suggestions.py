@@ -2,6 +2,7 @@ import re
 import json
 import time
 import queue
+import hashlib
 import subprocess
 from pathlib import Path
 
@@ -37,7 +38,10 @@ def _state_answers(query, states):
         if state == "DROPPED":
             errors.append({"type": "NOT_FOUND", "path": [f"s{index}", "issueOrPullRequest"]})
             state = None
-        answers[f"s{index}"] = {"issueOrPullRequest": None if state is None else {"issueState": state}}
+        node = None if state is None else {"issueState": state}
+        if state == "DRAFT":
+            node = {"pullState": "OPEN", "pullDraft": True}
+        answers[f"s{index}"] = {"issueOrPullRequest": node}
     return answers, errors
 
 
@@ -228,6 +232,99 @@ def test_review_requested_builds_item_with_variables_and_untrusted_prompt():
 def test_review_requested_reason_does_not_repeat_the_provider_name():
     items = _discover(FakeClient({" review-requested:@me": [_pr()]}), {"review_requested"})
     assert items[0]["reason"] == "Review requested"
+
+
+def _rr_id(url):
+    return hashlib.sha256(f"review_requested:{url}".encode()).hexdigest()[:24]
+
+
+def test_re_review_has_a_different_id_than_a_review_request_for_the_same_pr():
+    args = {
+        "repo": "acme/widgets",
+        "number": 42,
+        "kind": "pr",
+        "title": "t",
+        "body": "",
+        "timestamp": "",
+        "reason": "",
+        "variables": {},
+        "draft_title": "t",
+        "prompt": "",
+    }
+    requested = suggestions._item("review_requested", **args)
+    again = suggestions._item("re_review", **args)
+    own = suggestions._item("ci_failed", **args)
+    assert len({requested["id"], again["id"], own["id"]}) == 3
+
+
+def test_pr_identity_is_the_canonical_url_across_criterion_transitions():
+    # The same PR moves from changes_requested (with a conflict) to merge_conflict alone.
+    both = suggestions._discover(
+        FakeClient({" author:@me": [_failing_authored_pr()]}),
+        enabled={"changes_requested", "merge_conflict"},
+        repos=set(),
+        orgs=set(),
+        project_repos=set(),
+    )[0]
+    merged = suggestions._discover(
+        FakeClient({" author:@me": [_authored_pr(mergeable="CONFLICTING")]}),
+        enabled={"merge_conflict"},
+        repos=set(),
+        orgs=set(),
+        project_repos=set(),
+    )[0]
+    url = "https://github.com/acme/widgets/pull/42"
+    expected = hashlib.sha256(url.encode()).hexdigest()[:24]
+    assert both["criterion"] == "changes_requested"
+    assert merged["criterion"] == "merge_conflict"
+    assert both["id"] == merged["id"] == expected
+
+
+def test_issue_identity_is_the_canonical_url_across_criterion_transitions():
+    url = "https://github.com/acme/widgets/issues/7"
+    args = {
+        "repo": "acme/widgets",
+        "number": 7,
+        "kind": "issue",
+        "title": "An issue",
+        "body": "",
+        "timestamp": "",
+        "reason": "",
+        "variables": {},
+        "draft_title": "An issue",
+        "prompt": "",
+    }
+    assigned = suggestions._item("assigned_issues", **args)
+    new = suggestions._item("new_issues", **args)
+    assert assigned["id"] == new["id"] == hashlib.sha256(url.encode()).hexdigest()[:24]
+
+
+def test_stacked_pr_card_identity_is_the_displayed_members_url(monkeypatch):
+    bottom, top = _stacked_pair()
+    client = FakeClient({" review-requested:@me": [bottom, top]})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1
+    assert items[0]["id"] == _rr_id(items[0]["source_url"])
+
+
+@pytest.mark.parametrize(
+    "criterion",
+    ["review_requested", "re_review", "changes_requested", "review_thread_reply", "merge_conflict", "ci_failed"],
+)
+def test_draft_prs_are_excluded_from_every_pr_criterion(criterion):
+    draft = _failing_authored_pr(isDraft=True)
+    stale = _pr(
+        isDraft=True,
+        reviews={"nodes": [_review("me", "COMMENTED", "old")], "pageInfo": PAGE_DONE},
+    )
+    client = FakeClient(
+        {
+            " author:@me": [draft],
+            "reviewed-by:@me": [stale],
+            " review-requested:@me": [_pr(isDraft=True)],
+        }
+    )
+    assert _discover(client, {criterion}) == []
 
 
 def _suppressed(client):
@@ -706,6 +803,15 @@ def test_mentions_come_from_unread_mention_notifications_with_comment_preview():
     assert item["variables"]["number"] == "42"
     assert item["variables"]["comment_url"] == "https://github.com/acme/widgets/pull/42#issuecomment-9"
     assert client.rest[0] == ("/notifications", {"per_page": "50", "page": "1"}, None)
+
+
+def test_a_mentioned_draft_pull_request_is_dropped_on_revalidation(monkeypatch):
+    client = FakeClient(
+        notifications=[_notification()],
+        comments={"https://api.github.com/repos/acme/widgets/issues/comments/9": {"body": "hi", "html_url": "u"}},
+        states={"acme/widgets#42": "DRAFT"},
+    )
+    assert _fetch_items(monkeypatch, client, enabled={"mentioned"}, repos_raw="", orgs_raw="") == []
 
 
 def test_mentions_replay_cached_inbox_on_304():
@@ -1991,6 +2097,41 @@ def test_state_lookups_are_one_batched_query_per_refresh(monkeypatch):
     assert client.queries.count("states") == 1
 
 
+def test_a_draft_pull_request_is_excluded_even_when_open(monkeypatch):
+    client = FakeClient({" review-requested:@me": [_pr(isDraft=True)]})
+    assert _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="") == []
+
+
+def test_stack_card_id_follows_the_best_ranked_member(monkeypatch):
+    def pair(newer_number):
+        return [
+            _pr(
+                number=42,
+                url="https://github.com/acme/widgets/pull/42",
+                headRefName="part-1",
+                updatedAt="2026-10-22T10:00:00Z" if newer_number == 42 else "2026-10-20T10:00:00Z",
+            ),
+            _pr(
+                number=43,
+                url="https://github.com/acme/widgets/pull/43",
+                headRefName="part-2",
+                baseRefName="part-1",
+                updatedAt="2026-10-22T10:00:00Z" if newer_number == 43 else "2026-10-20T10:00:00Z",
+            ),
+        ]
+
+    for newer in (42, 43):
+        client = FakeClient({" review-requested:@me": pair(newer)})
+        items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+        assert len(items) == 1
+        url = f"https://github.com/acme/widgets/pull/{newer}"
+        # The id, the link and the binding all name the displayed (best-ranked) PR.
+        assert items[0]["source_url"] == url
+        assert items[0]["source_ref"] == f"acme/widgets#{newer}"
+        assert items[0]["variables"]["pr_number"] == str(newer)
+        assert items[0]["id"] == _rr_id(url)
+
+
 def test_an_item_whose_state_cannot_be_read_is_dropped(monkeypatch):
     client = FakeClient({"review-requested:@me": [_pr()]}, states={"acme/widgets#42": None})
     assert _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="") == []
@@ -2078,7 +2219,7 @@ def test_a_pull_request_state_arrives_under_its_own_alias(monkeypatch, state, ke
 def test_the_state_query_keeps_the_two_state_types_apart():
     query = suggestions._state_query([("acme/widgets", 42)])
     assert "... on Issue { issueState: state }" in query
-    assert "... on PullRequest { pullState: state }" in query
+    assert "... on PullRequest { pullState: state pullDraft: isDraft }" in query
 
 
 def test_a_rate_limited_state_lookup_arms_the_shared_gate(monkeypatch):

@@ -21,6 +21,8 @@ from datetime import timezone
 from datetime import timedelta
 from urllib.parse import urlparse
 from collections.abc import Callable
+from collections.abc import Iterable
+from collections.abc import Iterator
 
 from aoe_github_plugin import graphql
 from aoe_github_plugin import refresh
@@ -188,7 +190,7 @@ query($id: ID!, $after: String) {{
 """
 _PR_FIELDS = (
     """
-        id number title body url updatedAt headRefName baseRefName
+        id number title body url updatedAt headRefName baseRefName isDraft
         repository { nameWithOwner }
         headRepository { nameWithOwner }
         author { login }
@@ -262,9 +264,10 @@ _VIEWER_QUERY = f"query {{ {_RATE} viewer {{ login }} }}"
 # Both halves of the union expose ``state``; a merged pull request reports ``MERGED``.
 # GraphQL requires one leaf type per response name across fragments, and ``IssueState`` and
 # ``PullRequestState`` are different types, so each half answers under its own alias.
+# A draft pull request is not actionable either (``mentioned`` items skip the search-side draft filter).
 _STATE_FIELDS = (
     "... on Issue { issueState: state } ... on Issue { id body " + _TIMELINE_LINKS_FIELD + " } "
-    "... on PullRequest { pullState: state } "
+    "... on PullRequest { pullState: state pullDraft: isDraft } "
     "... on PullRequest { id body headRefName baseRefName repository { nameWithOwner } "
     "headRepository { nameWithOwner } "
     "closingIssuesReferences(first: 50) { nodes { number url repository { nameWithOwner } } } "
@@ -830,6 +833,8 @@ def _state_lookup(
 ) -> tuple[dict[tuple[str, int], str], dict[tuple[str, int], dict[str, Any]]]:
     """Each candidate's current state and node details, one aliased query per batch.
 
+    An open draft pull request reports ``DRAFT``, so it fails the open check.
+
     A target whose repository or item is no longer readable has no state: the alias is null.
     """
     states: dict[tuple[str, int], str] = {}
@@ -849,7 +854,9 @@ def _state_lookup(
             details[target] = node
             state = node.get("issueState") or node.get("pullState")
             if isinstance(state, str):
-                states[target] = state
+                # A draft reports OPEN, so it gets its own state to fail the OPEN check.
+                draft = node.get("pullDraft") is True
+                states[target] = "DRAFT" if state == "OPEN" and draft else state
     return states, details
 
 
@@ -894,6 +901,13 @@ def _pr_variables(pr: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def _non_draft(prs: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Yield only non-draft PRs from a search generator."""
+    for pr in prs:
+        if not pr.get("isDraft", False):
+            yield pr
+
+
 def _issue_variables(issue: dict[str, Any]) -> dict[str, str]:
     labels = [
         str(label.get("name")) for label in _nodes(issue, "labels") if isinstance(label, dict) and label.get("name")
@@ -903,6 +917,17 @@ def _issue_variables(issue: dict[str, Any]) -> dict[str, str]:
         "author": _login(issue.get("author")),
         "labels": ", ".join(labels),
     }
+
+
+def _item_id(criterion: str, url: str) -> str:
+    """Hash of the canonical URL, so one source keeps one id as it moves between criteria.
+
+    ``review_requested`` and ``re_review`` hash their criterion in as well: a re-review is new
+    work on a PR the viewer already reviewed, so its first occurrence must not reuse the id the
+    host's once-only auto-start ledger saw for the review request.
+    """
+    key = f"{criterion}:{url}" if criterion in {"review_requested", "re_review"} else url
+    return hashlib.sha256(key.encode()).hexdigest()[:24]
 
 
 def _item(  # noqa: PLR0913 - one call site per criterion, keyword-only
@@ -931,7 +956,7 @@ def _item(  # noqa: PLR0913 - one call site per criterion, keyword-only
     }
     # The host rejects the whole snapshot when one string exceeds its byte cap, so clamp them all.
     item: dict[str, Any] = {
-        "id": hashlib.sha256(f"{criterion}:{url}".encode()).hexdigest()[:24],
+        "id": _item_id(criterion, url),
         "title": clamp(title, TITLE_BYTES),
         "reason": clamp(reason, STRING_BYTES),
         "source_url": url,
@@ -1022,7 +1047,9 @@ def _review_side(
     items: dict[str, dict[str, Any]] = {}
     viewer = _ViewerLogin(client)
     if "review_requested" in enabled:
-        for pr in _search_scoped(client, _REVIEW_PR_QUERY, "is:open is:pr review-requested:@me", terms, excludes):
+        for pr in _non_draft(
+            _search_scoped(client, _REVIEW_PR_QUERY, "is:open is:pr review-requested:@me", terms, excludes)
+        ):
             identity = _identity(pr)
             if identity is None:
                 continue
@@ -1047,7 +1074,7 @@ def _review_side(
     if "re_review" in enabled:
         login = viewer()
         query = "is:open is:pr reviewed-by:@me -author:@me -review-requested:@me"
-        for pr in _search_scoped(client, _REVIEW_PR_QUERY, query, terms, excludes):
+        for pr in _non_draft(_search_scoped(client, _REVIEW_PR_QUERY, query, terms, excludes)):
             identity = _identity(pr)
             if identity is None or pr["url"] in items:
                 continue
@@ -1157,7 +1184,7 @@ def _authored(
     if not wanted:
         return []
     items: list[dict[str, Any]] = []
-    for pr in _search_scoped(client, _AUTHORED_PR_QUERY, "is:open is:pr author:@me", terms, excludes):
+    for pr in _non_draft(_search_scoped(client, _AUTHORED_PR_QUERY, "is:open is:pr author:@me", terms, excludes)):
         identity = _identity(pr)
         if identity is None:
             continue
@@ -2346,10 +2373,14 @@ def _stack_prompt(
 def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """One item per linked group, at the group's best-ranked position; every other item unchanged.
 
-    The item keeps the best-ranked member's identity, criterion and variables (the host
-    checks them against the source's declaration), and its reason and draft prompt name
-    every PR or issue in the group. It runs after revalidation, so the members it merges
-    are the ones GitHub still reports as open.
+    The item is the best-ranked member in every displayed field (id, source_url, source_ref,
+    criterion and variables; the host checks them against the source's declaration), so a session
+    started from it binds to the member it shows, and its id hashes that member's URL. Its reason
+    and draft prompt name every PR or issue in the group. A ranking swap inside a group, or the best
+    member leaving, therefore re-keys the card once. An id hashes the canonical URL (plus the
+    criterion for ``review_requested`` and ``re_review``), so the first refresh after the change from
+    criterion-based ids re-keys every existing suggestion except those two kinds once. It runs after
+    revalidation, so the members it merges are the ones GitHub still reports as open.
     """
     groups = _stack_groups(items)
     if not groups:

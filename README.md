@@ -101,15 +101,28 @@ branch of the same name is not it; the upper PR may come from a fork, because
 its base names a branch the repository really has. Issues and PRs that reference
 each other also join one card: a PR's closing issue links, a body or comment
 reference (`#12` or `owner/repo#12`), and timeline cross-references are the
-edges. Grouping crosses the own-PR and review sides, so one card's prompt keeps
-the boundary for every member it covers. The item keeps the best-ranked member's
-identity, criterion and variables (the host checks those against the source's
-declaration); its `reason` lists the group's members (a stack base upward) and
-its draft prompt carries every member's URL and requirement in that order,
+edges, and only between items that are themselves suggestions (two unrelated
+items that cite the same third reference stay separate). Grouping crosses the
+own-PR and review sides, so one card's prompt keeps the boundary for every member
+it covers. The card is one displayed member, the best-ranked one, in every
+displayed field (position, criterion, variables, `source_url`, `source_ref`), so
+a session started from it binds to the item it shows, and its `id` hashes that
+member's URL. A ranking swap inside the group (or the best-ranked member merging
+or closing) therefore re-keys the card once. A suggestion's `id` hashes its
+canonical URL, so one PR keeps one id as its criterion changes, except that
+`review_requested` and `re_review` also hash their criterion so a re-review still
+auto-starts. Upgrading from the older criterion-based ids re-keys every existing
+suggestion except `review_requested` and `re_review` (whose ids do not change)
+once: the host keys its once-only auto-start ledger, dismissals and session links
+by `id`, so the backlog counts as new a single time (no `previous_ids` until the
+host supports them). Its `reason` lists the group's members (a stack base upward)
+and its draft prompt carries every member's URL and requirement in that order,
 shortening the URL list rather than the draft-only boundary if the group is too
 large to name in full. A group costs one slot of `suggestion_limit`, and every
 member is revalidated before the card is assembled, so a member that merged or
-closed meanwhile drops out alone and the rest still publish.
+closed meanwhile drops out alone and the rest still publish. Only items that
+matched an enabled criterion are grouped, so a missing intermediate PR splits what
+would otherwise be one card. Draft PRs are not suggested, so they never join a card.
 
 Scope: `suggestion_repositories` (comma-separated `owner/repo`) and
 `suggestion_organizations` restrict the personal criteria, i.e. every criterion
