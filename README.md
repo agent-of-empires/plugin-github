@@ -106,8 +106,9 @@ if that PR merges or closes or a lower-numbered PR joins. A suggestion's `id` ha
 its canonical URL, so one PR keeps one id as its criterion changes, except that
 `review_requested` and `re_review` also hash their criterion so a re-review still
 auto-starts. Upgrading from the older criterion-based ids re-keys every existing
-suggestion once, and the host's once-only ledger treats the backlog as new a single
-time (no `previous_ids` until the host supports them);
+suggestion once: the host keys its once-only auto-start ledger, dismissals and
+session links by `id`, so the backlog counts as new a single time (no `previous_ids`
+until the host supports them);
 its `reason` lists the stack's PRs from the base branch upward and its draft
 prompt carries every member's requirement in that order, shortening the URL list
 rather than the draft-only boundary if the stack is too large to name in full. A
