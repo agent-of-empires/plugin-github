@@ -480,27 +480,39 @@ def _head_commit(pr: dict[str, Any]) -> dict[str, Any]:
 _UNAVAILABLE_TARGET_ERRORS = frozenset({"NOT_FOUND", "FORBIDDEN"})
 
 
-def _data(envelope: dict[str, Any], *, null_targets: frozenset[str] = frozenset()) -> dict[str, Any]:
+# Fields a search selects that name items in other repositories, where one this token may not read
+# comes back as a null entry plus a path-specific error next to the valid results.
+_LINK_FIELDS = frozenset({"closingIssuesReferences", "timelineItems"})
+
+
+def _is_unavailable_target(error: Any, null_targets: frozenset[str], *, link_fields: bool) -> bool:
+    """Whether ``error`` is one target's own answer rather than a failure of the batch."""
+    path = error.get("path") if isinstance(error, dict) else None
+    kind = error.get("type") if isinstance(error, dict) else None
+    if not isinstance(path, list) or not path or kind not in _UNAVAILABLE_TARGET_ERRORS:
+        return False
+    if path[0] in null_targets:
+        return True
+    return link_fields and len(path) > 3 and path[0] == "search" and path[1] == "nodes" and path[3] in _LINK_FIELDS
+
+
+def _data(
+    envelope: dict[str, Any], *, null_targets: frozenset[str] = frozenset(), link_fields: bool = False
+) -> dict[str, Any]:
     """Unwrap a GraphQL envelope, record its rate-limit spend, reject partials.
 
     ``null_targets`` names aliases whose own error is that alias's answer: GitHub reports a
     deleted or inaccessible target as a null field plus a path-specific error such as
-    ``NOT_FOUND``, next to valid sibling results. Any other error still fails the batch.
+    ``NOT_FOUND``, next to valid sibling results. ``link_fields`` does the same for a search
+    node's closing-issue and timeline links, which can name a repository this token cannot
+    read. Any other error still fails the batch.
     """
     if refresh.arm_if_graphql_rate_limited(envelope):
         raise RateLimitedError
     errors = envelope.get("errors")
     if errors:
         for error in errors if isinstance(errors, list) else [errors]:
-            path = error.get("path") if isinstance(error, dict) else None
-            kind = error.get("type") if isinstance(error, dict) else None
-            if (
-                not null_targets
-                or not isinstance(path, list)
-                or not path
-                or path[0] not in null_targets
-                or kind not in _UNAVAILABLE_TARGET_ERRORS
-            ):
+            if not _is_unavailable_target(error, null_targets, link_fields=link_fields):
                 raise _GraphQLError(errors)
     data = envelope.get("data")
     if not isinstance(data, dict):
@@ -524,7 +536,7 @@ def _search(client: GitHubClient, document: str, query: str, *, broad: bool = Fa
     cursor: str | None = None
     for _ in range(MAX_PAGES):
         try:
-            data = _data(client.post_graphql(document, {"query": query, "after": cursor}))
+            data = _data(client.post_graphql(document, {"query": query, "after": cursor}), link_fields=True)
         except _GraphQLError as exc:
             raise _GraphQLSearchError(exc, query, broad=broad) from exc
         search = data.get("search")

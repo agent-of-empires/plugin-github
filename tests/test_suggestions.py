@@ -1748,6 +1748,23 @@ def test_an_over_cap_group_drops_only_the_hubs_edges(monkeypatch):
     assert len(merged) == 1
 
 
+def test_an_unreadable_cross_organization_link_does_not_fail_the_search():
+    pr = _pr(closingIssuesReferences={"nodes": [None]})
+    envelope = {
+        "data": {"search": {"nodes": [pr], "pageInfo": {"hasNextPage": False}}},
+        "errors": [
+            {
+                "type": "FORBIDDEN",
+                "path": ["search", "nodes", 0, "closingIssuesReferences", "nodes", 0],
+                "message": "SAML enforcement",
+            }
+        ],
+    }
+    assert suggestions._data(envelope, link_fields=True)["search"]["nodes"] == [pr]
+    with pytest.raises(suggestions._GraphQLError):
+        suggestions._data(envelope)
+
+
 def test_a_closed_mention_holds_no_slot_before_the_cut(monkeypatch):
     client = FakeClient(
         {"assignee:@me": [_issue(number=7)]},
