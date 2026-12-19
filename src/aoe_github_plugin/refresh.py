@@ -2622,6 +2622,15 @@ def _place_linked_pull(row: _RepoRow, linked_by_url: dict[Any, dict[str, Any]], 
     return shown
 
 
+def _show_link_account_error(covering: list[_RepoRow], result: dict[str, Any]) -> None:
+    error = result.get("error") or {}
+    if error.get("kind") != AccountTokenError.kind:
+        return
+    for row in covering:
+        if not row.entry["pulls"] and not row.entry.get("error"):
+            row.entry["error"] = dict(error)
+
+
 def _merge_suggested_pull(
     rows: list[_RepoRow],
     key: CheckoutKey,
@@ -2650,9 +2659,7 @@ def _merge_suggested_pull(
     result = fetched.get(key) or {}
     pulls = _display_pulls(result.get("pulls") or [], settings)
     if not pulls:
-        if (result.get("error") or {}).get("kind") == AccountTokenError.kind:
-            for row in covering:
-                row.entry["error"] = row.entry.get("error") or result["error"]
+        _show_link_account_error(covering, result)
         return True
     linked_by_url = {pull.get("url"): pull for pull in pulls if pull.get("url")}
     linked_stale = bool(result.get("_stale"))

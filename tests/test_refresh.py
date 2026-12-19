@@ -5711,3 +5711,15 @@ def test_a_detached_link_of_a_signed_out_mapped_owner_with_nothing_cached_says_w
     repo = snap["sessions"][0]["repos"][0]
     assert repo["pulls"] == []
     assert (repo["error"] or {}).get("kind") == "account_token"
+
+
+def test_a_signed_out_mapped_link_leaves_a_row_that_found_its_own_pull_alone(tmp_path, monkeypatch):
+    sessions = _accounts_sessions(tmp_path, "https://github.com/o/r.git")
+    _git(tmp_path / "ws" / "r0", "remote", "add", "upstream", "https://github.com/acme/r.git")
+    monkeypatch.setattr(refresh, "_remote_repos", _configured_remotes)
+    link = {"provider_id": "agent-of-empires.github", "id": "abc", "source_url": "https://github.com/acme/r/pull/7"}
+    sessions[0]["suggestion"] = link
+    snap = refresh.build_snapshot(sessions, env=_AccountsEnv(), transport=_identity_transport([]), settings=_WORK_ONLY)
+    row = _rows_by_repo(snap)["o/r"]
+    assert row["pulls"]
+    assert row["error"] is None
