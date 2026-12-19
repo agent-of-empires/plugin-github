@@ -96,7 +96,8 @@ repository, or PRs that share a GitHub native stack. Native stack membership
 keeps one card together when an intermediate PR is missing from the suggestion
 items; the stack fields on the PR search and on the state read cover it, and a
 small REST stack lookup (cached, and skipped on failure) is only the fallback for
-a stack the GraphQL read returned without entries. A lower PR's head branch must be the repository's own, since a fork's
+a stack the GraphQL read returned without entries. A branch that several PRs are based on (`develop`, a release
+branch) is a shared base, not a parent, and joins nothing. A lower PR's head branch must be the repository's own, since a fork's
 branch of the same name is not it; the upper PR may come from a fork, because
 its base names a branch the repository really has. Issues and PRs that reference
 each other also join one card: a PR's closing issue links, a body or comment
@@ -122,7 +123,8 @@ member's URL. A change of anchor inside the group (a ranking swap, or the anchor
 or closing) therefore re-keys the card once. A suggestion's `id` hashes its
 canonical URL, so one PR keeps one id as its criterion changes, except that
 `review_requested` and `re_review` also hash their criterion so a re-review still
-auto-starts. Upgrading from the older criterion-based ids re-keys every existing
+auto-starts, but a review request grouped under an own-work anchor shares that
+anchor's id, so the anchor's dismissal or auto-start state covers it. Upgrading from the older criterion-based ids re-keys every existing
 suggestion except `review_requested` and `re_review` (whose ids do not change)
 once: the host keys its once-only auto-start ledger, dismissals and session links
 by `id`, so the backlog counts as new a single time (no `previous_ids` until the
