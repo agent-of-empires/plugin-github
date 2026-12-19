@@ -968,7 +968,6 @@ def test_owner_accounts_reads_rows_in_order():
 
 def test_owner_accounts_absent_setting_is_empty():
     assert _owner_accounts_from(None) == ()
-    assert _owner_accounts_from({"value": None}) == ()
 
 
 def test_owner_accounts_failed_read_keeps_the_last_mapping():

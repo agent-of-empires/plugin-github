@@ -142,6 +142,7 @@ HOST_RPC_TIMEOUT = 10.0
 # timeout so a wedged host stalls one tick, not the loop.
 SESSION_POLL_SECS = 2.0
 SESSION_LIST_TIMEOUT = 0.5
+OWNER_ACCOUNTS_STARTUP_TIMEOUT = 0.5
 # Positive, bounded jitter added to each network deadline so independently
 # started workers do not align their ticks into synchronized bursts against the
 # API. Capped, and never negative: the worker must not poll faster than the
@@ -677,15 +678,17 @@ class Runtime:
 
     def load_owner_accounts(self) -> None:
         self._held_requests = []
-        self._owner_accounts = self.resolve_owner_accounts()
-        held, self._held_requests = self._held_requests, None
+        try:
+            self._owner_accounts = self.resolve_owner_accounts(OWNER_ACCOUNTS_STARTUP_TIMEOUT)
+        finally:
+            held, self._held_requests = self._held_requests, None
         for msg in held:
             self.handle_inbound(msg)
 
-    def resolve_owner_accounts(self) -> OwnerAccounts:
+    def resolve_owner_accounts(self, timeout: float = HOST_RPC_TIMEOUT) -> OwnerAccounts:
         if self.stopped:
             return self._owner_accounts
-        result = self.call_host(CONFIG_GET, {"key": OWNER_ACCOUNTS_SETTING_KEY})
+        result = self.call_host(CONFIG_GET, {"key": OWNER_ACCOUNTS_SETTING_KEY}, timeout=timeout)
         if not isinstance(result, dict):
             return self._owner_accounts
         rows = result.get("value")
