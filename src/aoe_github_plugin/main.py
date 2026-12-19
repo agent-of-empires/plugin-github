@@ -137,12 +137,12 @@ DEFAULT_REFRESH_SECS = 120
 # A wedged host must never freeze the worker: outbound host RPCs time out and
 # the caller falls back (default interval, empty session list).
 HOST_RPC_TIMEOUT = 10.0
+OWNER_ACCOUNTS_STARTUP_TIMEOUT = 0.5
 # Fast tick: a cheap local `sessions.list` to notice a created/removed session
 # within a couple seconds, decoupled from the (network) GitHub refresh. A short
 # timeout so a wedged host stalls one tick, not the loop.
 SESSION_POLL_SECS = 2.0
 SESSION_LIST_TIMEOUT = 0.5
-OWNER_ACCOUNTS_STARTUP_TIMEOUT = 0.5
 # Positive, bounded jitter added to each network deadline so independently
 # started workers do not align their ticks into synchronized bursts against the
 # API. Capped, and never negative: the worker must not poll faster than the
