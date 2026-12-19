@@ -150,6 +150,8 @@ CRITERIA: tuple[str, ...] = (
 # they own (including their own account), MAINTAIN one they help run.
 NEW_ISSUE_PERMISSIONS = frozenset({"ADMIN", "MAINTAIN"})
 # Criteria served by the single ``author:@me`` PR search, in reason order.
+# A linked group larger than this publishes as separate cards.
+MAX_GROUP_SIZE = 6
 AUTHORED_CRITERIA: tuple[str, ...] = ("changes_requested", "review_thread_reply", "merge_conflict", "ci_failed")
 
 _RATE = "rateLimit { cost remaining resetAt }"
@@ -829,18 +831,24 @@ def _state_query(targets: list[tuple[str, int]]) -> str:
 
 
 def _state_lookup(
-    client: GitHubClient, targets: list[tuple[str, int]]
+    client: GitHubClient,
+    targets: list[tuple[str, int]],
+    seen: dict[tuple[str, int], tuple[str | None, dict[str, Any]]] | None = None,
 ) -> tuple[dict[tuple[str, int], str], dict[tuple[str, int], dict[str, Any]]]:
     """Each candidate's current state and node details, one aliased query per batch.
 
     An open draft pull request reports ``DRAFT``, so it fails the open check.
 
     A target whose repository or item is no longer readable has no state: the alias is null.
+    ``seen`` memoizes the targets already read in this refresh, so a second pass over the
+    same candidates costs no request.
     """
+    seen = {} if seen is None else seen
     states: dict[tuple[str, int], str] = {}
     details: dict[tuple[str, int], dict[str, Any]] = {}
-    for start in range(0, len(targets), MAX_STATE_ALIASES):
-        chunk = targets[start : start + MAX_STATE_ALIASES]
+    fresh = [target for target in targets if target not in seen]
+    for start in range(0, len(fresh), MAX_STATE_ALIASES):
+        chunk = fresh[start : start + MAX_STATE_ALIASES]
         aliases = frozenset(f"s{index}" for index in range(len(chunk)))
         data = _data(client.post_graphql(_state_query(chunk), {}), null_targets=aliases)
         for index, target in enumerate(chunk):
@@ -851,12 +859,19 @@ def _state_lookup(
             node = _complete_timeline(client, node)
             if node is None:
                 continue
-            details[target] = node
             state = node.get("issueState") or node.get("pullState")
             if isinstance(state, str):
                 # A draft reports OPEN, so it gets its own state to fail the OPEN check.
                 draft = node.get("pullDraft") is True
-                states[target] = "DRAFT" if state == "OPEN" and draft else state
+                seen[target] = ("DRAFT" if state == "OPEN" and draft else state, node)
+            else:
+                seen[target] = (None, node)
+    for target in targets:
+        if target in seen:
+            state, node = seen[target]
+            details[target] = node
+            if state is not None:
+                states[target] = state
     return states, details
 
 
@@ -865,7 +880,11 @@ def _open_states(client: GitHubClient, targets: list[tuple[str, int]]) -> dict[t
     return _state_lookup(client, targets)[0]
 
 
-def _drop_not_open(client: GitHubClient, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _drop_not_open(
+    client: GitHubClient,
+    items: list[dict[str, Any]],
+    seen: dict[tuple[str, int], tuple[str | None, dict[str, Any]]] | None = None,
+) -> list[dict[str, Any]]:
     """Keep only the items GitHub still reports as open.
 
     Every criterion's search is scoped ``is:open``, but that only holds for the moment that
@@ -880,7 +899,7 @@ def _drop_not_open(client: GitHubClient, items: list[dict[str, Any]]) -> list[di
     targets = list(dict.fromkeys(target for target in map(_state_target, items) if target is not None))
     if not targets:
         return items
-    states, details = _state_lookup(client, targets)
+    states, details = _state_lookup(client, targets, seen)
     kept: list[dict[str, Any]] = []
     for item in items:
         target = _state_target(item)
@@ -889,6 +908,23 @@ def _drop_not_open(client: GitHubClient, items: list[dict[str, Any]]) -> list[di
                 _apply_state_detail(item, details[target], target)
             kept.append(item)
     return kept
+
+
+def _enrich_mentioned(
+    client: GitHubClient,
+    items: list[dict[str, Any]],
+    seen: dict[tuple[str, int], tuple[str | None, dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Read ``mentioned`` items' nodes before the cut, dropping the ones no longer open.
+
+    The reads are memoized in ``seen``, so the later revalidation reuses them.
+    """
+    mentioned = [item for item in items if item["criterion"] == "mentioned"]
+    if not mentioned:
+        return items
+    kept = _drop_not_open(client, mentioned, seen)
+    keep_ids = {id(item) for item in kept}
+    return [item for item in items if item["criterion"] != "mentioned" or id(item) in keep_ids]
 
 
 def _pr_variables(pr: dict[str, Any]) -> dict[str, str]:
@@ -1869,6 +1905,11 @@ def _closing_links(item: dict[str, Any]) -> set[tuple[str, int]]:
     return links
 
 
+def _item_repo(item: dict[str, Any]) -> str:
+    repo = _item_info(item).get("repo")
+    return repo.lower() if isinstance(repo, str) else ""
+
+
 def _union_references(
     items: list[dict[str, Any]], identities: dict[tuple[str, int], int], union: Callable[[int, int], None]
 ) -> None:
@@ -1887,7 +1928,8 @@ def _union_references(
             if ref is None:
                 continue
             target = identities.get(ref)
-            if target is not None and target != index:
+            # A reference joins items of one repository only: a session works in one checkout.
+            if target is not None and target != index and ref[0] == _item_repo(item):
                 union(index, target)
         for closing in _closing_links(item):
             if closing in closing_owner:
@@ -1934,7 +1976,8 @@ def _stack_groups(items: list[dict[str, Any]]) -> list[list[int]]:
     grouped: dict[int, list[int]] = {}
     for index, root in enumerate(roots):
         grouped.setdefault(root, []).append(index)
-    return [indices for indices in grouped.values() if len(indices) > 1]
+    # A group above the cap is too broad to be one task (a tracking issue many items cite).
+    return [indices for indices in grouped.values() if 1 < len(indices) <= MAX_GROUP_SIZE]
 
 
 def _stack_order(items: list[dict[str, Any]], indices: list[int]) -> list[int]:
@@ -2534,10 +2577,14 @@ def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
                 issue_orgs=issue_orgs,
                 ignored=ignored,
             )
+            # A mentioned item has no lineage or stack data until its node is read, so read those
+            # first: the cut then counts the groups they form, and a closed one holds no slot.
+            seen: dict[tuple[str, int], tuple[str | None, dict[str, Any]]] = {}
+            ranked = _enrich_mentioned(client, ranked, seen)
             cut = _cut_slots(ranked, limit)
             _attach_native_stacks(client, cut, _stack_candidate_repos(ranked))
             candidates = _include_native_stack_members(cut, ranked)
-            revalidated = _drop_not_open(client, candidates)
+            revalidated = _drop_not_open(client, candidates, seen)
             _attach_native_stacks(client, revalidated)
             kept = _merge_stacks(revalidated)[:limit]
     except RateLimitedError as exc:

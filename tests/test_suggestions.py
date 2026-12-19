@@ -1559,6 +1559,53 @@ def test_a_not_found_timeline_continuation_drops_the_item(monkeypatch):
     assert [item["source_ref"] for item in items] == ["acme/widgets#42"]
 
 
+def test_a_cross_repository_reference_does_not_merge_items(monkeypatch):
+    pr = _pr(number=42, url="https://github.com/acme/widgets/pull/42", body="Fixes acme/gears#7")
+    issue = _issue(
+        number=7, url="https://github.com/acme/gears/issues/7", body="", repository={"nameWithOwner": "acme/gears"}
+    )
+    client = FakeClient({" review-requested:@me": [pr], "assignee:@me": [issue]})
+    items = _fetch_items(
+        monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
+    )
+    assert {item["source_ref"] for item in items} == {"acme/widgets#42", "acme/gears#7"}
+
+
+def _prs_citing_the_first(count):
+    prs = [_pr(number=42, url="https://github.com/acme/widgets/pull/42", body="")]
+    prs += [
+        _pr(number=42 + index, url=f"https://github.com/acme/widgets/pull/{42 + index}", body="Part of #42")
+        for index in range(1, count)
+    ]
+    return prs
+
+
+def test_a_group_at_the_size_cap_still_merges(monkeypatch):
+    client = FakeClient({" review-requested:@me": _prs_citing_the_first(suggestions.MAX_GROUP_SIZE)})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1
+
+
+def test_a_group_above_the_size_cap_stays_separate_cards(monkeypatch):
+    client = FakeClient({" review-requested:@me": _prs_citing_the_first(suggestions.MAX_GROUP_SIZE + 1)})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == suggestions.MAX_GROUP_SIZE + 1
+
+
+def test_a_closed_mention_holds_no_slot_before_the_cut(monkeypatch):
+    client = FakeClient(
+        {"assignee:@me": [_issue(number=7)]},
+        notifications=[_notification()],
+        states={"acme/widgets#42": "CLOSED"},
+    )
+    items = _fetch_items(
+        monkeypatch, client, enabled={"mentioned", "assigned_issues"}, repos_raw="", orgs_raw="", limit_raw=1
+    )
+    assert [item["source_ref"] for item in items] == ["acme/widgets#7"]
+    # The mention is read once before the cut; the revalidation reuses it and reads only the issue.
+    assert client.queries.count("states") == 2
+
+
 def test_a_timeline_cross_reference_groups_without_body_or_closing_fields(monkeypatch):
     issue = _issue(body="")
     issue["timelineItems"] = {

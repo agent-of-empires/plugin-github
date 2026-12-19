@@ -101,9 +101,12 @@ branch of the same name is not it; the upper PR may come from a fork, because
 its base names a branch the repository really has. Issues and PRs that reference
 each other also join one card: a PR's closing issue links, a body or comment
 reference (`#12` or `owner/repo#12`), and timeline cross-references are the
-edges, and only between items that are themselves suggestions: two items that
-merely cite the same third reference stay separate, but two PRs that both close
-the same issue share one card. Grouping crosses the
+edges, and only between items that are themselves suggestions in the same
+repository (a cross-repository reference never merges, since a session works in
+one checkout): two items that merely cite the same third reference stay separate,
+but two PRs that both close the same issue share one card. A group of more than 6
+items is not merged, so a tracking issue that many items cite leaves them as
+separate cards. Grouping crosses the
 own-PR and review sides, so one card's prompt keeps the boundary for every member
 it covers. The card is one displayed member, the best-ranked one, in every
 displayed field (position, criterion, variables, `source_url`, `source_ref`), so
@@ -119,7 +122,9 @@ by `id`, so the backlog counts as new a single time (no `previous_ids` until the
 host supports them). Its `reason` lists the group's members (a stack base upward)
 and its draft prompt carries every member's URL and requirement in that order,
 shortening the URL list rather than the draft-only boundary if the group is too
-large to name in full. A group costs one slot of `suggestion_limit`, and every
+large to name in full. A group costs one slot of `suggestion_limit`. Unread mentions are read before
+the limit is applied (their lineage and stack data come from that read, and a
+closed one holds no slot), and the later revalidation reuses that read. Every
 member is revalidated before the card is assembled, so a member that merged or
 closed meanwhile drops out alone and the rest still publish. Only items that
 matched an enabled criterion are grouped, so a missing intermediate PR splits a
