@@ -887,11 +887,6 @@ def _state_lookup(
     return states, details
 
 
-def _open_states(client: GitHubClient, targets: list[tuple[str, int]]) -> dict[tuple[str, int], str]:
-    """Each candidate's current state, one aliased query per ``MAX_STATE_ALIASES`` targets."""
-    return _state_lookup(client, targets)[0]
-
-
 def _drop_not_open(
     client: GitHubClient,
     items: list[dict[str, Any]],
@@ -1898,7 +1893,8 @@ def _shared_base_members(items: list[dict[str, Any]]) -> set[int]:
     for key, children in on_base.items():
         if len(children) < 2:
             continue
-        authors = {_item_author(items[index]) for index in (*children, *heads.get(key, []))}
+        # An unknown author (a mention carries none) is not a different one.
+        authors = {_item_author(items[index]) for index in (*children, *heads.get(key, []))} - {""}
         if len(authors) > 1:
             shared.update(children)
     return shared

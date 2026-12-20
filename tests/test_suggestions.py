@@ -1875,6 +1875,16 @@ def test_a_shared_base_is_judged_on_the_current_candidates_only(monkeypatch):
     assert len(_fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")) == 1
 
 
+def test_a_pr_with_an_unknown_author_does_not_split_a_single_author_stack(monkeypatch):
+    base = _on_base(42, "feat-a", "main")
+    child = _on_base(43, "feat-b", "feat-a")
+    unknown = _on_base(44, "feat-c", "feat-a")
+    unknown["author"] = None
+    client = FakeClient({" review-requested:@me": [base, child, unknown]})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1
+
+
 def test_an_own_pr_anchors_a_card_over_an_assigned_issue(monkeypatch):
     own = _authored_pr(
         number=42,
