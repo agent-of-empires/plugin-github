@@ -96,8 +96,10 @@ repository, or PRs that share a GitHub native stack. Native stack membership
 keeps one card together when an intermediate PR is missing from the suggestion
 items; the stack fields on the PR search and on the state read cover it, and a
 small REST stack lookup (cached, and skipped on failure) is only the fallback for
-a stack the GraphQL read returned without entries. A branch that several PRs are based on (`develop`, a release
-branch) is a shared base, not a parent, and joins nothing. A lower PR's head branch must be the repository's own, since a fork's
+a stack the GraphQL read returned without entries. Several PRs on one base branch are a branching stack when one author owns
+the base PR and all of them; with several authors (`develop`, a release branch)
+they are unrelated siblings, and none joins the base PR. The author check reads
+the current candidates, so it is not remembered after a sibling drops out. A lower PR's head branch must be the repository's own, since a fork's
 branch of the same name is not it; the upper PR may come from a fork, because
 its base names a branch the repository really has. Issues and PRs that reference
 each other also join one card: a PR's closing issue links, a body or comment
@@ -115,8 +117,8 @@ cap. Grouping crosses the
 own-PR and review sides, so one card's prompt keeps the boundary for every member
 it covers. The card is one displayed member, the anchor, in every displayed
 field (position, criterion, variables, `source_url`, `source_ref`): the best-ranked
-own-work member (an authored-PR criterion or an assigned issue), or the best-ranked
-member when the group holds no own work, so a review request anchors a card only
+own PR, else the best-ranked assigned issue, else the best-ranked member (a
+session binds to a pull request URL, so an own PR anchors before an issue), so a review request anchors a card only
 when it carries none. The card sits at the group's best-ranked position. So
 a session started from it binds to the item it shows, and its `id` hashes that
 member's URL. A change of anchor inside the group (a ranking swap, or the anchor merging

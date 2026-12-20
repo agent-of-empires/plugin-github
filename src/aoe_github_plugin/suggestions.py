@@ -153,8 +153,6 @@ NEW_ISSUE_PERMISSIONS = frozenset({"ADMIN", "MAINTAIN"})
 MAX_GROUP_SIZE = 6
 # Criteria served by the single ``author:@me`` PR search, in reason order.
 AUTHORED_CRITERIA: tuple[str, ...] = ("changes_requested", "review_thread_reply", "merge_conflict", "ci_failed")
-# Criteria whose item is the viewer's own work; a group anchors on one of these before a review item.
-OWN_WORK_CRITERIA = frozenset((*AUTHORED_CRITERIA, "assigned_issues"))
 
 _RATE = "rateLimit { cost remaining resetAt }"
 _PAGE_INFO = "pageInfo { hasNextPage endCursor }"
@@ -1531,10 +1529,16 @@ def _complete_timeline(client: GitHubClient, node: dict[str, Any]) -> dict[str, 
         node_id = node.get("id")
         if not isinstance(node_id, str) or not isinstance(cursor, str):
             raise TypeError("GitHub returned an invalid timeline cursor")
-        detail = _data(
-            client.post_graphql(_TIMELINE_LINKS_PAGE_QUERY, {"id": node_id, "after": cursor}),
-            null_targets=frozenset({"node"}),
-        ).get("node")
+        try:
+            detail = _data(
+                client.post_graphql(_TIMELINE_LINKS_PAGE_QUERY, {"id": node_id, "after": cursor}),
+                null_targets=frozenset({"node"}),
+            ).get("node")
+        except _GraphQLError as exc:
+            logging.getLogger(__name__).warning(
+                "GitHub timeline continuation failed for node %s; dropping the item: %s", node_id, exc
+            )
+            return None
         connection = detail.get("timelineItems") if isinstance(detail, dict) else None
         if not isinstance(connection, dict) or not isinstance(connection.get("nodes"), list):
             logging.getLogger(__name__).warning(
@@ -1876,22 +1880,33 @@ def _union_branch_links(
 
 
 def _shared_base_members(items: list[dict[str, Any]]) -> set[int]:
-    """PRs whose base branch several candidates are based on: a shared base (``develop``, a release
-    branch), not a stack parent, so it joins nothing. The flag stays on the item, so a later regrouping
-    of a cut's survivors keeps the verdict the full candidate set gave."""
+    """PRs based on a branch that is a shared base (``develop``, a release branch), not a stack parent.
+
+    Several PRs on one base are a branching stack when one author owns the base PR and every PR
+    on it; they are unrelated siblings when the authors differ, and then they join nothing. A base
+    with one child is always a parent.
+    """
     links = [_stack_link(item) for item in items]
-    children: dict[tuple[str, str], int] = {}
-    for link in links:
-        if link is not None:
-            key = (link[0].lower(), link[3])
-            children[key] = children.get(key, 0) + 1
-    shared: set[int] = set()
+    on_base: dict[tuple[str, str], list[int]] = {}
+    heads: dict[tuple[str, str], list[int]] = {}
     for index, link in enumerate(links):
-        info = _item_info(items[index])
-        if link is not None and (info.get("shared_base") or children[(link[0].lower(), link[3])] > 1):
-            info["shared_base"] = True
-            shared.add(index)
+        if link is not None:
+            on_base.setdefault((link[0].lower(), link[3]), []).append(index)
+            if link[0].lower() == link[1].lower():
+                heads.setdefault((link[0].lower(), link[2]), []).append(index)
+    shared: set[int] = set()
+    for key, children in on_base.items():
+        if len(children) < 2:
+            continue
+        authors = {_item_author(items[index]) for index in (*children, *heads.get(key, []))}
+        if len(authors) > 1:
+            shared.update(children)
     return shared
+
+
+def _item_author(item: dict[str, Any]) -> str:
+    variables = item.get("variables")
+    return str(variables.get("author") or "").lower() if isinstance(variables, dict) else ""
 
 
 def _union_stack_members(
@@ -2509,9 +2524,16 @@ def _stack_prompt(
 
 
 def _anchor_index(items: list[dict[str, Any]], indices: list[int]) -> int:
-    """The member whose identity the card shows: the best-ranked own-work item, else the best-ranked."""
-    own = [index for index in indices if items[index]["criterion"] in OWN_WORK_CRITERIA]
-    return min(own or indices)
+    """The member whose identity the card shows.
+
+    The best-ranked own PR first (a session binds to a pull request URL), then the best-ranked
+    assigned issue, else the best-ranked member.
+    """
+    for tier in (AUTHORED_CRITERIA, ("assigned_issues",)):
+        own = [index for index in indices if items[index]["criterion"] in tier]
+        if own:
+            return min(own)
+    return min(indices)
 
 
 def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:

@@ -1801,6 +1801,7 @@ def test_prs_sharing_a_long_lived_base_branch_are_not_a_stack(monkeypatch):
         baseRefName="main",
         commits=_failing(),
     )
+    release["author"] = {"login": "lead"}
     features = [
         _pr(
             number=43 + index,
@@ -1822,6 +1823,7 @@ def test_sibling_prs_that_reference_each_other_are_not_labeled_a_stack(monkeypat
         headRefName="develop",
         baseRefName="main",
         body="Includes #43 #44",
+        author={"login": "lead"},
     )
     features = [
         _pr(
@@ -1839,27 +1841,65 @@ def test_sibling_prs_that_reference_each_other_are_not_labeled_a_stack(monkeypat
     assert "Stack of" not in items[0]["reason"]
 
 
-def test_a_shared_base_stays_unlinked_after_the_cut_drops_a_sibling(monkeypatch):
-    release = _pr(
+def _on_base(number, head, base, author="someone"):
+    return _pr(
+        number=number,
+        url=f"https://github.com/acme/widgets/pull/{number}",
+        headRefName=head,
+        baseRefName=base,
+        author={"login": author},
+    )
+
+
+def test_a_branching_stack_by_one_author_stays_one_card(monkeypatch):
+    prs = [_on_base(42, "a", "main"), _on_base(43, "b", "a"), _on_base(44, "c", "a")]
+    client = FakeClient({" review-requested:@me": prs})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1
+    assert items[0]["reason"].startswith("Stack of 3 PRs: #42")
+
+
+def test_a_stack_with_an_unrelated_pr_on_the_same_base_by_the_same_author_stays_one_card(monkeypatch):
+    prs = [_on_base(42, "a", "main"), _on_base(43, "b", "a"), _on_base(44, "c", "b"), _on_base(45, "d", "a")]
+    client = FakeClient({" review-requested:@me": prs})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1
+
+
+def test_a_shared_base_is_judged_on_the_current_candidates_only(monkeypatch):
+    prs = [_on_base(42, "develop", "main", "lead"), _on_base(43, "f1", "develop"), _on_base(44, "f2", "develop", "x")]
+    client = FakeClient({" review-requested:@me": prs})
+    assert len(_fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")) == 3
+    # With one feature PR left on the base it is that PR's parent again.
+    client = FakeClient({" review-requested:@me": prs[:2]})
+    assert len(_fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")) == 1
+
+
+def test_an_own_pr_anchors_a_card_over_an_assigned_issue(monkeypatch):
+    own = _authored_pr(
         number=42,
         url="https://github.com/acme/widgets/pull/42",
-        headRefName="develop",
-        baseRefName="main",
+        commits=_failing(),
+        body="Fixes #7",
+        closingIssuesReferences={"nodes": [{"number": 7, "url": "https://github.com/acme/widgets/issues/7"}]},
     )
-    features = [
-        _pr(
-            number=43 + index,
-            url=f"https://github.com/acme/widgets/pull/{43 + index}",
-            headRefName=f"feature-{index}",
-            baseRefName="develop",
-        )
-        for index in range(2)
-    ]
-    other = _pr(number=50, url="https://github.com/acme/widgets/pull/50", headRefName="x", baseRefName="main")
-    client = FakeClient({" review-requested:@me": [release, features[0], features[1], other]})
-    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="", limit_raw=2)
-    assert len(items) == 2
-    assert all(not item["reason"].startswith("Stack of") for item in items)
+    client = FakeClient({" author:@me": [own], "assignee:@me": [_issue(number=7, body="")]})
+    items = _fetch_items(monkeypatch, client, enabled={"ci_failed", "assigned_issues"}, repos_raw="", orgs_raw="")
+    assert len(items) == 1
+    assert items[0]["source_ref"] == "acme/widgets#42"
+
+
+def test_any_timeline_continuation_error_drops_only_that_item(monkeypatch):
+    issue = _issue(number=7, body="")
+    issue["id"] = "ISSUE_7"
+    issue["timelineItems"] = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}
+    pr = _pr(body="")
+    client = FakeClient({" review-requested:@me": [pr], "assignee:@me": [issue]})
+    client.timeline_pages = [{"errors": [{"type": "INTERNAL", "message": "boom"}], "data": {"node": None}}]
+    items = _fetch_items(
+        monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
+    )
+    assert [item["source_ref"] for item in items] == ["acme/widgets#42"]
 
 
 def test_a_closed_mention_holds_no_slot_before_the_cut(monkeypatch):
