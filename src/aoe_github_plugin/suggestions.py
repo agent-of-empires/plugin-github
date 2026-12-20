@@ -1875,11 +1875,12 @@ def _union_branch_links(
 
 
 def _shared_base_members(items: list[dict[str, Any]]) -> set[int]:
-    """PRs based on a branch that is a shared base (``develop``, a release branch), not a stack parent.
+    """PRs based on a branch that is a shared base (``develop``, a release branch), not their parent.
 
-    Several PRs on one base are a branching stack when one author owns the base PR and every PR
-    on it; they are unrelated siblings when the authors differ, and then they join nothing. A base
-    with one child is always a parent.
+    Several PRs on one base branch are a branching stack when they share the base PR's author;
+    a child by someone else is an unrelated sibling and joins nothing, so another author's PR
+    on your stack branch leaves your stack whole. A base with one child is always a parent,
+    and an unknown author (a mention carries none) is never a different one.
     """
     links = [_stack_link(item) for item in items]
     on_base: dict[tuple[str, str], list[int]] = {}
@@ -1893,10 +1894,8 @@ def _shared_base_members(items: list[dict[str, Any]]) -> set[int]:
     for key, children in on_base.items():
         if len(children) < 2:
             continue
-        # An unknown author (a mention carries none) is not a different one.
-        authors = {_item_author(items[index]) for index in (*children, *heads.get(key, []))} - {""}
-        if len(authors) > 1:
-            shared.update(children)
+        owners = {_item_author(items[index]) for index in heads.get(key, [])} - {""}
+        shared.update(index for index in children if owners and _item_author(items[index]) not in (owners | {""}))
     return shared
 
 

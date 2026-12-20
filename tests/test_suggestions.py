@@ -1908,6 +1908,14 @@ def test_a_cited_issue_keeps_the_pr_that_closes_it_when_it_is_the_hub(monkeypatc
     assert any(item["reason"].startswith("Linked 2 items") for item in items)
 
 
+def test_another_authors_pr_on_a_stack_branch_leaves_the_stack_whole(monkeypatch):
+    prs = [_on_base(42, "a", "main", "me"), _on_base(43, "b", "a", "me"), _on_base(44, "c", "a", "colleague")]
+    client = FakeClient({" review-requested:@me": prs})
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
+    assert len(items) == 2
+    assert any(item["reason"].startswith("Stack of 2 PRs: #42 -> #43") for item in items)
+
+
 def test_an_own_pr_anchors_a_card_over_an_assigned_issue(monkeypatch):
     own = _authored_pr(
         number=42,

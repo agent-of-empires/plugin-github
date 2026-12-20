@@ -96,9 +96,10 @@ repository, or PRs that share a GitHub native stack. Native stack membership
 keeps one card together when an intermediate PR is missing from the suggestion
 items; the stack fields on the PR search and on the state read cover it, and a
 small REST stack lookup (cached, and skipped on failure) is only the fallback for
-a stack the GraphQL read returned without entries. Several PRs on one base branch are a branching stack when one author owns
-the base PR and all of them; with several authors (`develop`, a release branch)
-they are unrelated siblings, and none joins the base PR. The author check reads
+a stack the GraphQL read returned without entries. Several PRs on one base branch are a branching stack when they share the base
+PR's author; a child by another author (`develop`, a release branch, or a
+colleague's PR on your stack branch) is an unrelated sibling and does not join the
+base PR, while the same-author children still do. The author check reads
 the current candidates, so it is not remembered after a sibling drops out. A lower PR's head branch must be the repository's own, since a fork's
 branch of the same name is not it; the upper PR may come from a fork, because
 its base names a branch the repository really has. Issues and PRs that reference
