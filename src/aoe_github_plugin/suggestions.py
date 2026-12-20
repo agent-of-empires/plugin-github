@@ -2738,10 +2738,11 @@ def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings p
     except GitHubAuthError as exc:
         raise RuntimeError(str(exc)) from exc
     try:
+        needs_viewer = mine_limit < 500 or others_limit < 500 or issue_limit < 500
         with GitHubClient(token) as client:
             # Resolve the viewer login once for category tagging; failures fall back to None.
             resolved_viewer: str | None = viewer_login
-            if resolved_viewer is None:
+            if resolved_viewer is None and needs_viewer:
                 try:
                     resolved_viewer = _viewer_login(client)
                 except Exception:  # noqa: BLE001
