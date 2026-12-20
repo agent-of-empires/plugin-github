@@ -89,32 +89,59 @@ by source URL. Every item carries `variables` for the host's prompt templates
 manifest lists them per criterion, and an authored-PR variable that did not
 match is an empty string.
 
-Stacked pull requests publish as one item per stack instead of one per PR: a
-stack is a run of suggested PRs in one repository where one PR's base branch is
-another's head branch in that same repository, so the branches the searches
-already return are all grouping needs (no extra request). A lower PR's head branch
-must be the repository's own, since a fork's branch of the same name is not it;
-the upper PR may come from a fork, because its base names a branch the repository
-really has. Grouping happens within one side of the review, your
-own PRs together and the PRs you are reviewing together, so one card's draft
-prompt keeps one boundary. The item is the best-ranked member in every displayed
-field (position, criterion, variables, `source_url`, `source_ref`), so a session
-started from it binds to the PR it shows, and its `id` hashes that PR's URL. A
-ranking swap inside the stack (or the best-ranked PR merging) therefore re-keys the
-card once. A suggestion's `id` hashes its canonical URL, so one PR keeps one id as
-its criterion changes, except that `review_requested` and `re_review` also hash their
-criterion so a re-review still auto-starts. Upgrading from the older criterion-based ids re-keys every existing
-suggestion except `review_requested` and `re_review` (whose ids do not change) once: the host keys its once-only auto-start ledger, dismissals and
-session links by `id`, so the backlog counts as new a single time (no `previous_ids`
-until the host supports them);
-its `reason` lists the stack's PRs from the base branch upward and its draft
-prompt carries every member's requirement in that order, shortening the URL list
-rather than the draft-only boundary if the stack is too large to name in full. A
-stack costs one slot of `suggestion_limit`, and every member is revalidated
-before the stack is assembled, so a member that merged or closed meanwhile drops
-out alone and the rest still publish. Only PRs that matched an enabled criterion
-are grouped: a PR with nothing to raise is not a member, so a missing
-intermediate PR splits what would otherwise be one card.
+Stacked pull requests and linked issues and pull requests publish as one item
+per group instead of one per source. A stack is a run of suggested PRs in one
+repository where one PR's base branch is another's head branch in that same
+repository, or PRs that share a GitHub native stack. Native stack membership
+keeps one card together when an intermediate PR is missing from the suggestion
+items; the stack fields on the PR search and on the state read cover it, and a
+small REST stack lookup (cached, and skipped on failure) is only the fallback for
+a stack the GraphQL read returned without entries. Several PRs on one base branch are a branching stack when they share the base
+PR's author; a child by another author (`develop`, a release branch, or a
+colleague's PR on your stack branch) is an unrelated sibling and does not join the
+base PR, while the same-author children still do. The author check reads
+the current candidates, so it is not remembered after a sibling drops out. A lower PR's head branch must be the repository's own, since a fork's
+branch of the same name is not it; the upper PR may come from a fork, because
+its base names a branch the repository really has. Issues and PRs that reference
+each other also join one card: a PR's closing issue links, a body or comment
+reference (`#12` or `owner/repo#12`), and timeline cross-references are the
+edges, and only between items that are themselves suggestions in the same
+repository (a cross-repository reference never merges, since a session works in
+one checkout): two items that merely cite the same third reference stay separate,
+but two PRs that both close the same issue share one card. A group of more than 6
+units (a whole stack counts as one unit) held together by references is too broad
+for one task: the item that pushes it over (the one with the most references, such
+as a tracking issue many items cite) loses all its reference edges and the rest
+regroup, so a direct pair such as a PR and the issue it closes still shares a card
+(even when that issue is the hub) while the items that only cite the hub become
+separate cards. A stack has no size
+cap. Grouping crosses the
+own-PR and review sides, so one card's prompt keeps the boundary for every member
+it covers. The card is one displayed member, the anchor, in every displayed
+field (criterion, variables, `source_url`, `source_ref`): the best-ranked
+own PR, else the best-ranked assigned issue, else the best-ranked member (a
+session binds to a pull request URL, so an own PR anchors before an issue), so a review request anchors a card only
+when it carries none. The card sits at the group's best-ranked position. So
+a session started from it binds to the item it shows, and its `id` hashes that
+member's URL. A change of anchor inside the group (a ranking swap, or the anchor merging
+or closing) therefore re-keys the card once. A suggestion's `id` hashes its
+canonical URL, so one PR keeps one id as its criterion changes, except that
+`review_requested` and `re_review` also hash their criterion so a re-review still
+auto-starts, but a review request grouped under an own-work anchor shares that
+anchor's id, so the anchor's dismissal or auto-start state covers it. Upgrading from the older criterion-based ids re-keys every existing
+suggestion except `review_requested` and `re_review` (whose ids do not change)
+once: the host keys its once-only auto-start ledger, dismissals and session links
+by `id`, so the backlog counts as new a single time (no `previous_ids` until the
+host supports them). Its `reason` lists the group's members (a stack base upward)
+and its draft prompt carries every member's URL and requirement in that order,
+shortening the URL list rather than the draft-only boundary if the group is too
+large to name in full. A group costs one slot of `suggestion_limit`. Unread mentions are read before
+the limit is applied (their lineage and stack data come from that read, and a
+closed one holds no slot), and the later revalidation reuses that read. Every
+member is revalidated before the card is assembled, so a member that merged or
+closed meanwhile drops out alone and the rest still publish. Only items that
+matched an enabled criterion are grouped, so a missing intermediate PR splits a
+branch-lineage stack (a native stack keeps it together). Draft PRs are not suggested, so they never join a card.
 
 Scope: `suggestion_repositories` (comma-separated `owner/repo`) and
 `suggestion_organizations` restrict the personal criteria, i.e. every criterion
