@@ -4,59 +4,52 @@ All notable changes to the Agent of Empires GitHub plugin will be documented in 
 
 The format follows [Conventional Commits](https://www.conventionalcommits.org/).
 
-## [2.6.0](https://github.com/agent-of-empires/plugin-github/releases/tag/v2.6.0) - 2026-11-26
+## [2.7.0](https://github.com/agent-of-empires/plugin-github/releases/tag/v2.7.0) - 2026-12-20
+
+
+
+### Bug Fixes
+
+- **suggestions:** Drop merged and closed items before publishing in [#164](https://github.com/agent-of-empires/plugin-github/pull/164) by [@athal7](https://github.com/athal7) ([`6ea9c44`](https://github.com/agent-of-empires/plugin-github/commit/6ea9c44145987ec9b6b938033ad7ff3c5f15a768))
+- **refresh:** Keep rich PR chips during GraphQL cooldown when the open-PR set is unchanged in [#167](https://github.com/agent-of-empires/plugin-github/pull/167) by [@Seluj78](https://github.com/Seluj78) ([`ee51e16`](https://github.com/agent-of-empires/plugin-github/commit/ee51e16d7f938eea5c12559654b16f50396e1f76))
+- **suggestions:** Suggest re-reviews after a dismissed review in [#168](https://github.com/agent-of-empires/plugin-github/pull/168) by [@athal7](https://github.com/athal7) ([`f5e2f31`](https://github.com/agent-of-empires/plugin-github/commit/f5e2f31a19a3b87de2d2823bf50dc00879982c7c))
+- **refresh:** Resolve pr-<n> checkouts to their pull by number in [#169](https://github.com/agent-of-empires/plugin-github/pull/169) by [@athal7](https://github.com/athal7) ([`a337778`](https://github.com/agent-of-empires/plugin-github/commit/a337778e4640311d8d829239fc8785c3074c6eef))
+- **suggestions:** Expose actionable GraphQL search errors in [#178](https://github.com/agent-of-empires/plugin-github/pull/178) by [@athal7](https://github.com/athal7) ([`036ac39`](https://github.com/agent-of-empires/plugin-github/commit/036ac3939ecc9c6e7770a47dab1a6d261b23aaeb))
+- **suggestions:** Stabilize identity and exclude drafts in [#184](https://github.com/agent-of-empires/plugin-github/pull/184) by [@athal7](https://github.com/athal7) ([`9235603`](https://github.com/agent-of-empires/plugin-github/commit/9235603837df577f6368c27de2b2f8a339066153))
+
 
 ### Features
 
-- **github:** Add multi-host GitHub Enterprise Server support in [#90](https://github.com/agent-of-empires/plugin-github/pull/90) by [@edwardofclt](https://github.com/edwardofclt) ([`6de85ab`](https://github.com/agent-of-empires/plugin-github/commit/6de85abf21108fd6ec1cad8dad1339c59573c7a7))
-  - Support GitHub Enterprise Server alongside github.com, using hosts registered
-    in GitHub CLI's `hosts.yml` and isolated credentials, caches and rate limits.
-- **suggestions:** Add the GitHub suggestion provider in [#135](https://github.com/agent-of-empires/plugin-github/pull/135) by [@Seluj78](https://github.com/Seluj78) ([`d7243be`](https://github.com/agent-of-empires/plugin-github/commit/d7243be2191edd59555bcdce490f4e4de2a36ba3))
-  - Publish host-managed suggested sessions for nine GitHub criteria (changes
-    requested, review requested, re-review, review thread replies, merge
-    conflicts, failing checks, mentions, assigned issues, new issues). The worker
-    asks the host which criteria are on and makes no GitHub request for a
-    disabled one.
-  - Add the `suggestion_repositories`, `suggestion_organizations` and
-    `suggestion_limit` settings; `new_issues` falls back to the repositories of
-    your registered projects from `projects.list`. Items carry a `mapping_key`
-    (the lowercased `owner/repo`) and AoE's suggestion mappings
-    (agent-of-empires#4912) choose the project, so there is no plugin-side
-    project setting.
-  - Add the `suggestion_ignore` setting: a comma-separated list of organizations
-    (`acme`) and repositories (`acme/widgets`) that never produce suggestions,
-    for every criterion. Case-insensitive, wins over both allowlists, and also
-    excluded in the GitHub searches with `-org:`/`-repo:` qualifiers where they
-    fit.
-  - Send a short `source_ref` such as `acme/widgets#123` for AoE to show on
-    suggestion rows, with `suggestion_ref_org`, `suggestion_ref_repo` and
-    `suggestion_ref_number` to choose its parts.
-  - Report setup checks to the host (`gh` installed, signed in, repositories
-    readable, notifications scope) at startup, on the host's recheck and on every
-    suggestions refresh, with a one-line fix for each failing check.
+- **suggestions:** Scope new issues separately from your own items in [#160](https://github.com/agent-of-empires/plugin-github/pull/160) by [@athal7](https://github.com/athal7) ([`e3a7ea2`](https://github.com/agent-of-empires/plugin-github/commit/e3a7ea2913014d55cd6de5c21d4068aadf3a9992))
+- **suggestions:** Gate new issues on repository permission in [#159](https://github.com/agent-of-empires/plugin-github/pull/159) by [@athal7](https://github.com/athal7) ([`8fbe14e`](https://github.com/agent-of-empires/plugin-github/commit/8fbe14e4c7fe5274cfdcb4642fc4473ff1c067d5))
+- **suggestions:** Name the deliverable and the boundary in draft prompts in [#161](https://github.com/agent-of-empires/plugin-github/pull/161) by [@athal7](https://github.com/athal7) ([`22fed7e`](https://github.com/agent-of-empires/plugin-github/commit/22fed7e0a6eb913403ae207777ddfab1d7ecd379))
+- **suggestions:** Publish each item's author login in [#165](https://github.com/agent-of-empires/plugin-github/pull/165) by [@athal7](https://github.com/athal7) ([`0425149`](https://github.com/agent-of-empires/plugin-github/commit/042514952fdc10bb6144db86fa6e586e84762ce3))
+- **suggestions:** Rank re-reviews above new review requests in [#171](https://github.com/agent-of-empires/plugin-github/pull/171) by [@athal7](https://github.com/athal7) ([`954dbd4`](https://github.com/agent-of-empires/plugin-github/commit/954dbd4302c61ef40b974acb8138dfac9e28f2b7))
+- **suggestions:** Suppress review requests that are already decided in [#170](https://github.com/agent-of-empires/plugin-github/pull/170) by [@athal7](https://github.com/athal7) ([`818b034`](https://github.com/agent-of-empires/plugin-github/commit/818b034f2222283395a857e3904b8ec0bf09fd36))
+- **manifest:** Nest commands under a github command group in [#155](https://github.com/agent-of-empires/plugin-github/pull/155) by [@athal7](https://github.com/athal7) ([`a4cb7bf`](https://github.com/agent-of-empires/plugin-github/commit/a4cb7bfc878ceee0d78c29bde17ed19d052d0687))
+- **sessions:** Bind a suggestion-started session to its pull request in [#174](https://github.com/agent-of-empires/plugin-github/pull/174) by [@athal7](https://github.com/athal7) ([`79064b3`](https://github.com/agent-of-empires/plugin-github/commit/79064b354d19237468553deecc1c414f28614216))
+- **suggestions:** Group stacked PRs into one suggestion card in [#176](https://github.com/agent-of-empires/plugin-github/pull/176) by [@athal7](https://github.com/athal7) ([`41db640`](https://github.com/agent-of-empires/plugin-github/commit/41db6401813b05924f1f9f4f5f0df271689f701f))
+- **auth:** Fetch each owner's repos with its own gh account in [#182](https://github.com/agent-of-empires/plugin-github/pull/182) by [@JoaoAnt42](https://github.com/JoaoAnt42) ([`36b101f`](https://github.com/agent-of-empires/plugin-github/commit/36b101f355c528ca415599bebdb2e7efe089a71d))
+- **suggestions:** Group linked issues and PRs into one suggestion card in [#181](https://github.com/agent-of-empires/plugin-github/pull/181) by [@athal7](https://github.com/athal7) ([`7946e0c`](https://github.com/agent-of-empires/plugin-github/commit/7946e0c8ddf353f30d735f35c4261326207e74a5))
+
+
+**Full Changelog**: https://github.com/agent-of-empires/plugin-github/compare/v2.6.0...v2.7.0
+## [2.6.0](https://github.com/agent-of-empires/plugin-github/releases/tag/v2.6.0) - 2026-11-26
+
+
 
 ### Bug Fixes
 
 - **gitctx:** Accept trailing slash in GitHub remote URLs in [#152](https://github.com/agent-of-empires/plugin-github/pull/152) by [@Seluj78](https://github.com/Seluj78) ([`dd8b842`](https://github.com/agent-of-empires/plugin-github/commit/dd8b84254785a266ce9052f6cde0027ae99315cd))
-- **suggestions:** Follow `hasNextPage` for review threads and status check
-  contexts on authored PRs (up to 10 pages of 100 each) so `review_thread_reply`
-  and `ci_failed` no longer miss matches past the first page; a larger PR reports
-  `suggestions.error` instead of a partial result.
-- **suggestions:** Build each draft prompt from fixed text and lead it with the
-  untrusted-content notice; reviewer logins, check names and commit SHAs stay in
-  `reason` and `variables`, never in the prompt prose.
 
-### Compatibility
 
-- On github.com, `GH_TOKEN` now takes precedence over `GITHUB_TOKEN`, matching
-  GitHub CLI. If both are set, the plugin uses `GH_TOKEN`.
-- Enterprise environment tokens require a matching `GH_HOST` and a server
-  registered in `hosts.yml`. They never apply to other servers.
-- The snapshot cache moves to version 2; the first refresh after upgrading
-  rebuilds the old cache.
+### Features
+
+- **github:** Add multi-host GitHub Enterprise Server support in [#90](https://github.com/agent-of-empires/plugin-github/pull/90) by [@edwardofclt](https://github.com/edwardofclt) ([`6de85ab`](https://github.com/agent-of-empires/plugin-github/commit/6de85abf21108fd6ec1cad8dad1339c59573c7a7))
+- **suggestions:** Add the GitHub suggestion provider in [#135](https://github.com/agent-of-empires/plugin-github/pull/135) by [@Seluj78](https://github.com/Seluj78) ([`d7243be`](https://github.com/agent-of-empires/plugin-github/commit/d7243be2191edd59555bcdce490f4e4de2a36ba3))
+
 
 **Full Changelog**: https://github.com/agent-of-empires/plugin-github/compare/v2.5.0...v2.6.0
-
 ## [2.5.0](https://github.com/agent-of-empires/plugin-github/releases/tag/v2.5.0) - 2026-11-14
 
 
@@ -337,3 +330,6 @@ The format follows [Conventional Commits](https://www.conventionalcommits.org/).
 - Multi-session multi-repo GitHub UI refresh (+ manifest/worker fixes) in [#6](https://github.com/agent-of-empires/plugin-github/pull/6) by [@Seluj78](https://github.com/Seluj78) ([`352a981`](https://github.com/agent-of-empires/plugin-github/commit/352a981eca8473059dbc4f171f2570d70b28b07d))
 - Dockable pane slot, fresh-on-session-change, and a Refresh button in [#7](https://github.com/agent-of-empires/plugin-github/pull/7) by [@Seluj78](https://github.com/Seluj78) ([`795c6d3`](https://github.com/agent-of-empires/plugin-github/commit/795c6d367f5e81be0bf32aa3aff63c639cff8e27))
 - **pane:** Rich per-PR state (merged/review/CI/comments) via token-gated GraphQL in [#13](https://github.com/agent-of-empires/plugin-github/pull/13) by [@Seluj78](https://github.com/Seluj78) ([`4b66d82`](https://github.com/agent-of-empires/plugin-github/commit/4b66d8212709a4dca18185f35e78db490ea5fc04))
+
+
+
