@@ -1885,6 +1885,29 @@ def test_a_pr_with_an_unknown_author_does_not_split_a_single_author_stack(monkey
     assert len(items) == 1
 
 
+def test_a_cited_issue_keeps_the_pr_that_closes_it_when_it_is_the_hub(monkeypatch):
+    closing = {"nodes": [{"number": 7, "url": "https://github.com/acme/widgets/issues/7"}]}
+    own = _authored_pr(number=42, url="https://github.com/acme/widgets/pull/42", commits=_failing(), body="")
+    own["closingIssuesReferences"] = closing
+    citing = [
+        _pr(number=50 + index, url=f"https://github.com/acme/widgets/pull/{50 + index}", body="see #7")
+        for index in range(suggestions.MAX_GROUP_SIZE)
+    ]
+    client = FakeClient(
+        {" author:@me": [own], " review-requested:@me": citing, "assignee:@me": [_issue(number=7, body="")]}
+    )
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"ci_failed", "review_requested", "assigned_issues"},
+        repos_raw="",
+        orgs_raw="",
+    )
+    # The six citing PRs stay separate; the issue and the PR that closes it stay one card.
+    assert len(items) == 1 + suggestions.MAX_GROUP_SIZE
+    assert any(item["reason"].startswith("Linked 2 items") for item in items)
+
+
 def test_an_own_pr_anchors_a_card_over_an_assigned_issue(monkeypatch):
     own = _authored_pr(
         number=42,

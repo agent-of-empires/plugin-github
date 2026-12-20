@@ -112,11 +112,12 @@ units (a whole stack counts as one unit) held together by references is too broa
 for one task: the item that pushes it over (the one with the most references, such
 as a tracking issue many items cite) loses all its reference edges and the rest
 regroup, so a direct pair such as a PR and the issue it closes still shares a card
-while the items that only cite the hub become separate cards. A stack has no size
+(even when that issue is the hub) while the items that only cite the hub become
+separate cards. A stack has no size
 cap. Grouping crosses the
 own-PR and review sides, so one card's prompt keeps the boundary for every member
 it covers. The card is one displayed member, the anchor, in every displayed
-field (position, criterion, variables, `source_url`, `source_ref`): the best-ranked
+field (criterion, variables, `source_url`, `source_ref`): the best-ranked
 own PR, else the best-ranked assigned issue, else the best-ranked member (a
 session binds to a pull request URL, so an own PR anchors before an issue), so a review request anchors a card only
 when it carries none. The card sits at the group's best-ranked position. So

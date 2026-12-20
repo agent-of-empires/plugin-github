@@ -1940,26 +1940,30 @@ def _item_repo(item: dict[str, Any]) -> str:
     return repo.lower() if isinstance(repo, str) else ""
 
 
-def _reference_pairs(items: list[dict[str, Any]], identities: dict[tuple[str, int], int]) -> list[tuple[int, int]]:
+def _reference_pairs(
+    items: list[dict[str, Any]], identities: dict[tuple[str, int], int]
+) -> list[tuple[int, int, bool]]:
     """Item pairs joined by a reference that resolves to a known candidate of the same repository.
 
     Only references whose canonical identity is present in ``identities`` make a pair; two
     items that close the same issue pair even when the issue itself is not a candidate.
     References that are not members of the candidate set are ignored, so an external epic or
     tracking issue cannot fuse unrelated items. A reference joins items of one repository only:
-    a session works in one checkout.
+    a session works in one checkout. The third field marks a direct pair, a PR and an issue it
+    closes, which a hub's cap never drops.
     """
-    pairs: list[tuple[int, int]] = []
+    pairs: list[tuple[int, int, bool]] = []
     closing_owners: dict[tuple[str, tuple[str, int]], list[int]] = {}
     for index, item in enumerate(items):
+        closes = _closing_links(item)
         for raw_ref in _item_info(item).get("links") or []:
             ref = _canonical_identity(raw_ref)
             target = identities.get(ref) if ref is not None else None
             if ref is not None and target is not None and target != index and ref[0] == _item_repo(item):
-                pairs.append((index, target))
-        for closing in _closing_links(item):
+                pairs.append((index, target, ref in closes))
+        for closing in closes:
             owners = closing_owners.setdefault((_item_repo(item), closing), [])
-            pairs.extend((index, owner) for owner in owners)
+            pairs.extend((index, owner, False) for owner in owners)
             owners.append(index)
     return pairs
 
@@ -1972,8 +1976,8 @@ def _union_references(
     items: list[dict[str, Any]], identities: dict[tuple[str, int], int], union: Callable[[int, int], None]
 ) -> None:
     """Union the reference pairs, skipping every edge of a hub item (see ``_stack_groups``)."""
-    for first, second in _reference_pairs(items, identities):
-        if not (_is_capped(items, first) or _is_capped(items, second)):
+    for first, second, direct in _reference_pairs(items, identities):
+        if direct or not (_is_capped(items, first) or _is_capped(items, second)):
             union(first, second)
 
 
@@ -2041,16 +2045,16 @@ def _stack_groups(items: list[dict[str, Any]]) -> list[list[int]]:
 
 
 def _reference_hub(
-    items: list[dict[str, Any]], group: list[int], pairs: list[tuple[int, int]], structural: list[int]
+    items: list[dict[str, Any]], group: list[int], pairs: list[tuple[int, int, bool]], structural: list[int]
 ) -> int | None:
     """The member of ``group`` with the most live reference edges (lowest index on a tie).
 
-    Edges inside one stack do not count: they never join units, so they cannot make a hub.
+    Edges inside one stack, and direct closing pairs, do not count: they never make a hub.
     """
     members = set(group)
     degree: dict[int, int] = {}
-    for first, second in pairs:
-        if structural[first] == structural[second]:
+    for first, second, direct in pairs:
+        if direct or structural[first] == structural[second]:
             continue
         if first in members and second in members and not (_is_capped(items, first) or _is_capped(items, second)):
             degree[first] = degree.get(first, 0) + 1
