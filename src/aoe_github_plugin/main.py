@@ -70,6 +70,9 @@ SUGGESTION_SETTING_KEYS = (
     "suggestion_ignore",
     "suggestion_suppress_decided_reviews",
     "suggestion_limit",
+    "suggestion_limit_mine",
+    "suggestion_limit_others",
+    "suggestion_limit_issue",
     "suggestion_ref_org",
     "suggestion_ref_repo",
     "suggestion_ref_number",
@@ -797,6 +800,9 @@ class Runtime:
                 # Before any settings or project reads: a rate-limited budget skips the whole discovery.
                 suggestions.check_backoff(enabled & set(suggestions.CRITERIA))
                 settings = self._suggestion_settings()
+                limit_mine = settings.get("suggestion_limit_mine", 1)
+                limit_others = settings.get("suggestion_limit_others", 1)
+                limit_issue = settings.get("suggestion_limit_issue", 1)
                 items = suggestions.fetch_suggestions(
                     enabled=enabled,
                     repos_raw=settings["suggestion_repositories"],
@@ -806,6 +812,9 @@ class Runtime:
                     ignore_raw=settings["suggestion_ignore"],
                     suppress_decided_reviews_raw=settings["suggestion_suppress_decided_reviews"],
                     limit_raw=settings["suggestion_limit"],
+                    limit_mine=limit_mine,
+                    limit_others=limit_others,
+                    limit_issue=limit_issue,
                     ref_parts=(
                         settings["suggestion_ref_org"],
                         settings["suggestion_ref_repo"],

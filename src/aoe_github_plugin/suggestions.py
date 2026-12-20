@@ -2630,13 +2630,67 @@ def _cut_slots(items: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
     return kept
 
 
-def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
+def _parse_category_limit(raw: Any, default: int) -> int:
+    if isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw <= 500:
+        return raw
+    return default
+
+
+def _categorize_item(item: dict[str, Any], viewer_login: str | None) -> str:
+    """Return a category for an item: "mine", "others", or "issue"."""
+    source_url = item.get("source_url", "")
+    # Determine if it's a PR or issue by URL path
+    if "/pull/" in source_url:
+        is_pr = True
+    elif "/issues/" in source_url:
+        is_pr = False
+    else:
+        # Fallback: use criterion if possible
+        criterion = item.get("criterion", "")
+        # PR criteria are those that involve a pull request; we treat all PR criteria as PR
+        # but we need to distinguish mine vs others based on author.
+        # For simplicity, if the criterion includes "pr" we consider it a PR.
+        is_pr = "pr" in criterion.lower()
+    if is_pr:
+        author = item.get("author", "")
+        if viewer_login is not None and author and author == viewer_login:
+            return "mine"
+        return "others"
+    # Issue items
+    return "issue"
+
+
+def _apply_category_limits(
+    items: list[dict[str, Any]],
+    limits: dict[str, int | None],
+    viewer_login: str | None,
+) -> list[dict[str, Any]]:
+    """Filter ``items`` so that at most ``limits[cat]`` items of each category are kept."""
+    counts: dict[str, int] = {"mine": 0, "others": 0, "issue": 0}
+    kept: list[dict[str, Any]] = []
+    for item in items:
+        cat = _categorize_item(item, viewer_login)
+        limit = limits.get(cat)
+        if limit is None or limit < 0:
+            kept.append(item)
+            continue
+        if counts[cat] < limit:
+            counts[cat] += 1
+            kept.append(item)
+    return kept
+
+
+def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings plumbing
     *,
     enabled: set[str],
     repos_raw: Any,
     orgs_raw: Any,
     ignore_raw: Any = None,
     limit_raw: Any = None,
+    limit_mine: Any = None,
+    limit_others: Any = None,
+    limit_issue: Any = None,
+    viewer_login: str | None = None,
     ref_parts: tuple[Any, Any, Any] = (True, True, True),
     project_repos: set[str] | None = None,
     env: TokenEnvironment | None = None,
@@ -2670,6 +2724,14 @@ def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
     limit = (
         limit_raw if isinstance(limit_raw, int) and not isinstance(limit_raw, bool) and 1 <= limit_raw <= 500 else 100
     )
+    mine_limit = _parse_category_limit(limit_mine, 1)
+    others_limit = _parse_category_limit(limit_others, 1)
+    issue_limit = _parse_category_limit(limit_issue, 1)
+    category_limits: dict[str, int | None] = {
+        "mine": mine_limit,
+        "others": others_limit,
+        "issue": issue_limit,
+    }
     check_backoff(enabled)
     try:
         token, _ = resolve_token(env or SystemEnvironment())
@@ -2677,6 +2739,13 @@ def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
         raise RuntimeError(str(exc)) from exc
     try:
         with GitHubClient(token) as client:
+            # Resolve the viewer login once for category tagging; failures fall back to None.
+            resolved_viewer: str | None = viewer_login
+            if resolved_viewer is None:
+                try:
+                    resolved_viewer = _viewer_login(client)
+                except Exception:  # noqa: BLE001
+                    resolved_viewer = None
             items = _discover(
                 client,
                 enabled=enabled,
@@ -2708,6 +2777,7 @@ def fetch_suggestions(  # noqa: PLR0913 - keyword-only settings plumbing
             revalidated = _drop_not_open(client, candidates, seen)
             _attach_native_stacks(client, revalidated)
             kept = _merge_stacks(revalidated)[:limit]
+            kept = _apply_category_limits(kept, category_limits, resolved_viewer)
     except RateLimitedError as exc:
         # A GraphQL rate-limit envelope already armed the gate with its exact reset; never shorten it.
         if time.monotonic() >= refresh.backoff_until("graphql"):
