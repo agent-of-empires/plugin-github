@@ -2724,9 +2724,9 @@ def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings p
     limit = (
         limit_raw if isinstance(limit_raw, int) and not isinstance(limit_raw, bool) and 1 <= limit_raw <= 500 else 100
     )
-    mine_limit = _parse_category_limit(limit_mine, 1)
-    others_limit = _parse_category_limit(limit_others, 1)
-    issue_limit = _parse_category_limit(limit_issue, 1)
+    mine_limit = _parse_category_limit(limit_mine, 500)
+    others_limit = _parse_category_limit(limit_others, 500)
+    issue_limit = _parse_category_limit(limit_issue, 500)
     category_limits: dict[str, int | None] = {
         "mine": mine_limit,
         "others": others_limit,
