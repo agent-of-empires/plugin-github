@@ -800,9 +800,9 @@ class Runtime:
                 # Before any settings or project reads: a rate-limited budget skips the whole discovery.
                 suggestions.check_backoff(enabled & set(suggestions.CRITERIA))
                 settings = self._suggestion_settings()
-                limit_mine = settings.get("suggestion_limit_mine", 500)
-                limit_others = settings.get("suggestion_limit_others", 500)
-                limit_issue = settings.get("suggestion_limit_issue", 500)
+                limit_mine = settings.get("suggestion_limit_mine", suggestions.DEFAULT_CATEGORY_LIMIT)
+                limit_others = settings.get("suggestion_limit_others", suggestions.DEFAULT_CATEGORY_LIMIT)
+                limit_issue = settings.get("suggestion_limit_issue", suggestions.DEFAULT_CATEGORY_LIMIT)
                 items = suggestions.fetch_suggestions(
                     enabled=enabled,
                     repos_raw=settings["suggestion_repositories"],

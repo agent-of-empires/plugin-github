@@ -3771,3 +3771,83 @@ def test_runtime_passes_the_ignore_setting(monkeypatch):
     monkeypatch.setattr(main.suggestions, "fetch_suggestions", lambda **kwargs: captured.update(kwargs) or [])
     runtime._refresh_suggestions()
     assert captured["ignore_raw"] == "acme, other/thing"
+
+
+# --- per-category limits ---------------------------------------------------------
+
+
+def test_categorize_item_prs_and_issues():
+    mine = {"source_url": "https://github.com/acme/widgets/pull/1", "author": "alice"}
+    others = {"source_url": "https://github.com/acme/widgets/pull/2", "author": "bob"}
+    issue = {"source_url": "https://github.com/acme/widgets/issues/3"}
+    assert suggestions._categorize_item(mine, "alice") == "mine"
+    assert suggestions._categorize_item(others, "alice") == "others"
+    assert suggestions._categorize_item(issue, "alice") == "issue"
+    # A PR without an author cannot be proven mine, so it lands in others.
+    assert suggestions._categorize_item({"source_url": "https://github.com/acme/widgets/pull/4"}, "alice") == "others"
+
+
+def test_parse_category_limit_accepts_zero_and_caps_the_range():
+    assert suggestions._parse_category_limit(0, default=500) == 0
+    assert suggestions._parse_category_limit(1, default=500) == 1
+    assert suggestions._parse_category_limit(500, default=500) == 500
+    # Out-of-range, boolean and junk values fall back to the default.
+    assert suggestions._parse_category_limit(501, default=500) == 500
+    assert suggestions._parse_category_limit(-1, default=500) == 500
+    assert suggestions._parse_category_limit(True, default=500) == 500  # noqa: FBT003
+    assert suggestions._parse_category_limit("3", default=500) == 500
+    assert suggestions._parse_category_limit(None, default=500) == 500
+
+
+def _category_item(number, repo, *, author=None, kind="pull"):
+    return {
+        "source_url": f"https://github.com/{repo}/{kind}/{number}",
+        "variables": {"repo": repo},
+        **({"author": author} if author else {}),
+    }
+
+
+def test_category_zero_is_uncapped():
+    items = [_category_item(n, "acme/widgets", author="alice") for n in range(1, 6)]
+    limits = {"mine": 0, "others": 0, "issue": 0}
+    assert suggestions._apply_category_limits(items, limits, "alice") == items
+
+
+def test_category_limit_counts_per_repository():
+    first = _category_item(1, "acme/one", author="alice")
+    second = _category_item(2, "acme/two", author="alice")
+    items = [first, second]
+    limits = {"mine": 1, "others": 500, "issue": 500}
+    assert suggestions._apply_category_limits(items, limits, "alice") == items
+    third = _category_item(3, "acme/one", author="alice")
+    kept = suggestions._apply_category_limits([first, second, third], limits, "alice")
+    assert kept == [first, second]
+
+
+def test_category_limit_keeps_ranked_order_within_a_repository():
+    first = _category_item(1, "acme/one", author="alice")
+    second = _category_item(2, "acme/one", author="alice")
+    third = _category_item(3, "acme/one", author="alice")
+    kept = suggestions._apply_category_limits([first, second, third], {"mine": 2}, "alice")
+    assert kept == [first, second]
+
+
+def test_category_limit_categories_do_not_share_allowance():
+    mine = _category_item(1, "acme/one", author="alice")
+    others = _category_item(2, "acme/one", author="bob")
+    issue = _category_item(3, "acme/one", kind="issues")
+    kept = suggestions._apply_category_limits([mine, others, issue], {"mine": 1, "others": 1, "issue": 1}, "alice")
+    assert kept == [mine, others, issue]
+
+
+def test_category_limit_without_a_viewer_keeps_everything():
+    items = [_category_item(1, "acme/one", author="alice"), _category_item(2, "acme/one", author="alice")]
+    kept = suggestions._apply_category_limits(items, {"mine": 1}, None)
+    assert kept == items
+
+
+def test_category_limit_other_is_uncapped_keeps_all():
+    issue_a = {"source_url": "https://github.com/acme/one/issues/1", "variables": {"repo": "acme/one"}}
+    issue_b = {"source_url": "https://github.com/acme/one/issues/2", "variables": {"repo": "acme/one"}}
+    kept = suggestions._apply_category_limits([issue_a, issue_b], {"issue": 0}, "alice")
+    assert len(kept) == 2
