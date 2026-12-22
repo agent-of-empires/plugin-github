@@ -3851,3 +3851,48 @@ def test_category_limit_other_is_uncapped_keeps_all():
     issue_b = {"source_url": "https://github.com/acme/one/issues/2", "variables": {"repo": "acme/one"}}
     kept = suggestions._apply_category_limits([issue_a, issue_b], {"issue": 0}, "alice")
     assert len(kept) == 2
+
+
+def test_fetch_skips_the_category_cut_when_the_viewer_is_unknown(monkeypatch):
+    prs = [
+        _pr(number=42, url="https://github.com/acme/widgets/pull/42"),
+        _pr(number=43, url="https://github.com/acme/widgets/pull/43"),
+    ]
+    client = FakeClient({" review-requested:@me": prs}, login="")
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="", limit_others=1)
+    assert [item["source_ref"] for item in items] == ["acme/widgets#42", "acme/widgets#43"]
+    assert client.queries.count("viewer") == 1
+
+
+def test_fetch_re_raises_when_the_viewer_lookup_is_rate_limited(monkeypatch):
+    armed = []
+    monkeypatch.setattr(refresh, "arm_backoff", lambda api, _reset_at=None: armed.append(api))
+
+    class LimitedViewer(FakeClient):
+        def post_graphql(self, query, variables):
+            if " viewer {" in query:
+                raise RateLimitedError
+            return super().post_graphql(query, variables)
+
+    client = LimitedViewer({"assignee:@me": [_issue()]})
+    with pytest.raises(RuntimeError, match="rate limit"):
+        _fetch_items(
+            monkeypatch,
+            client,
+            enabled={"assigned_issues"},
+            repos_raw="",
+            orgs_raw="",
+            limit_issue=1,
+        )
+    assert armed == ["graphql"]
+
+
+def test_fetch_resolves_the_viewer_once_for_discovery_and_category_tagging(monkeypatch):
+    reviewed = _pr(
+        reviews={"nodes": [_review("me", "APPROVED", "old")], "pageInfo": PAGE_DONE},
+        reviewRequests={"nodes": []},
+    )
+    client = FakeClient({"reviewed-by:@me": [reviewed]})
+    items = _fetch_items(monkeypatch, client, enabled={"re_review"}, repos_raw="", orgs_raw="", limit_mine=1)
+    assert [item["criterion"] for item in items] == ["re_review"]
+    assert client.queries.count("viewer") == 1

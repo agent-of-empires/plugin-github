@@ -243,8 +243,8 @@ advanced = true
 # Broader in-flight limit categories: per-repository concurrency caps applied after the
 # shared ``suggestion_limit`` cut — one cap per repository for your own PRs, one per
 # repository for other people's PRs, and one per repository for issues. Each accepts
-# 0–500; they default to 500 (effectively off). Set to 0 (or a negative value) to leave
-# that category uncapped within ``suggestion_limit``.
+# 0–500; they default to 500 (effectively off). Set to 0 to leave that category
+# uncapped within ``suggestion_limit``.
 [[settings]]
 key = "suggestion_limit_mine"
 label = "Your PRs at a time"

@@ -1080,17 +1080,18 @@ def _re_review_reason(*, dismissed: bool, pushed: bool) -> str:
     return "New commits since your last review"
 
 
-def _review_side(
+def _review_side(  # noqa: PLR0913 - keyword-only viewer plumbing
     client: GitHubClient,
     enabled: set[str],
     terms: list[str],
     excludes: tuple[str, ...] = (),
     *,
     suppress_decided_reviews: bool = False,
+    viewer: _ViewerLogin | None = None,
 ) -> list[dict[str, Any]]:
     """``review_requested`` and ``re_review``; a formal request wins over a re-review."""
     items: dict[str, dict[str, Any]] = {}
-    viewer = _ViewerLogin(client)
+    viewer = viewer or _ViewerLogin(client)
     if "review_requested" in enabled:
         for pr in _non_draft(
             _search_scoped(client, _REVIEW_PR_QUERY, "is:open is:pr review-requested:@me", terms, excludes)
@@ -1395,13 +1396,16 @@ def _discover(  # noqa: PLR0913 - keyword-only scope plumbing
     new_repos: set[str] | None = None,
     new_orgs: set[str] | None = None,
     suppress_decided_reviews: bool = False,
+    viewer: _ViewerLogin | None = None,
 ) -> list[dict[str, Any]]:
     """Every enabled criterion's items. ``repos``/``orgs`` scope the personal
     criteria; ``new_repos``/``new_orgs`` scope ``new_issues`` alone."""
     terms = _scope_terms(repos, orgs)
     excludes = _exclusion_terms(ignored or set())
     items = _authored(client, enabled, terms, excludes)
-    items += _review_side(client, enabled, terms, excludes, suppress_decided_reviews=suppress_decided_reviews)
+    items += _review_side(
+        client, enabled, terms, excludes, suppress_decided_reviews=suppress_decided_reviews, viewer=viewer
+    )
     if "mentioned" in enabled:
         try:
             items += _mentions(client, repos, orgs, ignored)
@@ -2640,20 +2644,11 @@ def _parse_category_limit(raw: Any, default: int) -> int:
 
 def _categorize_item(item: dict[str, Any], viewer_login: str | None) -> str:
     """Return a category for an item: "mine", "others", or "issue"."""
-    source_url = item.get("source_url", "")
-    # Determine if it's a PR or issue by URL path
-    if "/pull/" in source_url:
-        is_pr = True
-    elif "/issues/" in source_url:
-        is_pr = False
-    else:
-        is_pr = False
-    if is_pr:
+    if "/pull/" in item.get("source_url", ""):
         author = item.get("author", "")
         if viewer_login is not None and author and author == viewer_login:
             return "mine"
         return "others"
-    # Issue items
     return "issue"
 
 
@@ -2739,11 +2734,12 @@ def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings p
     try:
         needs_viewer = any(limit < DEFAULT_CATEGORY_LIMIT for limit in (mine_limit, others_limit, issue_limit))
         with GitHubClient(token) as client:
-            # Resolve the viewer login once for category tagging; failures fall back to None.
+            # One viewer lookup for both discovery and category tagging; failures fall back to None.
+            viewer = _ViewerLogin(client)
             resolved_viewer: str | None = viewer_login
             if resolved_viewer is None and needs_viewer:
                 try:
-                    resolved_viewer = _viewer_login(client)
+                    resolved_viewer = viewer()
                 except RateLimitedError:
                     raise
                 except Exception:  # noqa: BLE001
@@ -2758,6 +2754,7 @@ def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings p
                 new_repos=new_repos,
                 new_orgs=new_orgs,
                 suppress_decided_reviews=suppress_decided_reviews_raw is True,
+                viewer=viewer,
             )
             # Ranked first; the cut waits until native stack membership is known, so a
             # member the REST lookup would connect is not dropped before the lookup runs.
