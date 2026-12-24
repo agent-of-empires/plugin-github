@@ -792,7 +792,13 @@ def comment_summary(pr: dict[str, Any]) -> dict[str, Any]:
                 "resolved": False,
             }
         )
-    return {"unresolved": len(items), "items": items}
+    summary: dict[str, Any] = {"unresolved": len(items), "items": items}
+    threads = pr.get("reviewThreads")
+    total = threads.get("totalCount") if isinstance(threads, dict) else None
+    read = len(_nodes(pr, "reviewThreads"))
+    if isinstance(total, int) and total > read:
+        summary["read"] = read
+    return summary
 
 
 # Per-reviewer review state -> our vocabulary. PENDING is a review the author has

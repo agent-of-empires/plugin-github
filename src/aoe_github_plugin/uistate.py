@@ -952,15 +952,16 @@ def _comment_block(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def _comments_section(comments: Any) -> dict[str, Any] | None:
-    if not isinstance(comments, dict) or not comments.get("unresolved"):
+    if not isinstance(comments, dict) or not (comments.get("unresolved") or comments.get("read")):
         return None
     items = comments.get("items") or []
     children = [_comment_block(item) for item in items[:_MAX_COMMENTS]]
-    # Open by default: the section only exists when there are unresolved
-    # comments, so surface them. Still collapsible for the user to fold away.
+    title = f"Unresolved comments: {comments['unresolved']}"
+    if read := comments.get("read"):
+        title += f" in the first {read} threads"
     return {
         "kind": "section",
-        "title": f"Unresolved comments: {comments['unresolved']}",
+        "title": title,
         "children": children,
         "collapsible": True,
         "boxed": True,
@@ -1165,6 +1166,8 @@ def _merge_verdict(pull: dict[str, Any]) -> dict[str, Any]:
     base = pull.get("base") or "the base branch"
     failing, in_flight = buckets["failing"], buckets["running"] + buckets["queued"]
     passing, unresolved = len(buckets["passing"]), _unresolved_count(pull)
+    read = (pull.get("comments") or {}).get("read")
+    capped = f" Only the first {read} review threads were read." if read else ""
 
     def plural(count: int) -> str:
         return "check" if count == 1 else "checks"
@@ -1259,9 +1262,12 @@ def _merge_verdict(pull: dict[str, Any]) -> dict[str, Any]:
             pull.get("review_state") == "approved",
             _verdict(
                 "Ready to merge",
-                f"{passing} checks passing, approved, no conflicts with {base}."
-                if passing
-                else f"Approved, no conflicts with {base}.",
+                (
+                    f"{passing} checks passing, approved, no conflicts with {base}."
+                    if passing
+                    else f"Approved, no conflicts with {base}."
+                )
+                + capped,
                 _CHECK_VISUAL["succeeded"][:2],
                 "ready",
                 ready=True,
