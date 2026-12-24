@@ -185,6 +185,16 @@ request that is merely conflict-free or green is still suggested, because
 neither means anyone reviewed it, and `re_review`, your own follow-ups, are
 never suppressed.
 `suggestion_limit` caps the published snapshot (1-500) after a complete fetch.
+
+Three per-category caps (`suggestion_limit_mine`, `suggestion_limit_others`,
+`suggestion_limit_issue`) can be applied after that shared cut, each limited to
+its own repository: your open PRs, other people's open PRs, and open issues.
+They default to 500 (effectively off); set a smaller value to cap one category
+per repository. Each setting accepts 0–500; 0 leaves the category uncapped
+within the overall `suggestion_limit`. A mention source carries no author, but the
+revalidation lookup reads it, so a pull request found through a mention still counts
+as "mine" when you authored it.
+
 Each item's `source_ref` is a short reference such as `acme/widgets#123`, which
 AoE shows on suggestion rows when its "Show source reference" setting is on.
 `suggestion_ref_org`, `suggestion_ref_repo` and `suggestion_ref_number` choose

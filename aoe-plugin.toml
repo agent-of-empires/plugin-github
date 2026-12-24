@@ -240,6 +240,41 @@ min = 1
 max = 500
 advanced = true
 
+# Broader in-flight limit categories: per-repository concurrency caps applied after the
+# shared ``suggestion_limit`` cut — one cap per repository for your own PRs, one per
+# repository for other people's PRs, and one per repository for issues. Each accepts
+# 0–500; they default to 500 (effectively off). Set to 0 to leave that category
+# uncapped within ``suggestion_limit``.
+[[settings]]
+key = "suggestion_limit_mine"
+label = "Your PRs at a time"
+description = "Max open PRs you authored to suggest concurrently per repository. Defaults to 500 (effectively off)."
+type = "integer"
+default = 500
+min = 0
+max = 500
+advanced = true
+
+[[settings]]
+key = "suggestion_limit_others"
+label = "Others' PRs at a time"
+description = "Max open PRs you did not author to suggest concurrently per repository. Defaults to 500 (effectively off)."
+type = "integer"
+default = 500
+min = 0
+max = 500
+advanced = true
+
+[[settings]]
+key = "suggestion_limit_issue"
+label = "Issues at a time"
+description = "Max open issues to suggest concurrently per repository. Defaults to 500 (effectively off)."
+type = "integer"
+default = 500
+min = 0
+max = 500
+advanced = true
+
 # Session-row chip toggles (#36). Each defaults on; turning one off hides that
 # chip from every session row (and drops it from the row's status summary), while
 # the GitHub pane still shows the full detail.

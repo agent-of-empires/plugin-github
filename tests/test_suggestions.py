@@ -3771,3 +3771,217 @@ def test_runtime_passes_the_ignore_setting(monkeypatch):
     monkeypatch.setattr(main.suggestions, "fetch_suggestions", lambda **kwargs: captured.update(kwargs) or [])
     runtime._refresh_suggestions()
     assert captured["ignore_raw"] == "acme, other/thing"
+
+
+# --- per-category limits ---------------------------------------------------------
+
+
+def test_categorize_item_prs_and_issues():
+    mine = {"source_url": "https://github.com/acme/widgets/pull/1", "author": "alice"}
+    others = {"source_url": "https://github.com/acme/widgets/pull/2", "author": "bob"}
+    issue = {"source_url": "https://github.com/acme/widgets/issues/3"}
+    assert suggestions._categorize_item(mine, "alice") == "mine"
+    assert suggestions._categorize_item(others, "alice") == "others"
+    assert suggestions._categorize_item(issue, "alice") == "issue"
+    # A PR without an author cannot be proven mine, so it lands in others.
+    assert suggestions._categorize_item({"source_url": "https://github.com/acme/widgets/pull/4"}, "alice") == "others"
+
+
+def test_parse_category_limit_accepts_zero_and_caps_the_range():
+    assert suggestions._parse_category_limit(0, default=500) == 0
+    assert suggestions._parse_category_limit(1, default=500) == 1
+    assert suggestions._parse_category_limit(500, default=500) == 500
+    # Out-of-range, boolean and junk values fall back to the default.
+    assert suggestions._parse_category_limit(501, default=500) == 500
+    assert suggestions._parse_category_limit(-1, default=500) == 500
+    assert suggestions._parse_category_limit(True, default=500) == 500  # noqa: FBT003
+    assert suggestions._parse_category_limit("3", default=500) == 500
+    assert suggestions._parse_category_limit(None, default=500) == 500
+
+
+def _category_item(number, repo, *, author=None, kind="pull"):
+    return {
+        "source_url": f"https://github.com/{repo}/{kind}/{number}",
+        "variables": {"repo": repo},
+        **({"author": author} if author else {}),
+    }
+
+
+def test_category_zero_is_uncapped():
+    items = [_category_item(n, "acme/widgets", author="alice") for n in range(1, 6)]
+    limits = {"mine": 0, "others": 0, "issue": 0}
+    assert suggestions._apply_category_limits(items, limits, "alice") == items
+
+
+def test_category_limit_counts_per_repository():
+    first = _category_item(1, "acme/one", author="alice")
+    second = _category_item(2, "acme/two", author="alice")
+    items = [first, second]
+    limits = {"mine": 1, "others": 500, "issue": 500}
+    assert suggestions._apply_category_limits(items, limits, "alice") == items
+    third = _category_item(3, "acme/one", author="alice")
+    kept = suggestions._apply_category_limits([first, second, third], limits, "alice")
+    assert kept == [first, second]
+
+
+def test_category_limit_keeps_ranked_order_within_a_repository():
+    first = _category_item(1, "acme/one", author="alice")
+    second = _category_item(2, "acme/one", author="alice")
+    third = _category_item(3, "acme/one", author="alice")
+    kept = suggestions._apply_category_limits([first, second, third], {"mine": 2}, "alice")
+    assert kept == [first, second]
+
+
+def test_category_limit_categories_do_not_share_allowance():
+    mine = _category_item(1, "acme/one", author="alice")
+    others = _category_item(2, "acme/one", author="bob")
+    issue = _category_item(3, "acme/one", kind="issues")
+    kept = suggestions._apply_category_limits([mine, others, issue], {"mine": 1, "others": 1, "issue": 1}, "alice")
+    assert kept == [mine, others, issue]
+
+
+def test_category_limit_without_a_viewer_keeps_everything():
+    items = [_category_item(1, "acme/one", author="alice"), _category_item(2, "acme/one", author="alice")]
+    kept = suggestions._apply_category_limits(items, {"mine": 1}, None)
+    assert kept == items
+
+
+def test_category_limit_other_is_uncapped_keeps_all():
+    issue_a = {"source_url": "https://github.com/acme/one/issues/1", "variables": {"repo": "acme/one"}}
+    issue_b = {"source_url": "https://github.com/acme/one/issues/2", "variables": {"repo": "acme/one"}}
+    kept = suggestions._apply_category_limits([issue_a, issue_b], {"issue": 0}, "alice")
+    assert len(kept) == 2
+
+
+def test_fetch_skips_the_category_cut_when_the_viewer_is_unknown(monkeypatch):
+    prs = [
+        _pr(number=42, url="https://github.com/acme/widgets/pull/42"),
+        _pr(number=43, url="https://github.com/acme/widgets/pull/43"),
+    ]
+    client = FakeClient({" review-requested:@me": prs}, login="")
+    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="", limit_others=1)
+    assert [item["source_ref"] for item in items] == ["acme/widgets#42", "acme/widgets#43"]
+    assert client.queries.count("viewer") == 1
+
+
+def test_fetch_re_raises_when_the_viewer_lookup_is_rate_limited(monkeypatch):
+    armed = []
+    monkeypatch.setattr(refresh, "arm_backoff", lambda api, _reset_at=None: armed.append(api))
+
+    class LimitedViewer(FakeClient):
+        def post_graphql(self, query, variables):
+            if " viewer {" in query:
+                raise RateLimitedError
+            return super().post_graphql(query, variables)
+
+    client = LimitedViewer({"assignee:@me": [_issue()]})
+    with pytest.raises(RuntimeError, match="rate limit"):
+        _fetch_items(
+            monkeypatch,
+            client,
+            enabled={"assigned_issues"},
+            repos_raw="",
+            orgs_raw="",
+            limit_issue=1,
+        )
+    assert armed == ["graphql"]
+
+
+def test_fetch_resolves_the_viewer_once_for_discovery_and_category_tagging(monkeypatch):
+    reviewed = _pr(
+        reviews={"nodes": [_review("me", "APPROVED", "old")], "pageInfo": PAGE_DONE},
+        reviewRequests={"nodes": []},
+    )
+    client = FakeClient({"reviewed-by:@me": [reviewed]})
+    items = _fetch_items(monkeypatch, client, enabled={"re_review"}, repos_raw="", orgs_raw="", limit_mine=1)
+    assert [item["criterion"] for item in items] == ["re_review"]
+    assert client.queries.count("viewer") == 1
+
+
+def test_categorize_item_reads_the_resource_segment_not_the_repo_name():
+    issue = {"source_url": "https://github.com/acme/pull/issues/1"}
+    pr = {"source_url": "https://github.com/acme/pull/pull/2", "author": "alice"}
+    assert suggestions._categorize_item(issue, "alice") == "issue"
+    assert suggestions._categorize_item(pr, "alice") == "mine"
+
+
+def test_state_detail_supplies_the_author_missing_from_a_mention():
+    item = {
+        "criterion": "mentioned",
+        "source_url": "https://github.com/acme/widgets/pull/42",
+        "source_ref": "acme/widgets#42",
+        "variables": {},
+    }
+    suggestions._apply_state_detail(item, {"pullState": "OPEN", "author": {"login": "alice"}}, ("acme/widgets", 42))
+    assert item["author"] == "alice"
+    assert suggestions._categorize_item(item, "alice") == "mine"
+
+
+def test_category_limit_counts_every_member_of_a_merged_card(monkeypatch):
+    issue_a, issue_b = _issue(number=7), _issue(number=8, url="https://github.com/acme/widgets/issues/8")
+    pr_a = _pr(number=42, url="https://github.com/acme/widgets/pull/42")
+    pr_a["closingIssuesReferences"] = {"nodes": [{"number": 7, "url": "https://github.com/acme/widgets/issues/7"}]}
+    pr_b = _pr(number=43, url="https://github.com/acme/widgets/pull/43")
+    pr_b["closingIssuesReferences"] = {"nodes": [{"number": 8, "url": "https://github.com/acme/widgets/issues/8"}]}
+    client = FakeClient({" review-requested:@me": [pr_a, pr_b], "assignee:@me": [issue_a, issue_b]})
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested", "assigned_issues"},
+        repos_raw="",
+        orgs_raw="",
+        limit_others=1,
+        limit_issue=500,
+    )
+    # Each card carries one other person's PR; the others cap of 1 drops the second card whole.
+    assert len(items) == 1
+    assert all("_member_categories" not in item for item in items)
+
+
+def test_category_limit_drops_a_merged_stack_whole(monkeypatch):
+    bottom, top = _stacked_pair()
+    client = FakeClient({" review-requested:@me": [bottom, top]})
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested"},
+        repos_raw="",
+        orgs_raw="",
+        limit_others=1,
+    )
+    assert items == []
+
+
+def test_fetch_skips_the_viewer_lookup_when_no_category_cap_applies(monkeypatch):
+    client = FakeClient({"assignee:@me": [_issue()]})
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"assigned_issues"},
+        repos_raw="",
+        orgs_raw="",
+        limit_mine=0,
+        limit_others=0,
+        limit_issue=500,
+    )
+    assert [item["source_ref"] for item in items] == ["acme/widgets#7"]
+    assert client.queries.count("viewer") == 0
+
+
+def test_fetch_keeps_everything_with_a_mine_cap_and_an_unknown_viewer(monkeypatch):
+    prs = [
+        _pr(number=42, url="https://github.com/acme/widgets/pull/42", author={"login": "me"}),
+        _pr(number=43, url="https://github.com/acme/widgets/pull/43", author={"login": "me"}),
+    ]
+    client = FakeClient({" review-requested:@me": prs}, login="")
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested"},
+        repos_raw="",
+        orgs_raw="",
+        limit_mine=1,
+        limit_others=500,
+    )
+    assert [item["source_ref"] for item in items] == ["acme/widgets#42", "acme/widgets#43"]
+    assert client.queries.count("viewer") == 1
