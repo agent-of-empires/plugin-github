@@ -382,6 +382,23 @@ def test_pane_renders_review_checks_and_comments():
     assert "collapsed" not in comments_section
 
 
+@pytest.mark.parametrize("unresolved", [3, 0])
+def test_capped_comments_section_says_how_many_threads_were_read(unresolved):
+    pull = _rich_pull(comments={"unresolved": unresolved, "items": [], "read": 500})
+    blocks = _pane(uistate.snapshot_ui_state_params(_auth_snapshot(_session(repos=[_repo(pulls=[pull])]))))["payload"][
+        "blocks"
+    ]
+    titles = [b.get("title") for b in blocks if b.get("kind") == "section"]
+    assert f"Unresolved comments: {unresolved} in the first 500 threads" in titles
+
+
+def test_capped_ready_to_merge_says_how_many_threads_were_read():
+    pull = _rich_pull(comments={"unresolved": 0, "items": [], "read": 500})
+    callout = _callout([_repo(pulls=[pull])])
+    assert callout["title"] == "Ready to merge"
+    assert "Only the first 500 review threads were read." in callout["detail"]
+
+
 def test_selection_points_the_detail_at_the_chosen_pr_and_survives_nothing_else():
     a = _rich_pull(review="approved")
     a["number"] = 1

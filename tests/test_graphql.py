@@ -477,6 +477,11 @@ def test_comment_summary_keeps_only_unresolved():
     assert summary["items"][0]["author"] == "bo"
     assert summary["items"][0]["resolved"] is False
 
+    pr["reviewThreads"]["totalCount"] = 2
+    assert "read" not in graphql.comment_summary(pr)
+    pr["reviewThreads"]["totalCount"] = 3
+    assert graphql.comment_summary(pr).get("read") == 2
+
 
 def test_excerpt_collapses_and_truncates():
     assert graphql.excerpt("  a\n\n b  ") == "a b"
