@@ -191,8 +191,9 @@ Three per-category caps (`suggestion_limit_mine`, `suggestion_limit_others`,
 its own repository: your open PRs, other people's open PRs, and open issues.
 They default to 500 (effectively off); set a smaller value to cap one category
 per repository. Each setting accepts 0–500; 0 leaves the category uncapped
-within the overall `suggestion_limit`. A mentioned item carries no author, so a
-pull request found through a mention counts as "others" even when you authored it.
+within the overall `suggestion_limit`. A mention source carries no author, but the
+revalidation lookup reads it, so a pull request found through a mention still counts
+as "mine" when you authored it.
 
 Each item's `source_ref` is a short reference such as `acme/widgets#123`, which
 AoE shows on suggestion rows when its "Show source reference" setting is on.

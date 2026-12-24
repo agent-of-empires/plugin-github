@@ -270,9 +270,9 @@ _VIEWER_QUERY = f"query {{ {_RATE} viewer {{ login }} }}"
 # ``PullRequestState`` are different types, so each half answers under its own alias.
 # A draft pull request is not actionable either (``mentioned`` items skip the search-side draft filter).
 _STATE_FIELDS = (
-    "... on Issue { issueState: state } ... on Issue { id body " + _TIMELINE_LINKS_FIELD + " } "
+    "... on Issue { issueState: state } ... on Issue { id body author { login } " + _TIMELINE_LINKS_FIELD + " } "
     "... on PullRequest { pullState: state pullDraft: isDraft } "
-    "... on PullRequest { id body headRefName baseRefName repository { nameWithOwner } "
+    "... on PullRequest { id body author { login } headRefName baseRefName repository { nameWithOwner } "
     "headRepository { nameWithOwner } "
     "closingIssuesReferences(first: 50) { nodes { number url repository { nameWithOwner } } } "
     + _TIMELINE_LINKS_FIELD
@@ -1447,6 +1447,9 @@ def check_backoff(enabled: set[str]) -> None:
 # Per-item grouping data (lineage, prompt kinds, references, stack membership). Private: the
 # host rejects a key it does not know, so fetch_suggestions drops it before publishing.
 STACK_KEY = "stack"
+# Each merged card's represented (repository, category) pairs, so category limits count every
+# member, not only the anchor. Private and dropped before publishing, like STACK_KEY.
+_MEMBER_CATEGORIES_KEY = "_member_categories"
 # The per-PR deliverable a review stack asks for, kept per prompt kind so a member's own
 # obligation (a fresh review, a re-review after commits, a re-review after a dismissal) survives.
 _STACK_REVIEW_DELIVERABLE: dict[str, str] = {
@@ -1807,6 +1810,11 @@ def _apply_pr_detail(info: dict[str, Any], detail: dict[str, Any], repo: str, id
 
 def _apply_state_detail(item: dict[str, Any], detail: dict[str, Any], target: tuple[str, int]) -> None:
     """Merge revalidation node details into an item's grouping metadata."""
+    # A mention carries no author in its source; the state lookup returns it.
+    if DECLARED_API_VERSION >= AUTHOR_API_VERSION and not item.get("author"):
+        author = _login(detail.get("author"))
+        if author:
+            item["author"] = clamp(author, STRING_BYTES)
     info = item.get(STACK_KEY)
     if not isinstance(info, dict):
         kind = "pr" if "headRefName" in detail or "pullState" in detail else "issue"
@@ -2541,7 +2549,7 @@ def _anchor_index(items: list[dict[str, Any]], indices: list[int]) -> int:
     return min(indices)
 
 
-def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _merge_stacks(items: list[dict[str, Any]], viewer_login: str | None = None) -> list[dict[str, Any]]:
     """One item per linked group, at the group's best-ranked position; every other item unchanged.
 
     The item is one member, the anchor, in every displayed field (id, source_url, source_ref,
@@ -2567,7 +2575,7 @@ def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         anchor = items[anchor_index]
         is_stack = _is_stack_group(items, indices)
         prompt = _stack_prompt(items, order, anchor_index, is_stack=is_stack)
-        merged_at[slot] = {
+        card = {
             **anchor,
             "reason": _stack_reason(items, order, anchor) if is_stack else _linked_reason(items, order, anchor),
             "draft": {
@@ -2575,6 +2583,12 @@ def _merge_stacks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "prompt": f"{UNTRUSTED} {clamp(prompt, PROMPT_BYTES - len(UNTRUSTED) - 1)}",
             },
         }
+        if viewer_login is not None:
+            card[_MEMBER_CATEGORIES_KEY] = [
+                (str(items[index].get("variables", {}).get("repo", "")), _categorize_item(items[index], viewer_login))
+                for index in indices
+            ]
+        merged_at[slot] = card
         covered.update(index for index in indices if index != slot)
     merged: list[dict[str, Any]] = []
     for index, item in enumerate(items):
@@ -2644,7 +2658,9 @@ def _parse_category_limit(raw: Any, default: int) -> int:
 
 def _categorize_item(item: dict[str, Any], viewer_login: str | None) -> str:
     """Return a category for an item: "mine", "others", or "issue"."""
-    if "/pull/" in item.get("source_url", ""):
+    parsed = urlparse(str(item.get("source_url") or ""))
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) >= 3 and parts[2] == "pull":
         author = item.get("author", "")
         if viewer_login is not None and author and author == viewer_login:
             return "mine"
@@ -2657,19 +2673,25 @@ def _apply_category_limits(
     limits: dict[str, int | None],
     viewer_login: str | None,
 ) -> list[dict[str, Any]]:
-    """Filter ``items`` so that at most ``limits[cat]`` items per repository/category are kept."""
+    """Filter ``items`` so that at most ``limits[cat]`` items per repository/category are kept.
+
+    A merged card counts every item it represents, keyed by each member's repository and
+    category, so a card cannot hide another author's PR under an issue anchor.
+    """
     counts: dict[tuple[str, str], int] = {}
     kept: list[dict[str, Any]] = []
     for item in items:
-        cat = _categorize_item(item, viewer_login)
-        limit = limits.get(cat)
-        if limit is None or limit <= 0:
-            kept.append(item)
-            continue
-        repo = item.get("variables", {}).get("repo", "")
-        key = (repo, cat)
-        if counts.get(key, 0) < limit:
-            counts[key] = counts.get(key, 0) + 1
+        entries = item.get(_MEMBER_CATEGORIES_KEY)
+        if not isinstance(entries, list):
+            repo = item.get("variables", {}).get("repo", "")
+            entries = [(repo, _categorize_item(item, viewer_login))]
+        needs: dict[tuple[str, str], int] = {}
+        for repo, cat in entries:
+            if (limits.get(cat) or 0) > 0:
+                needs[(repo, cat)] = needs.get((repo, cat), 0) + 1
+        if all(counts.get(key, 0) + amount <= (limits.get(key[1]) or 0) for key, amount in needs.items()):
+            for key, amount in needs.items():
+                counts[key] = counts.get(key, 0) + amount
             kept.append(item)
     return kept
 
@@ -2732,7 +2754,7 @@ def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings p
     except GitHubAuthError as exc:
         raise RuntimeError(str(exc)) from exc
     try:
-        needs_viewer = any(limit < DEFAULT_CATEGORY_LIMIT for limit in (mine_limit, others_limit, issue_limit))
+        needs_viewer = any(0 < limit < DEFAULT_CATEGORY_LIMIT for limit in (mine_limit, others_limit, issue_limit))
         with GitHubClient(token) as client:
             # One viewer lookup for both discovery and category tagging; failures fall back to None.
             viewer = _ViewerLogin(client)
@@ -2775,7 +2797,7 @@ def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings p
             candidates = _include_native_stack_members(cut, ranked)
             revalidated = _drop_not_open(client, candidates, seen)
             _attach_native_stacks(client, revalidated)
-            kept = _merge_stacks(revalidated)[:limit]
+            kept = _merge_stacks(revalidated, resolved_viewer)[:limit]
             # Only apply category limits when we have a resolved viewer; without one every
             # PR would count as "others" and the per-category caps would be meaningless.
             if resolved_viewer is not None:
@@ -2798,6 +2820,7 @@ def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings p
     for item in kept:
         # Grouping data has done its job; the host rejects a key it does not know.
         item.pop(STACK_KEY, None)
+        item.pop(_MEMBER_CATEGORIES_KEY, None)
         item["source_ref"] = short_ref(item["source_ref"], *ref_parts)
     return kept
 

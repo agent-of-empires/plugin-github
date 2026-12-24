@@ -3896,3 +3896,92 @@ def test_fetch_resolves_the_viewer_once_for_discovery_and_category_tagging(monke
     items = _fetch_items(monkeypatch, client, enabled={"re_review"}, repos_raw="", orgs_raw="", limit_mine=1)
     assert [item["criterion"] for item in items] == ["re_review"]
     assert client.queries.count("viewer") == 1
+
+
+def test_categorize_item_reads_the_resource_segment_not_the_repo_name():
+    issue = {"source_url": "https://github.com/acme/pull/issues/1"}
+    pr = {"source_url": "https://github.com/acme/pull/pull/2", "author": "alice"}
+    assert suggestions._categorize_item(issue, "alice") == "issue"
+    assert suggestions._categorize_item(pr, "alice") == "mine"
+
+
+def test_state_detail_supplies_the_author_missing_from_a_mention():
+    item = {
+        "criterion": "mentioned",
+        "source_url": "https://github.com/acme/widgets/pull/42",
+        "source_ref": "acme/widgets#42",
+        "variables": {},
+    }
+    suggestions._apply_state_detail(item, {"pullState": "OPEN", "author": {"login": "alice"}}, ("acme/widgets", 42))
+    assert item["author"] == "alice"
+    assert suggestions._categorize_item(item, "alice") == "mine"
+
+
+def test_category_limit_counts_every_member_of_a_merged_card(monkeypatch):
+    issue_a, issue_b = _issue(number=7), _issue(number=8, url="https://github.com/acme/widgets/issues/8")
+    pr_a = _pr(number=42, url="https://github.com/acme/widgets/pull/42")
+    pr_a["closingIssuesReferences"] = {"nodes": [{"number": 7, "url": "https://github.com/acme/widgets/issues/7"}]}
+    pr_b = _pr(number=43, url="https://github.com/acme/widgets/pull/43")
+    pr_b["closingIssuesReferences"] = {"nodes": [{"number": 8, "url": "https://github.com/acme/widgets/issues/8"}]}
+    client = FakeClient({" review-requested:@me": [pr_a, pr_b], "assignee:@me": [issue_a, issue_b]})
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested", "assigned_issues"},
+        repos_raw="",
+        orgs_raw="",
+        limit_others=1,
+        limit_issue=500,
+    )
+    # Each card carries one other person's PR; the others cap of 1 drops the second card whole.
+    assert len(items) == 1
+    assert all("_member_categories" not in item for item in items)
+
+
+def test_category_limit_drops_a_merged_stack_whole(monkeypatch):
+    bottom, top = _stacked_pair()
+    client = FakeClient({" review-requested:@me": [bottom, top]})
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested"},
+        repos_raw="",
+        orgs_raw="",
+        limit_others=1,
+    )
+    assert items == []
+
+
+def test_fetch_skips_the_viewer_lookup_when_no_category_cap_applies(monkeypatch):
+    client = FakeClient({"assignee:@me": [_issue()]})
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"assigned_issues"},
+        repos_raw="",
+        orgs_raw="",
+        limit_mine=0,
+        limit_others=0,
+        limit_issue=500,
+    )
+    assert [item["source_ref"] for item in items] == ["acme/widgets#7"]
+    assert client.queries.count("viewer") == 0
+
+
+def test_fetch_keeps_everything_with_a_mine_cap_and_an_unknown_viewer(monkeypatch):
+    prs = [
+        _pr(number=42, url="https://github.com/acme/widgets/pull/42", author={"login": "me"}),
+        _pr(number=43, url="https://github.com/acme/widgets/pull/43", author={"login": "me"}),
+    ]
+    client = FakeClient({" review-requested:@me": prs}, login="")
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested"},
+        repos_raw="",
+        orgs_raw="",
+        limit_mine=1,
+        limit_others=500,
+    )
+    assert [item["source_ref"] for item in items] == ["acme/widgets#42", "acme/widgets#43"]
+    assert client.queries.count("viewer") == 1
