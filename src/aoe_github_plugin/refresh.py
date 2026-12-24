@@ -1934,8 +1934,6 @@ def _apply_aliases(
             required_checks_only=flags.required_checks_only,
             ignore_bot_approval_recommendations=flags.ignore_bot_approval_recommendations,
         )
-        # A failed thread tail undercounts unresolved comments, so the answer is
-        # shown but neither cached nor published as current.
         _record_full_answer(
             key,
             pending,
@@ -2232,9 +2230,6 @@ def _fetch_rich(
             # bypasses it, since the user asked for a live attempt.
             out[key] = _fallback_pulls(entry)
         elif needs_full and (force or not truncated):
-            # An earlier full fetch failed to read the thread tail. Until a
-            # complete one lands, no cheap path may claim the retained entry is
-            # current: a 304 confirms the open-PR set, not the unresolved counts.
             full_pending[key] = entry
         elif needs_full:
             # A full query is known to truncate here, so it would be spent and

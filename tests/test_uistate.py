@@ -392,10 +392,18 @@ def test_capped_comments_section_says_how_many_threads_were_read(unresolved):
     assert f"Unresolved comments: {unresolved} in the first 500 threads" in titles
 
 
-def test_capped_ready_to_merge_says_how_many_threads_were_read():
-    pull = _rich_pull(comments={"unresolved": 0, "items": [], "read": 500})
+@pytest.mark.parametrize(
+    ("unresolved", "checks", "title"),
+    [
+        (0, None, "Ready to merge"),
+        (0, {"state": "succeeded", "runs": [{"name": "t", "state": "succeeded", "url": "u"}]}, "Ready to merge"),
+        (3, None, "3 unresolved comments"),
+    ],
+)
+def test_capped_verdict_says_how_many_threads_were_read(unresolved, checks, title):
+    pull = _rich_pull(comments={"unresolved": unresolved, "items": [], "read": 500}, checks=checks)
     callout = _callout([_repo(pulls=[pull])])
-    assert callout["title"] == "Ready to merge"
+    assert callout["title"] == title
     assert "Only the first 500 review threads were read." in callout["detail"]
 
 

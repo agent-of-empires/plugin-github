@@ -963,7 +963,7 @@ def _comments_section(comments: Any) -> dict[str, Any] | None:
         "kind": "section",
         "title": title,
         "children": children,
-        "collapsible": True,
+        "collapsible": bool(children),
         "boxed": True,
     }
 
@@ -1166,7 +1166,8 @@ def _merge_verdict(pull: dict[str, Any]) -> dict[str, Any]:
     base = pull.get("base") or "the base branch"
     failing, in_flight = buckets["failing"], buckets["running"] + buckets["queued"]
     passing, unresolved = len(buckets["passing"]), _unresolved_count(pull)
-    read = (pull.get("comments") or {}).get("read")
+    comments = pull.get("comments")
+    read = comments.get("read") if isinstance(comments, dict) else None
     capped = f" Only the first {read} review threads were read." if read else ""
 
     def plural(count: int) -> str:
@@ -1244,7 +1245,7 @@ def _merge_verdict(pull: dict[str, Any]) -> dict[str, Any]:
             bool(unresolved),
             _verdict(
                 f"{unresolved} unresolved {'comment' if unresolved == 1 else 'comments'}",
-                "Resolve the open review threads before merging.",
+                f"Resolve the open review threads before merging.{capped}",
                 ("message-square", "warn"),
                 "unresolved",
             ),

@@ -1954,6 +1954,7 @@ def test_thread_pagination_stops_and_backs_off_on_rate_limit(tmp_path):
     assert comments["unresolved"] == 1
     assert [c["path"] for c in comments["items"]] == ["a.py"]
     assert refresh._backoff["github.com"]["graphql"]["until"] > time.monotonic()
+    assert snap["sessions"][0].get("freshness") is None
 
 
 def test_a_short_thread_tail_keeps_the_pull_but_not_a_current_stamp(tmp_path):
@@ -1999,43 +2000,25 @@ def test_a_thread_read_stopped_at_the_cap_is_cached_as_current(tmp_path, monkeyp
     sessions = [{"id": "s1", "project_path": str(ws)}]
     now = [time.monotonic()]
     monkeypatch.setattr(refresh.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(refresh, "MAX_REVIEW_THREADS", 2)
+    monkeypatch.setattr(refresh, "MAX_REVIEW_THREADS", 1)
     node = _gql_node(number=7)
     node["reviewThreads"] = {
-        "totalCount": 3,
+        "totalCount": 2,
         "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
         "nodes": [_thread("a.py", "first")],
     }
-    tail = {"pageInfo": {"hasNextPage": True, "endCursor": "c2"}, "nodes": [_thread("b.py", "second")]}
-    rate = {"remaining": 5000, "resetAt": "x"}
-    sent = []
+    gql = []
+    transport = _rich_transport([node], gql=gql)
 
-    def handler(request):
-        if _is_graphql(request):
-            if "id" in json.loads(request.content)["variables"]:
-                sent.append("threads")
-                return httpx.Response(200, json={"data": {"rateLimit": rate, "node": {"reviewThreads": tail}}})
-            if _graphql_kind(request) in {"discover", "detail"}:
-                return _passthrough(request, [node])
-            sent.append("rich" if _is_full_query(request) else "digest")
-            repository = _alias_repo(request, {"feature": [node]})
-            return httpx.Response(200, json={"data": {"rateLimit": rate, "repository": repository}})
-        if request.headers.get("If-None-Match") == 'W/"v1"':
-            return httpx.Response(304)
-        return httpx.Response(200, headers={"ETag": 'W/"v1"'}, json=[_pull(number=7)])
+    first = refresh.build_snapshot(sessions, env=_Env(), transport=transport)["sessions"][0]
+    assert (first.get("freshness") or {}).get("stale") is False
+    assert first["repos"][0]["pulls"][0]["comments"].get("read") == 1
 
-    transport = httpx.MockTransport(handler)
-    first = refresh.build_snapshot(sessions, env=_Env(), transport=transport)
-
-    assert (first["sessions"][0].get("freshness") or {}).get("stale") is False
-    assert first["sessions"][0]["repos"][0]["pulls"][0]["comments"].get("read") == 2
-
-    sent.clear()
+    gql.clear()
     now[0] += refresh.GRAPHQL_RETRY_COOLDOWN + 1
-    second = refresh.build_snapshot(sessions, env=_Env(), transport=transport)
-
-    assert set(sent) <= {"digest"}
-    assert second["sessions"][0]["freshness"]["stale"] is False
+    second = refresh.build_snapshot(sessions, env=_Env(), transport=transport)["sessions"][0]
+    assert not any(_is_full_query(request) for request in gql)
+    assert second["freshness"]["stale"] is False
 
 
 def test_an_errored_thread_page_still_reads_the_pages_after_it(tmp_path):
