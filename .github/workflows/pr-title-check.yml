@@ -5,7 +5,8 @@ name: PR Title Check
 # CHANGELOG.md and the release body. Mirrors the AoE core check.
 
 on:
-  pull_request_target:
+  # GitHub blocks pull_request_target in public repos by default since 2026-12-02.
+  pull_request:
     types: [opened, edited, synchronize, reopened]
 
 permissions:
