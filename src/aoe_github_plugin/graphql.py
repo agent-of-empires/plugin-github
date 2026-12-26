@@ -777,7 +777,8 @@ def check_summary(pr: dict[str, Any], *, required_checks_only: bool = False) -> 
 def comment_summary(pr: dict[str, Any]) -> dict[str, Any]:
     """Unresolved review threads: a count plus each thread's first comment."""
     items: list[dict[str, Any]] = []
-    for thread in _nodes(pr, "reviewThreads"):
+    nodes = _nodes(pr, "reviewThreads")
+    for thread in nodes:
         if thread.get("isResolved"):
             continue
         first = _nodes(thread, "comments")
@@ -792,7 +793,12 @@ def comment_summary(pr: dict[str, Any]) -> dict[str, Any]:
                 "resolved": False,
             }
         )
-    return {"unresolved": len(items), "items": items}
+    summary: dict[str, Any] = {"unresolved": len(items), "items": items}
+    threads = pr.get("reviewThreads")
+    total = threads.get("totalCount") if isinstance(threads, dict) else None
+    if isinstance(total, int) and total > len(nodes):
+        summary["read"] = len(nodes)
+    return summary
 
 
 # Per-reviewer review state -> our vocabulary. PENDING is a review the author has

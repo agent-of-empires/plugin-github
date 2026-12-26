@@ -132,8 +132,8 @@ BUDGET_PRESSURE_MULTIPLIER = 4.0
 # point cost (cost scales with aliases x their nested connections) so a repo with
 # many worktrees splits across a few serial queries rather than one giant one.
 MAX_GRAPHQL_ALIASES = 10
-# Hard cap on review threads paginated for one PR (#28), matching uistate's
-# render cap. The graceful last-resort bound against a pathological PR.
+# Review threads read per PR (#28), matching uistate's render cap. Stopping here
+# is not a failed read.
 MAX_REVIEW_THREADS = 500
 # Fixed fallback backoff when no precise reset is known (REST 403/429, which
 # classify_status discards the reset for). The GraphQL path prefers the
@@ -251,11 +251,9 @@ _retry_cooldown: dict[RichCacheKey, float] = {}
 # truncate again and burns shared GraphQL budget for a result that is discarded.
 GRAPHQL_TRUNCATED_RETRY = 1800.0
 _truncated_until: dict[RichCacheKey, float] = {}
-# Per-key deadline (monotonic) marking a rich entry whose last full fetch read
-# only part of the review threads. The entry itself is still the last GOOD
-# answer, so it keeps being served -- but a REST 304 must not read it as
-# revalidated: the partial tick was a new answer it failed to publish, and only
-# another complete fetch may clear the marker (#174).
+# Rich entries whose last full fetch failed to read the review-thread tail. The
+# entry is still the last GOOD answer and keeps being served, but only another
+# complete fetch may revalidate it, not a REST 304 (#174).
 _needs_full: dict[RichCacheKey, float] = {}
 # Why an owned set stayed unproven. ``TRUNCATION_BOUNDED`` is a page certain to
 # truncate the same way (discovery exhausted its page bound against this tick's
@@ -1179,9 +1177,8 @@ def _paginate_threads(client: GitHubClient, pull_node: dict[str, Any]) -> bool:
     ``MAX_REVIEW_THREADS`` and fail-soft: any error keeps the first page rather
     than blanking comments (the next refresh retries the tail).
 
-    Returns whether every thread was read: a failed, errored, capped, or
-    unreadable tail leaves the unresolved count short of the truth, which the
-    caller publishes as stale rather than claiming the pull is current."""
+    Returns False for a failed, errored, or unreadable tail, which the caller
+    publishes as stale."""
     host = client.host.name
     threads = pull_node.get("reviewThreads")
     node_id = pull_node.get("id")
@@ -1219,21 +1216,16 @@ def _paginate_threads(client: GitHubClient, pull_node: dict[str, Any]) -> bool:
         if isinstance(exc, RateLimitedError):
             _set_backoff("graphql", host=host)
         return False
-    # The loop also ends at the thread bound with pages still pending, and can end
-    # with a pending page it has no usable cursor for. Both are truncated answers
-    # (an unresolved thread can hide past the cap), not an exhausted connection:
-    # only a page that states ``hasNextPage: false`` completes the answer, the
-    # same test ``_needs_discovery`` applies. A ``pageInfo`` that is missing (a
-    # field error can null it) never says the page is final, so it cannot be read
-    # as exhaustion.
-    return whole_pages and page.get("hasNextPage") is False
+    # Below the cap, only ``hasNextPage: false`` ends the connection: a field
+    # error can null ``pageInfo``, and a pending page can lack a usable cursor.
+    return whole_pages and (len(nodes) >= MAX_REVIEW_THREADS or page.get("hasNextPage") is False)
 
 
 def _paginate_all_threads(client: GitHubClient, conn: dict[str, Any]) -> bool:
-    """Read every review-thread page for each PR on a page.
+    """Read the review-thread pages for each PR on a page.
 
-    ``False`` means at least one PR's thread answer came back short, so the
-    unresolved counts on this page cannot be published as current.
+    ``False`` means at least one PR's thread read failed, so the unresolved
+    counts on this page cannot be published as current.
     """
     complete = True
     for node in conn.get("nodes") or []:
@@ -1942,9 +1934,6 @@ def _apply_aliases(
             required_checks_only=flags.required_checks_only,
             ignore_bot_approval_recommendations=flags.ignore_bot_approval_recommendations,
         )
-        # A short thread tail undercounts unresolved comments, so the answer is
-        # shown but neither cached nor published as current; a complete read
-        # replaces the cache, a short one only marks the key for a full re-read.
         _record_full_answer(
             key,
             pending,
@@ -1971,7 +1960,7 @@ def _record_full_answer(  # noqa: PLR0913 - the answer plus the two caches it se
     """Book-keep one alias's full answer.
 
     A complete read becomes the new last-good cache and clears every retry
-    marker. A short review-thread read undercounts unresolved comments, so it is
+    marker. A failed review-thread read undercounts unresolved comments, so it is
     shown but neither cached nor published as current (#174): the older entry
     stays as the last GOOD answer, but ``_needs_full`` records that only a
     complete fetch may revalidate it. Otherwise a later REST 304 -- which proves
@@ -2241,9 +2230,6 @@ def _fetch_rich(
             # bypasses it, since the user asked for a live attempt.
             out[key] = _fallback_pulls(entry)
         elif needs_full and (force or not truncated):
-            # An earlier full fetch read only part of the review threads. Until a
-            # complete one lands, no cheap path may claim the retained entry is
-            # current: a 304 confirms the open-PR set, not the unresolved counts.
             full_pending[key] = entry
         elif needs_full:
             # A full query is known to truncate here, so it would be spent and

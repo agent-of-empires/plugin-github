@@ -1954,6 +1954,7 @@ def test_thread_pagination_stops_and_backs_off_on_rate_limit(tmp_path):
     assert comments["unresolved"] == 1
     assert [c["path"] for c in comments["items"]] == ["a.py"]
     assert refresh._backoff["github.com"]["graphql"]["until"] > time.monotonic()
+    assert snap["sessions"][0].get("freshness") is None
 
 
 def test_a_short_thread_tail_keeps_the_pull_but_not_a_current_stamp(tmp_path):
@@ -1990,6 +1991,34 @@ def test_a_short_thread_tail_keeps_the_pull_but_not_a_current_stamp(tmp_path):
     assert [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]] == [7]
     # A short tail undercounts unresolved comments, so no current stamp is claimed.
     assert snap["sessions"][0].get("freshness") is None
+
+
+def test_a_thread_read_stopped_at_the_cap_is_cached_as_current(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_repo(ws / "r")
+    sessions = [{"id": "s1", "project_path": str(ws)}]
+    now = [time.monotonic()]
+    monkeypatch.setattr(refresh.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(refresh, "MAX_REVIEW_THREADS", 1)
+    node = _gql_node(number=7)
+    node["reviewThreads"] = {
+        "totalCount": 2,
+        "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+        "nodes": [_thread("a.py", "first")],
+    }
+    gql = []
+    transport = _rich_transport([node], gql=gql)
+
+    first = refresh.build_snapshot(sessions, env=_Env(), transport=transport)["sessions"][0]
+    assert (first.get("freshness") or {}).get("stale") is False
+    assert first["repos"][0]["pulls"][0]["comments"].get("read") == 1
+
+    gql.clear()
+    now[0] += refresh.GRAPHQL_RETRY_COOLDOWN + 1
+    second = refresh.build_snapshot(sessions, env=_Env(), transport=transport)["sessions"][0]
+    assert not any(_is_full_query(request) for request in gql)
+    assert second["freshness"]["stale"] is False
 
 
 def test_an_errored_thread_page_still_reads_the_pages_after_it(tmp_path):
@@ -4866,9 +4895,9 @@ def test_a_thread_page_that_does_not_complete_marks_the_pull_stale():
     assert [pull["number"] for pull in entry["pulls"]] == [42]
 
 
-def test_a_thread_page_past_the_cap_marks_the_pull_stale():
-    """The cap bounds the requests, so stopping at it with pages still pending is
-    a truncated thread answer -- not the exhausted connection it used to claim."""
+def test_a_thread_page_past_the_cap_leaves_the_pull_current():
+    """The cap bounds the requests, so stopping at it is all that will be read,
+    not a failed read to retry."""
     node = {
         **_gql_node(number=42),
         "reviewThreads": {
@@ -4886,7 +4915,7 @@ def test_a_thread_page_past_the_cap_marks_the_pull_stale():
     )
 
     assert entry is not None
-    assert entry["stale"] is True  # capped mid-connection: short of the truth
+    assert entry["stale"] is False
     assert [pull["number"] for pull in entry["pulls"]] == [42]
 
 
@@ -4932,16 +4961,25 @@ def test_a_thread_page_without_a_page_info_marks_the_pull_stale():
     assert [pull["number"] for pull in entry["pulls"]] == [42]
 
 
-def test_a_thread_page_that_answers_with_errors_marks_the_pull_stale():
+@pytest.mark.parametrize(
+    ("cap", "page_info"),
+    [
+        (500, {"hasNextPage": False}),
+        (1, {"hasNextPage": True, "endCursor": "c2"}),
+    ],
+    ids=["exhausted", "capped"],
+)
+def test_a_thread_page_that_answers_with_errors_marks_the_pull_stale(monkeypatch, cap, page_info):
     """Usable nodes on an errored page are partial data: they stay on the pull, but
     they cannot be published as the whole thread answer."""
     node = {
         **_gql_node(number=42),
         "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}},
     }
+    monkeypatch.setattr(refresh, "MAX_REVIEW_THREADS", cap)
     client = _ThreadPageClient(
         node,
-        {"node": {"reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": [{"isResolved": False}]}}},
+        {"node": {"reviewThreads": {"pageInfo": page_info, "nodes": [{"isResolved": False}]}}},
         errors=[{"message": "threads failed"}],
     )
 

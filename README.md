@@ -388,12 +388,13 @@ session-less `github.refresh` cover every session and prune vanished ones:
    the freshness ceiling) does it spend the expensive
    GraphQL query for the rich state (PR state incl. MERGED, `reviewDecision`,
    mergeability (merge conflicts with the base), merge queue membership/state/
-   position, the head commit's check rollup + per-check runs, and every unresolved
-   review thread with its first comment). Branches of the same repo that need a fresh
-   fetch are aliased into one batched GraphQL query rather than one per branch, so
-   a workspace of many worktrees of one repo costs a single query (split into a
-   few once it exceeds the per-query alias cap). Without a token it is the basic
-   REST open-PR lookup only.
+   position, the head commit's check rollup + per-check runs, and each
+   unresolved thread among the first 500 review threads, with its first
+   comment). Branches of the same repo that need a fresh fetch are aliased into
+   one batched GraphQL query rather than one per branch, so a workspace of many
+   worktrees of one repo costs a single query (split into a few once it exceeds
+   the per-query alias cap). Without a token it is the basic REST open-PR lookup
+   only.
    Rich and digest queries fetch a single page per branch and filter it to the
    checkout's own head. When a single page cannot prove the branch's PR set
    (more than one hundred same-name PRs, e.g. a busy `main`), the owner-scoped
