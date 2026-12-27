@@ -127,7 +127,7 @@ def github_status(
                 (owner, repo) for remote_host, owner, repo in remote_owner_repos(path, hosts) if remote_host == host
             ]
             destination = (
-                gh_cache.destination(path, branch, login=account_for(host.name, owner, accounts), env=env)
+                gh_cache.destination(path, branch, accounts=accounts, origin=(owner, repo), env=env)
                 if host.kind == "dotcom"
                 else None
             )
@@ -178,7 +178,7 @@ def github_open(
                 (owner, repo) for remote_host, owner, repo in remote_owner_repos(path, hosts) if remote_host == host
             ]
             destination = (
-                gh_cache.destination(path, branch, login=account_for(host.name, owner, accounts), env=env)
+                gh_cache.destination(path, branch, accounts=accounts, origin=(owner, repo), env=env)
                 if host.kind == "dotcom"
                 else None
             )

@@ -644,6 +644,7 @@ def test_replay_cached_pushes_only_live_sessions_marked_stale(tmp_path, monkeypa
                 {"session_id": "gone", "repos": []},
             ],
             "version": 2,
+            "owner_accounts": [],
             "auth": {"github.com": {"present": True}},
         }
     )
@@ -659,12 +660,40 @@ def test_replay_cached_pushes_only_live_sessions_marked_stale(tmp_path, monkeypa
     monkeypatch.setattr(main.uistate, "snapshot_ui_state_params", fake_params)
     sent = []
     rt = main.Runtime(send=sent.append)
+    rt._owner_accounts = ()
     rt._replay_cached([{"id": "s1", "project_path": "/a"}])
     assert seen["ids"] == ["s1"]
     assert seen["stale"] == [True]
     pushes = [m for m in sent if m["method"] == "ui.state.set"]
     assert [p["params"]["session_id"] for p in pushes] == ["s1"]
     assert rt.pushed_session_ids == {"s1"}
+
+
+@pytest.mark.parametrize("mapping", [(), (("acme", "home"),), None])
+def test_snapshot_of_previous_mapping_is_not_replayed(tmp_path, monkeypatch, mapping):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    main.refresh.save_snapshot(
+        {
+            "version": 2,
+            "owner_accounts": [["acme", "work"]],
+            "sessions": [{"session_id": "s1", "repos": [{"repo": "acme/r", "pulls": [{"number": 7}]}]}],
+        }
+    )
+    sent = []
+    rt = main.Runtime(send=sent.append)
+    rt._owner_accounts = mapping
+    rt._replay_cached([{"id": "s1"}])
+    assert sent == []
+    assert rt._last_snapshot is None
+
+
+def test_legacy_snapshot_without_mapping_provenance_never_replays(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    main.refresh.save_snapshot({"version": 2, "sessions": [{"session_id": "s1", "repos": []}]})
+    rt = main.Runtime(send=lambda _m: None)
+    rt._owner_accounts = ()
+    rt._replay_cached([{"id": "s1"}])
+    assert rt._last_snapshot is None
 
 
 def test_replay_cached_without_cache_is_noop(tmp_path, monkeypatch):
@@ -684,7 +713,7 @@ def test_full_refresh_persists_snapshot(tmp_path, monkeypatch):
     rt = main.Runtime(send=lambda _m: None)
     rt.call_host = lambda _method, params, **_kw: {"value": None if params.get("key") == "owner_accounts" else True}
     rt.run_refresh(sessions=[{"id": "s1"}])
-    assert main.refresh.load_snapshot() == snap
+    assert main.refresh.load_snapshot() == {**snap, "owner_accounts": []}
 
 
 def test_scoped_refresh_does_not_persist(tmp_path, monkeypatch):
@@ -987,6 +1016,19 @@ def test_mapping_timeout_never_replays_private_repository_requests_with_default_
     assert seen == []
     assert sent[0]["result"]["error"]["kind"] == "owner_accounts_unavailable"
     assert sent[1]["error"]["data"]["kind"] == "owner_accounts_unavailable"
+
+
+def test_mapping_timeout_does_not_repeat_config_reads_on_fast_poll(monkeypatch):
+    calls = []
+    rt = main.Runtime(send=lambda _m: None)
+    sessions = [{"id": "s1", "project_path": "/repo"}]
+    rt.call_host = lambda _method, params, **_kw: calls.append(params["key"])
+    rt.run_refresh(sessions)
+    assert calls == ["owner_accounts"]
+    monkeypatch.setattr(rt, "list_sessions", lambda *_a, **_kw: sessions)
+    rt._next_poll = 0
+    rt._service_ticks()
+    assert calls == ["owner_accounts"]
 
 
 def test_mapping_can_recover_after_failed_startup_without_default_lookup(monkeypatch):

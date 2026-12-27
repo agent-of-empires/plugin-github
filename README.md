@@ -785,7 +785,9 @@ keeps its own token.
 If you edit the raw settings JSON in the TUI, give every row a unique `"id"`.
 The web settings UI fills it in. If the mapping cannot yet be read from the
 host, session and checkout lookups do not use the default token in its place;
-refresh and retry instead.
+refresh and retry instead. A running worker uses the latest acknowledged mapping.
+Startup snapshots replay only if their recorded mapping matches the current one;
+older snapshots without that metadata wait for a live refresh.
 
 When an account is not signed in, its owner's rows show an error that names the
 account and the login command. The plugin never falls back to the default token
@@ -794,11 +796,16 @@ last-known pulls for that same account and marks them stale with the token error
 In `github.status`, a failed account on an upstream is skipped like any other upstream failure. `github.open`
 falls back to the compare URL.
 
-The optional `gh pr view` upstream discovery uses the origin owner's mapped
-credential without changing the active CLI account. Its cache is scoped by
-account; the subsequent API lookup still uses the destination owner's mapping.
-When a session refresh uses the same token for both mapped and default scopes,
-it shares rate-limit observations while keeping cached pull records separate.
+With owner mappings configured, optional `gh pr view` discovery only uses an
+unambiguous explicitly configured GitHub base repository (`gh repo set-default`),
+constraining both the repository and branch and selecting the base owner's token
+without switching the active CLI account. Ambiguous parent/default inference is
+skipped; configured remotes still use their own mapped API credentials. The
+optional cache is scoped by target and account. When a session refresh uses the
+same token for both mapped and default scopes, it shares newly observed rate
+limits between those live clients, not historical gates of unverified provenance.
+Cached pull records remain separate. A mixed fresh/cached row retains the last
+successful session stamp when a distinct stale pull is still displayed.
 
 Limits: GitHub suggestions and their setup checks still use the default
 token; the owner mapping currently only routes session and checkout lookups.

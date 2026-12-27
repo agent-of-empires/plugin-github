@@ -2292,6 +2292,8 @@ def _session_freshness(
     fingerprint: tuple[Any, ...],
     results: list[dict[str, Any]],
     refreshed_at: str,
+    *,
+    displayed_stale: bool = False,
 ) -> dict[str, Any] | None:
     """Freshness metadata for one session, conservative on partial failure.
 
@@ -2300,13 +2302,15 @@ def _session_freshness(
     validates the cache, so it counts: otherwise the stamp would look frozen
     during normal background polling and only move on a manual refresh. A
     stale fallback (backoff, error) keeps the last successful stamp. Each per-key
-    result already carries its own ``_stale``/``error`` verdict (a backoff-served
-    cache is marked stale at the source in ``_fetch_rich``), so a plain
-    ``not stale`` gate is enough; the old ``not pulls`` heuristic wrongly flagged
-    a confirmed-current repo with zero open PRs as stale."""
+    result already carries its own ``_stale``/``error`` verdict. Mixed-origin
+    results can also contain individual stale pulls; use the surviving displayed
+    records after deduplication rather than mislabeling a fresh replacement.
+    A confirmed-current repo with zero open PRs is not stale."""
     if not isinstance(session_id, str) or not fingerprint:
         return None
-    stale = any(result.get("_stale") is True or result.get("error") is not None for result in results)
+    stale = displayed_stale or any(
+        result.get("_stale") is True or result.get("error") is not None for result in results
+    )
     with _cache_lock:
         cached = _session_refresh_cache.get(session_id)
         if not stale:
@@ -2408,38 +2412,43 @@ def _shared_budget_scopes(identities: list[_Identity]) -> list[list[str]]:
     return [scopes for _, scopes in groups if len(scopes) > 1]
 
 
-def _sync_shared_budgets(groups: list[list[str]]) -> None:
-    """Conservatively transfer active backoff and spend observations only.
-
-    Share copies of the observations between serial account fetches, not a
-    permanent shared mutable object: credentials can change at the next tick.
-    The rich, REST, stack and numbered data caches remain identity-scoped.
-    """
-    now = time.monotonic()
+def _budget_observation(scope: str) -> tuple[dict[str, Any], dict[str, Any], float]:
+    """Snapshot observations around one authenticated serial fetch."""
     with _cache_lock:
-        for scopes in groups:
-            active = [scope for scope in scopes if _active_backoff_locked(now, host=scope) is not None]
-            notified = any(_backoff[scope]["notified"] for scope in active)
+        gates = {kind: dict(_backoff[scope][kind]) for kind in _BACKOFF_KINDS}
+        return gates, dict(_graphql_budget[scope]), _stack_backoff[scope]
+
+
+def _sync_new_budget_observations(
+    groups: list[list[str]], scope: str, before: tuple[dict[str, Any], dict[str, Any], float]
+) -> None:
+    """Share only new observations from a currently authenticated client.
+
+    Historical scope observations are not credential-proven: the default token
+    or a mapped login's stored credential may have changed since that gate was
+    set. A prior gate still applies to its own scope, but merely discovering
+    that two current tokens match must not transfer that old gate to the other
+    scope. The caches themselves remain identity-scoped.
+    """
+    peers = next((group for group in groups if scope in group), [])
+    if not peers:
+        return
+    before_gates, before_budget, before_stack = before
+    with _cache_lock:
+        for peer in peers:
+            if peer == scope:
+                continue
             for kind in _BACKOFF_KINDS:
-                gate = max(
-                    (_backoff[scope][kind] for scope in scopes), key=lambda gate: (gate["until"], gate["reset_known"])
-                )
-                for scope in scopes:
-                    _backoff[scope][kind] = dict(gate)
-                    _backoff[scope]["notified"] = notified
-            observations = [
-                _graphql_budget[scope]
-                for scope in scopes
-                if _graphql_budget[scope]["remaining"] is not None
-                and (_graphql_budget[scope]["valid_until"] is None or now < _graphql_budget[scope]["valid_until"])
-            ]
-            if observations:
-                low = min(observations, key=lambda observation: observation["remaining"])
-                for scope in scopes:
-                    _graphql_budget[scope] = dict(low)
-            stack_until = max(_stack_backoff[scope] for scope in scopes)
-            for scope in scopes:
-                _stack_backoff[scope] = stack_until
+                gate = _backoff[scope][kind]
+                if gate != before_gates[kind] and gate["until"] > _backoff[peer][kind]["until"]:
+                    if _active_backoff_locked(time.monotonic(), host=peer) is None:
+                        _backoff[peer]["notified"] = False
+                    _backoff[peer][kind] = dict(gate)
+            observation = _graphql_budget[scope]
+            if observation != before_budget and observation["remaining"] is not None:
+                _graphql_budget[peer] = dict(observation)
+            if _stack_backoff[scope] != before_stack:
+                _stack_backoff[peer] = max(_stack_backoff[peer], _stack_backoff[scope])
 
 
 def _fetch_identity(identity: _Identity, *, force: bool, flags: _NormalizeFlags) -> dict[RepoKey, dict[str, Any]]:
@@ -2595,14 +2604,17 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
         with contextlib.ExitStack() as stack:
             identities = _open_identities(stack, groups, env, transport)
             shared = _shared_budget_scopes(identities)
-            _sync_shared_budgets(shared)
             for identity in identities:
+                scope = identity.group.scope
+                before = _budget_observation(scope)
                 fetched.update(_fetch_identity(identity, force=force, flags=flags))
-                _sync_shared_budgets(shared)
+                _sync_new_budget_observations(shared, scope, before)
             results_by_checkout = _checkout_results(by_checkout, fetched)
             for identity in identities:
+                scope = identity.group.scope
+                before = _budget_observation(scope)
                 _resolve_numbered(identity, results_by_checkout, linked_results, flags=flags, force=force)
-                _sync_shared_budgets(shared)
+                _sync_new_budget_observations(shared, scope, before)
         has_token = all(identity.authed_client is not None for identity in identities if identity.group.login is None)
         return host_name, has_token, results_by_checkout, linked_results
 
@@ -2890,16 +2902,26 @@ class _Resolved:
 
 
 def _gh_destination(  # noqa: PLR0913 - explicit checkout and identity policy
-    path: str, branch: str, *, host: str, force: bool, login: str | None = None, env: TokenEnvironment | None = None
+    path: str,
+    branch: str,
+    *,
+    host: str,
+    force: bool,
+    accounts: OwnerAccounts = (),
+    origin: tuple[str, str] | None = None,
+    env: TokenEnvironment | None = None,
 ) -> tuple[str, str] | None:
     """Share public destination discovery while respecting per-host backoff."""
     if host != "github.com":
         return None
-    now = time.monotonic()
-    scope = GitHubHost.dotcom().for_login(login).name
-    with _cache_lock:
-        blocked = any(now < _backoff[scope][kind]["until"] for kind in _BACKOFF_KINDS)
-    return gh_cache.destination(path, branch, force=force, blocked=blocked, login=login, env=env)
+
+    def blocked(login: str | None) -> bool:
+        now = time.monotonic()
+        scope = GitHubHost.dotcom().for_login(login).name
+        with _cache_lock:
+            return any(now < _backoff[scope][kind]["until"] for kind in _BACKOFF_KINDS)
+
+    return gh_cache.destination(path, branch, force=force, blocked=blocked, accounts=accounts, origin=origin, env=env)
 
 
 def _resolve_checkouts(
@@ -2940,7 +2962,8 @@ def _resolve_checkouts(
                 key[3],
                 host=key[0],
                 force=force,
-                login=account_for(key[0], key[1], settings.owner_accounts),
+                accounts=settings.owner_accounts,
+                origin=(key[1], key[2]),
                 env=env,
             )
             if destination is not None and destination not in remotes:
@@ -3089,7 +3112,10 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
         # this Session's only when it checks that key out, and a link's only when
         # it links it, so one Session never inherits another's failure.
         freshness_inputs = [(linked_fetched if role == "link" else fetched).get(key, {}) for role, key in fingerprint]
-        freshness = _session_freshness(session.get("id"), fingerprint, freshness_inputs, refreshed_at)
+        displayed_stale = any(row.served_stale(pull) for row in rows for pull in row.entry["pulls"])
+        freshness = _session_freshness(
+            session.get("id"), fingerprint, freshness_inputs, refreshed_at, displayed_stale=displayed_stale
+        )
         out_session = {
             "session_id": session.get("id"),
             "title": session.get("title") or "",

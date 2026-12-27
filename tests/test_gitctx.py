@@ -116,12 +116,19 @@ def test_mapped_gh_pr_discovery_overrides_environment_token_without_exposing_arg
         assert kwargs["env"]["GH_TOKEN"] == mapped
         assert "GITHUB_TOKEN" not in kwargs["env"]
         assert mapped not in args
+        assert args[-4:] == ["--repo", "github.com/acme/r", "--", "fork:feature"]
         return subprocess.CompletedProcess(args, 0, stdout='{"state":"OPEN","url":"https://github.com/acme/r/pull/42"}')
 
     monkeypatch.setattr(subprocess, "run", run)
-    assert gh_pr_repository(tmp_path, token=mapped) == ("acme", "r")
+    assert gh_pr_repository(tmp_path, token=mapped, repository=("acme", "r"), head=("fork", "feature")) == ("acme", "r")
     assert len(calls) == 1
     assert gitctx.os.environ["GH_TOKEN"] == default
+
+
+def test_mapped_gh_token_cannot_use_implicit_target(public_gh_checkout, monkeypatch, tmp_path):
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: pytest.fail("must not call gh implicitly"))
+    with pytest.raises(GhDiscoveryError):
+        gh_pr_repository(tmp_path, token="mapped-token")
 
 
 def test_gh_pr_repository_falls_back_when_gh_missing(public_gh_checkout, monkeypatch, tmp_path):

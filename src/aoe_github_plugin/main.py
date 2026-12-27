@@ -522,6 +522,12 @@ class Runtime:
             )
         return current_ids
 
+    def _mapping_provenance(self) -> list[list[str]] | None:
+        """Normalized, non-secret routing metadata for persisted snapshot replay."""
+        if self._owner_accounts is None:
+            return None
+        return sorted([[owner.casefold(), login] for owner, login in self._owner_accounts])
+
     def _replay_cached(self, sessions: list[dict[str, Any]]) -> None:
         """Paint last-known data from the persisted snapshot before the cold
         network refresh runs, so a restart is not blank for the whole fan-out.
@@ -532,7 +538,10 @@ class Runtime:
         fail-soft: a bad cache never blocks the real refresh."""
         with contextlib.suppress(Exception):
             snapshot = refresh.load_snapshot()
-            if snapshot is None:
+            provenance = self._mapping_provenance()
+            if snapshot is None or provenance is None or snapshot.get("owner_accounts") != provenance:
+                # Older caches have no routing provenance. A cold refresh is
+                # safer than repainting previous-account private data.
                 return
             live_ids = {s["id"] for s in sessions if isinstance(s, dict) and isinstance(s.get("id"), str)}
             cached = [s for s in snapshot["sessions"] if isinstance(s, dict) and s.get("session_id") in live_ids]
@@ -543,6 +552,18 @@ class Runtime:
             if not cached:
                 return
             self.pushed_session_ids |= self._push_snapshot({**snapshot, "sessions": cached})
+
+    def _ensure_owner_mapping(
+        self, sessions: list[dict[str, Any]], *, only_session: str | None
+    ) -> OwnerAccounts | None:
+        self._owner_accounts = self.resolve_owner_accounts()
+        if self._owner_accounts is not None:
+            return self._owner_accounts
+        # Observe topology even though routing is unavailable. The regular
+        # network/manual refresh retries the mapping, not every fast poll.
+        if only_session is None:
+            self._seen_topology = self._session_topology(sessions)
+        return None
 
     def run_refresh(
         self,
@@ -574,14 +595,14 @@ class Runtime:
         if only_session is not None:
             sessions = [s for s in sessions if s.get("id") == only_session]
         with contextlib.suppress(Exception):
+            accounts = self._ensure_owner_mapping(sessions, only_session=only_session)
+            if accounts is None:
+                return
             self._ignore_submodules = self.resolve_ignore_submodules()
             self._required_checks_only = self.resolve_required_checks_only()
             self._ignored_commenters = self.resolve_ignored_commenters()
             self._approved_overrides_stale_block = self.resolve_approved_overrides_stale_block()
             self._ignore_bot_approval_recommendations = self.resolve_ignore_bot_approval_recommendations()
-            self._owner_accounts = self.resolve_owner_accounts()
-            if self._owner_accounts is None:
-                return  # the mapping has never loaded; do not make a default-token GitHub request
             snapshot = refresh.build_snapshot(
                 sessions,
                 env=self.env,
@@ -593,7 +614,7 @@ class Runtime:
                     ignored_commenters=self._ignored_commenters,
                     approved_overrides_stale_block=self._approved_overrides_stale_block,
                     ignore_bot_approval_recommendations=self._ignore_bot_approval_recommendations,
-                    owner_accounts=self._owner_accounts,
+                    owner_accounts=accounts,
                 ),
             )
             current_ids = self._push_snapshot(snapshot)
@@ -614,7 +635,7 @@ class Runtime:
                 self.pushed_session_ids = current_ids
                 # Persist the full snapshot so the next worker start can repaint
                 # this data instantly instead of blocking on a cold refresh.
-                refresh.save_snapshot(snapshot)
+                refresh.save_snapshot({**snapshot, "owner_accounts": self._mapping_provenance()})
             else:
                 # Scoped refresh: only the target was fetched, so an absence
                 # means "not refreshed", not "vanished". Add what was pushed
@@ -930,7 +951,7 @@ class Runtime:
                 topology = self._session_topology(sessions)
                 if topology != self._seen_topology:
                     self._refresh_and_reset(sessions)
-            self._next_poll = now + SESSION_POLL_SECS
+            self._next_poll = time.monotonic() + SESSION_POLL_SECS
         if self._next_network is not None and now >= self._next_network:
             self.run_refresh()
             self._rearm_network()
