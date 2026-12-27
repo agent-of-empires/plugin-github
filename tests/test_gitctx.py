@@ -103,6 +103,27 @@ def test_gh_pr_repository_rejects_bad_response(public_gh_checkout, monkeypatch, 
         gh_pr_repository(tmp_path)
 
 
+def test_mapped_gh_pr_discovery_overrides_environment_token_without_exposing_argv(
+    public_gh_checkout, monkeypatch, tmp_path
+):
+    default, mapped = "default-token", "mapped-token"
+    monkeypatch.setenv("GH_TOKEN", default)
+    monkeypatch.setenv("GITHUB_TOKEN", "other-default-token")
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        assert kwargs["env"]["GH_TOKEN"] == mapped
+        assert "GITHUB_TOKEN" not in kwargs["env"]
+        assert mapped not in args
+        return subprocess.CompletedProcess(args, 0, stdout='{"state":"OPEN","url":"https://github.com/acme/r/pull/42"}')
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert gh_pr_repository(tmp_path, token=mapped) == ("acme", "r")
+    assert len(calls) == 1
+    assert gitctx.os.environ["GH_TOKEN"] == default
+
+
 def test_gh_pr_repository_falls_back_when_gh_missing(public_gh_checkout, monkeypatch, tmp_path):
     def run(*_args, **_kwargs):
         raise FileNotFoundError

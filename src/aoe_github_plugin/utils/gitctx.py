@@ -98,13 +98,20 @@ def _public_gh_environment(path: str) -> dict[str, str]:
     return env
 
 
-def gh_pr_repository(path: str) -> tuple[str, str] | None:
+def gh_pr_repository(path: str, *, token: str | None = None) -> tuple[str, str] | None:
     """Return the open PR destination, or None for a confirmed closed PR."""
     try:
+        env = _public_gh_environment(path)
+        if token is not None:
+            # The mapped credential is scoped to the verified github.com
+            # checkout; never switch the user's active gh account or put a
+            # token in argv, and don't inherit a competing environment token.
+            env.pop("GITHUB_TOKEN", None)
+            env["GH_TOKEN"] = token
         proc = subprocess.run(
             ["gh", "pr", "view", "--json", "url,state"],
             cwd=path,
-            env=_public_gh_environment(path),
+            env=env,
             capture_output=True,
             text=True,
             timeout=5,

@@ -92,6 +92,19 @@ class GitHubClient:
             transport=transport,
         )
 
+    def shares_credentials_with(self, other: GitHubClient) -> bool:
+        """Whether two live clients use the same token at the same API origin.
+
+        Used only to share rate-limit observations, never to merge data caches.
+        No token, token hash or credential identity leaves this comparison.
+        """
+        return (
+            self.authenticated
+            and other.authenticated
+            and self.host.rest_base == other.host.rest_base
+            and self._client.headers["Authorization"] == other._client.headers["Authorization"]
+        )
+
     def __enter__(self) -> GitHubClient:
         return self
 

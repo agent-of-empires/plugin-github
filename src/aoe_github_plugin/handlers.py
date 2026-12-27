@@ -20,6 +20,7 @@ from aoe_github_plugin import lookup
 from aoe_github_plugin.auth import OwnerAccounts
 from aoe_github_plugin.auth import TokenEnvironment
 from aoe_github_plugin.auth import SystemEnvironment
+from aoe_github_plugin.auth import RefreshTokenEnvironment
 from aoe_github_plugin.auth import account_for
 from aoe_github_plugin.auth import resolve_token
 from aoe_github_plugin.auth import resolve_account_token
@@ -102,7 +103,8 @@ def github_status(
         "error": None,
     }
     try:
-        hosts = trusted if trusted is not None else discover_trusted_hosts(env or SystemEnvironment())
+        env = RefreshTokenEnvironment(env)
+        hosts = trusted if trusted is not None else discover_trusted_hosts(env)
         owner_repo = remote_owner_repo(path, hosts)
         if owner_repo is None:
             result["summary"] = "GitHub: not a GitHub remote"
@@ -124,7 +126,11 @@ def github_status(
             remotes = [
                 (owner, repo) for remote_host, owner, repo in remote_owner_repos(path, hosts) if remote_host == host
             ]
-            destination = gh_cache.destination(path, branch) if host.kind == "dotcom" else None
+            destination = (
+                gh_cache.destination(path, branch, login=account_for(host.name, owner, accounts), env=env)
+                if host.kind == "dotcom"
+                else None
+            )
             if destination is not None:
                 remotes.append(destination)
             repos = lookup.repositories((owner, repo), remotes)
@@ -156,7 +162,8 @@ def github_open(
     an existing PR is best-effort: any API failure falls back to the compare
     URL so opening still works offline / unauthenticated.
     """
-    hosts = trusted if trusted is not None else discover_trusted_hosts(env or SystemEnvironment())
+    env = RefreshTokenEnvironment(env)
+    hosts = trusted if trusted is not None else discover_trusted_hosts(env)
     owner_repo = remote_owner_repo(path, hosts)
     if owner_repo is None:
         raise GitHubError("not a GitHub remote; cannot open in GitHub")
@@ -170,7 +177,11 @@ def github_open(
             remotes = [
                 (owner, repo) for remote_host, owner, repo in remote_owner_repos(path, hosts) if remote_host == host
             ]
-            destination = gh_cache.destination(path, branch) if host.kind == "dotcom" else None
+            destination = (
+                gh_cache.destination(path, branch, login=account_for(host.name, owner, accounts), env=env)
+                if host.kind == "dotcom"
+                else None
+            )
             if destination is not None:
                 remotes.append(destination)
             repos = lookup.repositories((owner, repo), remotes)

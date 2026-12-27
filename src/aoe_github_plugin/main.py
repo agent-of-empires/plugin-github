@@ -52,6 +52,7 @@ from aoe_github_plugin.auth import TokenEnvironment
 from aoe_github_plugin.auth import SystemEnvironment
 from aoe_github_plugin.hosts import GitHubHost
 from aoe_github_plugin.hosts import discover_trusted_hosts
+from aoe_github_plugin.errors import OwnerAccountsUnavailableError
 from aoe_github_plugin.utils.rpc import error_response
 from aoe_github_plugin.utils.rpc import result_response
 
@@ -140,7 +141,6 @@ DEFAULT_REFRESH_SECS = 120
 # A wedged host must never freeze the worker: outbound host RPCs time out and
 # the caller falls back (default interval, empty session list).
 HOST_RPC_TIMEOUT = 10.0
-OWNER_ACCOUNTS_STARTUP_TIMEOUT = 0.5
 # Fast tick: a cheap local `sessions.list` to notice a created/removed session
 # within a couple seconds, decoupled from the (network) GitHub refresh. A short
 # timeout so a wedged host stalls one tick, not the loop.
@@ -291,7 +291,7 @@ class Runtime:
         self._approved_overrides_stale_block = False
         self._ignore_bot_approval_recommendations = False
         self._ignored_commenters = graphql.parse_ignored_commenters(DEFAULT_IGNORED_COMMENTERS)
-        self._owner_accounts: OwnerAccounts = ()
+        self._owner_accounts: OwnerAccounts | None = None
         self._held_requests: list[dict[str, Any]] | None = None
         self._next_network: float | None = None
         # Own deadline: session refreshes re-arm the network tick and must not postpone discovery.
@@ -358,14 +358,11 @@ class Runtime:
         if self._held_requests is not None:
             self._held_requests.append(msg)
             return
-        try:
-            result = dispatch(method, params, trusted=self.trusted_hosts, env=self.env, accounts=self._owner_accounts)
-        except Exception as exc:  # noqa: BLE001 - any failure becomes a JSON-RPC error
-            if isinstance(msg_id, int):
-                self.send(error_response(msg_id, exc))
+        # No routing decision is valid until the host actually returned the
+        # owner mapping. Fail closed even if the startup read times out, rather
+        # than looking up a mapped private repository with the default token.
+        if not self._dispatch_inbound(method, params, msg_id):
             return
-        if isinstance(msg_id, int):
-            self.send(result_response(msg_id, result))
         if method == "github.refresh":
             # A clicked pane is one session; refresh just that one. A string id
             # scopes it; anything else (absent/null/non-string) falls back to a
@@ -376,6 +373,47 @@ class Runtime:
             self.refresh_due = True
         elif method == SELECT_PR_METHOD:
             self._select_pr(params)
+
+    def _dispatch_inbound(self, method: str, params: dict[str, Any], msg_id: Any) -> bool:
+        """Answer one request; report whether loop-side actions may proceed."""
+        if self._block_unmapped_request(method, msg_id):
+            return False
+        try:
+            result = dispatch(
+                method, params, trusted=self.trusted_hosts, env=self.env, accounts=self._owner_accounts or ()
+            )
+        except Exception as exc:  # noqa: BLE001 - any failure becomes a JSON-RPC error
+            if isinstance(msg_id, int):
+                self.send(error_response(msg_id, exc))
+            return False
+        if isinstance(msg_id, int):
+            self.send(result_response(msg_id, result))
+        return True
+
+    def _block_unmapped_request(self, method: str, msg_id: Any) -> bool:
+        """Keep status fail-soft; open must not invent a compare URL on unknown routing."""
+        if self._owner_accounts is not None or method not in {"github.status", "github.open"}:
+            return False
+        if not isinstance(msg_id, int):
+            return True
+        exc = OwnerAccountsUnavailableError()
+        if method == "github.status":
+            self.send(
+                result_response(
+                    msg_id,
+                    {
+                        "summary": str(exc),
+                        "repo": None,
+                        "host": None,
+                        "branch": None,
+                        "pulls": [],
+                        "error": {"kind": exc.kind, "hint": str(exc)},
+                    },
+                )
+            )
+        else:
+            self.send(error_response(msg_id, exc))
+        return True
 
     def _select_pr(self, params: dict[str, Any]) -> None:
         """Point one session's pane at a different PR and repaint from cache.
@@ -542,6 +580,8 @@ class Runtime:
             self._approved_overrides_stale_block = self.resolve_approved_overrides_stale_block()
             self._ignore_bot_approval_recommendations = self.resolve_ignore_bot_approval_recommendations()
             self._owner_accounts = self.resolve_owner_accounts()
+            if self._owner_accounts is None:
+                return  # the mapping has never loaded; do not make a default-token GitHub request
             snapshot = refresh.build_snapshot(
                 sessions,
                 env=self.env,
@@ -682,21 +722,26 @@ class Runtime:
     def load_owner_accounts(self) -> None:
         self._held_requests = []
         try:
-            self._owner_accounts = self.resolve_owner_accounts(OWNER_ACCOUNTS_STARTUP_TIMEOUT)
+            # Config reads can exceed half a second on a busy host. Use the
+            # ordinary bounded RPC timeout, holding requests until the mapping
+            # actually arrives or the read definitively fails.
+            self._owner_accounts = self.resolve_owner_accounts()
         finally:
             held, self._held_requests = self._held_requests, None
         for msg in held:
             self.handle_inbound(msg)
 
-    def resolve_owner_accounts(self, timeout: float = HOST_RPC_TIMEOUT) -> OwnerAccounts:
+    def resolve_owner_accounts(self, timeout: float = HOST_RPC_TIMEOUT) -> OwnerAccounts | None:
         if self.stopped:
             return self._owner_accounts
         result = self.call_host(CONFIG_GET, {"key": OWNER_ACCOUNTS_SETTING_KEY}, timeout=timeout)
-        if not isinstance(result, dict):
+        if not isinstance(result, dict) or "value" not in result:
             return self._owner_accounts
-        rows = result.get("value")
-        if not isinstance(rows, list):
+        rows = result["value"]
+        if rows is None:
             return ()
+        if not isinstance(rows, list):
+            return self._owner_accounts
         pairs: list[tuple[str, str]] = []
         seen: set[str] = set()
         for row in rows:
@@ -915,7 +960,8 @@ class Runtime:
         # feeds both so startup makes a single sessions.list call.
         sessions = self.list_sessions()
         if sessions is not None:
-            self._replay_cached(sessions)
+            if self._owner_accounts is not None:
+                self._replay_cached(sessions)
             self.run_refresh(sessions)
         else:
             self.run_refresh()
