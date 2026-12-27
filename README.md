@@ -137,8 +137,11 @@ and its draft prompt carries every member's URL and requirement in that order,
 shortening the URL list rather than the draft-only boundary if the group is too
 large to name in full. A group costs one slot of `suggestion_limit`. Unread mentions are read before
 the limit is applied (their lineage and stack data come from that read, and a
-closed one holds no slot), and the later revalidation reuses that read. Every
-member is revalidated before the card is assembled, so a member that merged or
+closed one holds no slot), and the later revalidation reuses that read. Only the
+initial timeline page participates in the cut; the worker reads continuation
+pages once per node ID for retained, open candidates. Later timeline links can
+join or separate retained candidates, but do not recover an item already cut.
+Every member is revalidated before the card is assembled, so a member that merged or
 closed meanwhile drops out alone and the rest still publish. Only items that
 matched an enabled criterion are grouped, so a missing intermediate PR splits a
 branch-lineage stack (a native stack keeps it together). Draft PRs are not suggested, so they never join a card.
