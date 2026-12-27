@@ -27,21 +27,25 @@ from __future__ import annotations
 
 import os
 import sys
+import copy
 import json
 import math
 import time
 import queue
 import random
 import logging
+import secrets
 import itertools
 import threading
 import contextlib
 from typing import Any
 from datetime import datetime
 from datetime import timedelta
+from dataclasses import dataclass
 from collections.abc import Callable
 
 from aoe_github_plugin import checks
+from aoe_github_plugin import fix_ci
 from aoe_github_plugin import graphql
 from aoe_github_plugin import refresh
 from aoe_github_plugin import uistate
@@ -141,6 +145,10 @@ DEFAULT_REFRESH_SECS = 120
 # A wedged host must never freeze the worker: outbound host RPCs time out and
 # the caller falls back (default interval, empty session list).
 HOST_RPC_TIMEOUT = 10.0
+# The host's sessions.message.send deadline includes a 10s structured worker
+# wait and 15s terminal revival/readiness. Allow transport slack above 25s;
+# this mutation must not time out at the ordinary read RPC deadline.
+MESSAGE_RPC_TIMEOUT = 30.0
 # Fast tick: a cheap local `sessions.list` to notice a created/removed session
 # within a couple seconds, decoupled from the (network) GitHub refresh. A short
 # timeout so a wedged host stalls one tick, not the loop.
@@ -196,7 +204,7 @@ def dispatch(
         return handlers.github_open(_checkout_path(params), trusted=trusted, env=env, accounts=accounts)
     if method == "github.refresh":
         return {"accepted": True}
-    if method == SELECT_PR_METHOD:
+    if method in (SELECT_PR_METHOD, fix_ci.METHOD):
         return {"accepted": True}
     raise LookupError(method)
 
@@ -239,6 +247,18 @@ def _network_jitter(interval: int) -> float:
     if interval <= 0:
         return 0.0
     return random.uniform(0.0, min(NETWORK_JITTER_MAX, interval * NETWORK_JITTER_FRAC))  # noqa: S311 - not crypto
+
+
+@dataclass(frozen=True)
+class _HostRpcError:
+    kind: str | None
+
+
+@dataclass
+class _DisplayedFixCi:
+    url: str
+    nonce: str | None
+    payload: dict[str, Any]
 
 
 class Runtime:
@@ -299,6 +319,12 @@ class Runtime:
         self._next_poll: float | None = None
         self._suggestions_refresh_due = False
         self._checks_due = False
+        # Explicit pane actions are deferred to the main loop, not run while a
+        # blocking call_host() is waiting for its own reply. Never retry a send
+        # without an explicit new click; an ambiguous timeout may have delivered.
+        self._fix_ci_pending: dict[tuple[str, str], None] = {}
+        self._fix_ci_tokens: dict[str, _DisplayedFixCi] = {}
+        self._active_fix_ci: tuple[str, str] | None = None
 
     def _read_stdin(self) -> None:
         """Reader thread: drain stdin into the queue, then post ``_EOF``."""
@@ -313,11 +339,14 @@ class Runtime:
             self.inbox.put(msg)
         self.inbox.put(_EOF)
 
-    def call_host(self, method: str, params: dict[str, Any], timeout: float = HOST_RPC_TIMEOUT) -> Any:
+    def call_host(
+        self, method: str, params: dict[str, Any], timeout: float = HOST_RPC_TIMEOUT, *, return_error: bool = False
+    ) -> Any:
         """Blocking worker->host RPC: send the request, then drain the queue
         until its reply arrives, servicing any inbound host requests meanwhile.
-        Returns the result, ``None`` on an error reply, on EOF (the stream
-        closed -- the runtime is then stopping), or on ``timeout`` (a wedged
+        Returns the result, ``None`` on an error reply (unless the caller opts in
+        to a typed error), on EOF (the stream closed -- the runtime is then
+        stopping), or on ``timeout`` (a wedged
         host must never freeze the worker; the caller falls back)."""
         req_id = next(_outbound_ids)
         self.send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
@@ -335,6 +364,13 @@ class Runtime:
                 self.inbox.put(_EOF)  # re-arm so the main loop also sees EOF
                 return None
             if item.get("id") == req_id and "method" not in item:
+                if return_error and "error" in item:
+                    error = item["error"]
+                    data = error.get("data") if isinstance(error, dict) else None
+                    # Some error replies accompany a kept message. Never claim
+                    # refusal when the host reports a queued id or ambiguous data.
+                    kind = data.get("kind") if isinstance(data, dict) and "queued_id" not in data else None
+                    return _HostRpcError(kind if isinstance(kind, str) and "result" not in item else None)
                 return item.get("result")
             self.handle_inbound(item)
 
@@ -373,6 +409,88 @@ class Runtime:
             self.refresh_due = True
         elif method == SELECT_PR_METHOD:
             self._select_pr(params)
+        elif method == fix_ci.METHOD:
+            self._queue_fix_ci(params)
+
+    def _queue_fix_ci(self, params: Any) -> None:
+        if not isinstance(params, dict):
+            return
+        sid, url, nonce = params.get("session_id"), params.get("pr"), params.get("nonce")
+        if not isinstance(sid, str) or not sid or not isinstance(url, str) or not url or len(url) > 512:
+            return
+        request = (sid, url)
+        displayed = self._fix_ci_tokens.get(sid)
+        if not isinstance(nonce, str) or displayed is None or (displayed.url, displayed.nonce) != (url, nonce):
+            return
+        # A nonce binds the action to the latest displayed pane and is spent on
+        # the first click. It is not proof of human intent, but stops forged
+        # cross-session targets and replays of a previously rendered action.
+        displayed.nonce = None
+        if request == self._active_fix_ci or request in self._fix_ci_pending:
+            return
+        if len(self._fix_ci_pending) >= 32:
+            self._notify_fix_ci(sid, "Fix CI queue is full. Nothing sent; retry after other requests finish.")
+            self._rearm_fix_ci(sid, url)
+            return
+        self._fix_ci_pending[request] = None
+
+    def _notify_fix_ci(self, sid: str, message: str, *, ok: bool = False) -> None:
+        self.send(
+            {
+                "jsonrpc": "2.0",
+                "id": next(_outbound_ids),
+                "method": UI_NOTIFY,
+                "params": {
+                    "session_id": sid,
+                    "title": "GitHub: Fix CI",
+                    "tone": "success" if ok else "warn",
+                    "body": message,
+                },
+            }
+        )
+
+    def _run_fix_ci(self) -> None:
+        if not self._fix_ci_pending:
+            return
+        request = next(iter(self._fix_ci_pending))
+        del self._fix_ci_pending[request]
+        sid, url = request
+        self._active_fix_ci = request
+        retry = True
+        attempted_delivery = False
+        try:
+            snapshot = self.run_refresh(force=True, only_session=sid)
+            target = fix_ci.from_snapshot(snapshot, sid, url, self.trusted_hosts)
+            retry = snapshot is None or target is not None
+            if target is None:
+                self._notify_fix_ci(sid, "No verified failing checks for this checkout PR. Nothing sent.")
+                return
+            if self.stopped:
+                return
+            attempted_delivery = True
+            result = self.call_host(
+                fix_ci.MESSAGE_METHOD,
+                {"session_id": sid, "message": target.prompt()},
+                timeout=MESSAGE_RPC_TIMEOUT,
+                return_error=True,
+            )
+            if isinstance(result, dict) and result.get("disposition") in ("sent", "steered", "queued"):
+                self._notify_fix_ci(sid, f"Draft fix request {result['disposition']} to the session.", ok=True)
+            elif isinstance(result, _HostRpcError) and result.kind in fix_ci.DEFINITE_REFUSALS:
+                self._notify_fix_ci(sid, f"Host refused delivery ({result.kind}). Nothing sent.")
+            else:
+                self._notify_fix_ci(sid, "Could not confirm delivery. Check the session before retrying.")
+        except Exception:  # noqa: BLE001 - malformed host or snapshot must not stop the worker
+            message = (
+                "Could not confirm delivery. Check the session before retrying."
+                if attempted_delivery
+                else "Could not verify the checkout PR. Nothing sent."
+            )
+            self._notify_fix_ci(sid, message)
+        finally:
+            self._active_fix_ci = None
+            if retry and not self.stopped:
+                self._rearm_fix_ci(sid, url)
 
     def _dispatch_inbound(self, method: str, params: dict[str, Any], msg_id: Any) -> bool:
         """Answer one request; report whether loop-side actions may proceed."""
@@ -489,6 +607,39 @@ class Runtime:
             return [s for s in sessions if not s.get("archived")]
         return [s for s in sessions if not s.get("archived") and not s.get("snoozed")]
 
+    def _bind_fix_ci_action(self, sid: str, payload: dict[str, Any]) -> None:
+        self._fix_ci_tokens.pop(sid, None)
+        for block in payload.get("blocks") or []:
+            if block.get("method") == fix_ci.METHOD:
+                nonce = secrets.token_urlsafe(24)
+                block["params"]["nonce"] = nonce
+                self._fix_ci_tokens[sid] = _DisplayedFixCi(block["params"]["pr"], nonce, payload)
+                return
+
+    def _rearm_fix_ci(self, sid: str, url: str) -> None:
+        """Replace only the still-displayed spent action; never replay a request."""
+        displayed = self._fix_ci_tokens.get(sid)
+        if displayed is None or displayed.url != url or displayed.nonce is not None:
+            return
+        # A failed refresh may not have repainted the pane (including with
+        # polling disabled). Give the user a new single-use token to retry.
+        with contextlib.suppress(Exception):
+            payload = copy.deepcopy(displayed.payload)
+            self._bind_fix_ci_action(sid, payload)
+            self.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": next(_outbound_ids),
+                    "method": UI_STATE_SET,
+                    "params": {
+                        "slot": uistate.PANE_SLOT[0],
+                        "id": uistate.PANE_SLOT[1],
+                        "session_id": sid,
+                        "payload": payload,
+                    },
+                }
+            )
+
     def _push_snapshot(self, snapshot: dict[str, Any]) -> set[str]:
         """Emit ``ui.state.set`` for every session in the snapshot and return the
         set of session ids pushed. Shared by the live refresh and the startup
@@ -507,6 +658,8 @@ class Runtime:
             sid = params.get("session_id")
             if isinstance(sid, str):
                 current_ids.add(sid)
+                if params.get("slot") == uistate.PANE_SLOT[0]:
+                    self._bind_fix_ci_action(sid, params["payload"])
             # An empty payload (only the row-column emits one, when a session
             # has no open PR and no error) means "nothing to show": clear any
             # stale cell via remove rather than a set the host rejects for a
@@ -571,7 +724,7 @@ class Runtime:
         *,
         force: bool = False,
         only_session: str | None = None,
-    ) -> None:
+    ) -> dict[str, Any] | None:
         """Build the aggregate snapshot from the session list and reconcile UI
         state: push each current session's row-badge + pane, then remove the
         slots of any session that has since vanished. Fail-soft: a host error, a
@@ -585,19 +738,20 @@ class Runtime:
         ``Refresh``): the fan-out covers just that session, and the push is
         additive (no prune), so refreshing one pane never removes another
         session's slots. Vanished-session cleanup stays the job of the full
-        background refresh. A target no longer in the session list is a no-op."""
+        background refresh. Returns the new snapshot, or None if the refresh
+        failed; callers performing an action must not reuse a prior snapshot."""
         if force:
             self.trusted_hosts = discover_trusted_hosts(self.env, self.trusted_hosts)
         if sessions is None:
             sessions = self.list_sessions()
         if sessions is None:
-            return
+            return None
         if only_session is not None:
             sessions = [s for s in sessions if s.get("id") == only_session]
         with contextlib.suppress(Exception):
             accounts = self._ensure_owner_mapping(sessions, only_session=only_session)
             if accounts is None:
-                return
+                return None
             self._ignore_submodules = self.resolve_ignore_submodules()
             self._required_checks_only = self.resolve_required_checks_only()
             self._ignored_commenters = self.resolve_ignored_commenters()
@@ -622,6 +776,7 @@ class Runtime:
                 # Full refresh: the snapshot is the whole truth, so a session
                 # that dropped out has vanished and its slots are pruned.
                 for sid in self.pushed_session_ids - current_ids:
+                    self._fix_ci_tokens.pop(sid, None)
                     for slot, slot_id in (uistate.ROW_BADGE_SLOT, uistate.ROW_COLUMN_SLOT, uistate.PANE_SLOT):
                         self.send(
                             {
@@ -654,6 +809,8 @@ class Runtime:
                         "params": _rate_limit_notify_params(notice),
                     }
                 )
+            return snapshot
+        return None
 
     @staticmethod
     def _session_topology(sessions: list[dict[str, Any]]) -> dict[str, tuple[Any, ...]]:
@@ -927,6 +1084,7 @@ class Runtime:
     def _service_ticks(self) -> None:
         """Run whichever refresh is due: an inbound github.refresh, a fast local
         tick that noticed a session change, or the slower network tick."""
+        self._run_fix_ci()
         # Take the flag before the checks run: a notification that arrives while they do stays pending.
         suggestions_due = self._suggestions_refresh_due
         self._suggestions_refresh_due = False
@@ -961,7 +1119,7 @@ class Runtime:
     def _wait_timeout(self) -> float | None:
         """How long the loop may block on the inbox. A flag raised while an RPC was waiting
         has no queued message to wake it, so pending work means no wait at all."""
-        if self._suggestions_refresh_due or self._checks_due:
+        if self._fix_ci_pending or self._suggestions_refresh_due or self._checks_due:
             return 0.0
         wakes = [t for t in (self._next_network, self._next_suggestions, self._next_poll) if t is not None]
         return max(0.0, min(wakes) - time.monotonic()) if wakes else None

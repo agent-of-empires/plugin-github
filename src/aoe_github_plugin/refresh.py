@@ -2841,6 +2841,16 @@ def _dedupe_session_pulls(rows: list[_RepoRow]) -> None:
         row.entry["pulls"] = kept
 
 
+def _record_fresh_pull_urls(rows: list[_RepoRow]) -> None:
+    """Expose the provenance of the final displayed records to guarded actions."""
+    for row in rows:
+        row.entry["fresh_pull_urls"] = [
+            pull["url"]
+            for pull in row.entry["pulls"]
+            if isinstance(pull.get("url"), str) and not row.served_stale(pull)
+        ]
+
+
 def _stale_record_ids(entry: dict[str, Any], *, stale: bool, cached_urls: Any) -> set[int]:
     """Which of a row's records are cached answers.
 
@@ -3112,6 +3122,7 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
         # kept once, by the row that answered most recently, whichever path put
         # the copies there.
         _dedupe_session_pulls(rows)
+        _record_fresh_pull_urls(rows)
         fingerprint = _session_fingerprint(session_keys)
         # Each role reads its own result map: a checkout's verdict under a key is
         # this Session's only when it checks that key out, and a link's only when

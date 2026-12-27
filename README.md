@@ -4,14 +4,15 @@ GitHub integration for [Agent of Empires](https://github.com/agent-of-empires/ag
 Surface pull request state alongside your agent sessions, and (later) drive the
 common git/GitHub operations from #658 without dropping into a terminal.
 
-> Status: **read operations**. This release ports the GitHub client + token-auth
+> Status: **read operations + explicit Fix CI request**. This release ports the GitHub client + token-auth
 > layer from AoE core (PR #1681 / issue #1667) into a Tier 1 plugin worker, with
 > structured `github.status` (open PRs for the branch, each with its URL) and
 > `github.open` (open-in-GitHub). The per-session pane shows rich PR state
 > (state incl. merged, review state, merge conflicts, merge queue position and
 > state, CI checks, and unresolved comments) when a token is present, degrading
-> to open PRs only without one. The write operations (create/merge PR, push, pull,
-> fix-CI) land in follow-ups.
+> to open PRs only without one. The explicit Fix CI pane action requests an
+> agent pass in the current session; GitHub writes (create/merge PR, push, pull)
+> remain follow-ups.
 
 ## Layout
 
@@ -23,6 +24,7 @@ src/aoe_github_plugin/
   client.py          GitHubClient + header-driven error classification
   errors.py          error taxonomy, each variant with an actionable hint
   handlers.py        the plugin's features (github.status)
+  fix_ci.py          checkout-bound, draft-only agent requests
   utils/             gitctx (remote/branch introspection), rpc (response builders)
 tests/               pytest suite (no network, no real gh)
 ```
@@ -36,8 +38,10 @@ aoe plugin install agent-of-empires/plugin-github
 ```
 
 Installing prompts for the plugin's declared capabilities (`net`,
-`runtime.worker`, `session.read`, `notifications`, `browser_open`) before
-anything is written.
+`runtime.worker`, `session.read`, `notifications`, `browser_open`, `session.message`) before
+anything is written. The `session.message` grant is used only for the explicit
+**Fix CI in session** action in the GitHub pane. It does not create sessions,
+request unattended permissions, or grant GitHub writes.
 
 ## What it contributes
 
@@ -53,6 +57,27 @@ anything is written.
 The CLI nests those commands under the manifest's `github` group (SDK API 27):
 `aoe github status`, `aoe github refresh`, `aoe github open`, and
 `aoe github open_pr`.
+
+### Fix CI in the current session
+
+When the selected open PR matches a checkout's exact head repository and branch
+and at least one check run is failing, the web GitHub pane offers **Fix CI in
+session**. The worker binds each displayed action to a single-use token for
+that session and PR. A click forces a fresh read of that session's PR and checks; stale,
+closed, mismatched, passing or unavailable results send nothing. The action
+uses `github.fixCi` and the host's `sessions.message.send` RPC (API 15), so the
+worker needs the `session.message` capability but no session creation or
+unattended approval grant. It asks the current agent to verify the checkout and
+logs, prepare draft local fixes and tests, and show the plan and diff before any
+GitHub writes. Check names and logs are not interpolated into the request.
+The plugin itself does not perform GitHub writes. The message asks the agent
+not to write; it does not change the agent’s existing approval mode. For terminal
+sessions the host delivers plain input. The host may queue or steer the message
+when the agent is busy. The worker allows 30 seconds for the host's bounded
+message delivery, reports known refusals separately, and never automatically
+retries an uncertain delivery. After an uncertain response, check the session
+before clicking again. Background refreshes and suggestions do not
+invoke this action. Existing pane buttons are read-only in the terminal.
 
 ### GitHub suggestions
 

@@ -72,7 +72,9 @@ icon_asset = "assets/icon.png"
 #                   (already published into the row-badge slot) in the user's
 #                   browser; the host gates a command's browser-opening action
 #                   on this grant.
-capabilities = ["net", "runtime.worker", "session.read", "notifications", "browser_open"]
+#   session.message - the explicit Fix CI pane action sends a bounded, draft-only
+#                  request to the current session, not a new or unattended agent.
+capabilities = ["net", "runtime.worker", "session.read", "notifications", "browser_open", "session.message"]
 
 # Marketplace screenshots, rendered in the plugin detail modal above the
 # description (api_version 5, schema: Screenshot in aoe-plugin-api/src/manifest.rs).
