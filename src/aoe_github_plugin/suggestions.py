@@ -54,11 +54,13 @@ GRAPHQL_ERROR_BYTES = 1024
 # rejects the whole `suggestions.set` batch over one item carrying the field, and hosts
 # released before it refuse the field outright (`Suggestion` denies unknown fields).
 AUTHOR_API_VERSION = 33
-# Mirrors `api_version` in aoe-plugin.toml (a test keeps the two in step). Declaring 33 makes
-# a host below it refuse the manifest outright, which is the intent, and lets the field
-# publish; the gate in `_item` keeps the payload safe if the declared level ever drops below
-# the one that accepts it.
-DECLARED_API_VERSION = 33
+# Previous IDs are a write-on-ingest migration hint, not a persisted field (#7427).
+# The host rejects a nonempty hint unless the plugin manifest declares API 75.
+PREVIOUS_IDS_API_VERSION = 75
+MAX_PREVIOUS_IDS = 32
+# Mirrors `api_version` in aoe-plugin.toml (a test keeps the two in step). Keep
+# the payload gates so a lower declared level omits unsupported fields.
+DECLARED_API_VERSION = 75
 # Default per-category cap used when the setting is missing or invalid.
 DEFAULT_CATEGORY_LIMIT = 500
 # Allowlist grammar, so a setting can never smuggle extra search qualifiers.
@@ -964,6 +966,11 @@ def _issue_variables(issue: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def _identity_family(criterion: str) -> str:
+    """The review phases are distinct occurrences; the other criteria share a source ID."""
+    return criterion if criterion in {"review_requested", "re_review"} else ""
+
+
 def _item_id(criterion: str, url: str) -> str:
     """Hash of the canonical URL, so one source keeps one id as it moves between criteria.
 
@@ -971,8 +978,24 @@ def _item_id(criterion: str, url: str) -> str:
     work on a PR the viewer already reviewed, so its first occurrence must not reuse the id the
     host's once-only auto-start ledger saw for the review request.
     """
-    key = f"{criterion}:{url}" if criterion in {"review_requested", "re_review"} else url
+    key = f"{criterion}:{url}" if _identity_family(criterion) else url
     return hashlib.sha256(key.encode()).hexdigest()[:24]
+
+
+def _legacy_previous_ids(criterion: str, kind: str, url: str) -> list[str]:
+    """Old criterion-based hashes for this source before #184.
+
+    All non-review criteria for the same source now intentionally share a URL
+    ID, so a state recorded under a different old criterion also follows it.
+    Review requests and re-reviews never changed their hash and must be kept
+    separate from each other as well as from ordinary PR suggestions.
+    """
+    if DECLARED_API_VERSION < PREVIOUS_IDS_API_VERSION or _identity_family(criterion):
+        return []
+    legacy_criteria = (
+        (*AUTHORED_CRITERIA, "mentioned") if kind == "pr" else ("mentioned", "assigned_issues", "new_issues")
+    )
+    return [hashlib.sha256(f"{old}:{url}".encode()).hexdigest()[:24] for old in legacy_criteria]
 
 
 def _item(  # noqa: PLR0913 - one call site per criterion, keyword-only
@@ -1023,6 +1046,9 @@ def _item(  # noqa: PLR0913 - one call site per criterion, keyword-only
     author = variables.get("author", "") if DECLARED_API_VERSION >= AUTHOR_API_VERSION else ""
     if author:
         item["author"] = clamp(author, STRING_BYTES)
+    previous_ids = _legacy_previous_ids(criterion, kind, url)
+    if previous_ids:
+        item["previous_ids"] = previous_ids
     # Branch lineage and prompt kinds for stack grouping, held privately: the host rejects a
     # key it does not know, so this is dropped before the item is published.
     if stack is not None:
@@ -2549,6 +2575,30 @@ def _anchor_index(items: list[dict[str, Any]], indices: list[int]) -> int:
     return min(indices)
 
 
+def _group_previous_ids(items: list[dict[str, Any]], indices: list[int], anchor_index: int) -> list[str]:
+    """Move state from potential earlier anchors in the same identity family.
+
+    A ranking swap can change the displayed member, including after a worker
+    restart. The other members' current IDs come first (most recent format),
+    then the pre-#184 hashes. Do not equate an initial review with a re-review:
+    otherwise a fresh re-review could inherit the initial review's auto-start.
+    """
+    if DECLARED_API_VERSION < PREVIOUS_IDS_API_VERSION:
+        return []
+    anchor = items[anchor_index]
+    family = _identity_family(anchor["criterion"])
+    members = [
+        items[index]
+        for index in indices
+        if index != anchor_index and _identity_family(items[index]["criterion"]) == family
+    ]
+    return [
+        *(member["id"] for member in members),
+        *anchor.get("previous_ids", []),
+        *(old for member in members for old in member.get("previous_ids", [])),
+    ]
+
+
 def _merge_stacks(items: list[dict[str, Any]], viewer_login: str | None = None) -> list[dict[str, Any]]:
     """One item per linked group, at the group's best-ranked position; every other item unchanged.
 
@@ -2557,11 +2607,10 @@ def _merge_stacks(items: list[dict[str, Any]], viewer_login: str | None = None) 
     own-work member (an authored PR criterion or an assigned issue), else the best-ranked one, so a
     review-side PR anchors a card only when the group holds no own work. A session
     started from it binds to the member it shows, and its id hashes that member's URL. Its reason
-    and draft prompt name every PR or issue in the group. A ranking swap inside a group, or the best
-    member leaving, therefore re-keys the card once. An id hashes the canonical URL (plus the
-    criterion for ``review_requested`` and ``re_review``), so the first refresh after the change from
-    criterion-based ids re-keys every existing suggestion except those two kinds once. It runs after
-    revalidation, so the members it merges are the ones GitHub still reports as open.
+    and draft prompt name every PR or issue in the group. When ranking changes, the group's other
+    live members in the same identity family are possible former anchor IDs. Emit them (plus the
+    legacy IDs) for the host to reconcile, rather than changing the displayed member's ID contract.
+    It runs after revalidation, so only members GitHub still reports as open can be former anchors.
     """
     groups = _stack_groups(items)
     if not groups:
@@ -2583,6 +2632,9 @@ def _merge_stacks(items: list[dict[str, Any]], viewer_login: str | None = None) 
                 "prompt": f"{UNTRUSTED} {clamp(prompt, PROMPT_BYTES - len(UNTRUSTED) - 1)}",
             },
         }
+        previous_ids = _group_previous_ids(items, indices, anchor_index)
+        if previous_ids:
+            card["previous_ids"] = previous_ids
         if viewer_login is not None:
             card[_MEMBER_CATEGORIES_KEY] = [
                 (str(items[index].get("variables", {}).get("repo", "")), _categorize_item(items[index], viewer_login))
@@ -2595,6 +2647,29 @@ def _merge_stacks(items: list[dict[str, Any]], viewer_login: str | None = None) 
         if index not in covered:
             merged.append(merged_at.get(index, item))
     return merged
+
+
+def _bound_previous_ids(items: list[dict[str, Any]]) -> None:
+    """Keep the payload inside the host's whole-publication validation contract.
+
+    IDs still published have their own state, not an alias. An alias cannot be
+    repeated across items. Group member IDs precede legacy hashes so the most
+    recent anchors win the budget on a stack larger than the wire's 32-ID cap.
+    """
+    claimed = {item["id"] for item in items}
+    for item in items:
+        aliases = item.pop("previous_ids", [])
+        if DECLARED_API_VERSION < PREVIOUS_IDS_API_VERSION:
+            continue
+        kept: list[str] = []
+        for old in aliases:
+            if old not in claimed:
+                kept.append(old)
+                claimed.add(old)
+                if len(kept) == MAX_PREVIOUS_IDS:
+                    break
+        if kept:
+            item["previous_ids"] = kept
 
 
 def _rank(  # noqa: PLR0913 - keyword-only scope plumbing
@@ -2817,6 +2892,7 @@ def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings p
     except RuntimeError as exc:
         # Defense in depth for arbitrary token formats that a generic pattern cannot know.
         raise RuntimeError(_safe_error_text(str(exc), secrets=(token,))) from exc
+    _bound_previous_ids(kept)
     for item in kept:
         # Grouping data has done its job; the host rejects a key it does not know.
         item.pop(STACK_KEY, None)

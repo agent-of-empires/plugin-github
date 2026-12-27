@@ -255,6 +255,10 @@ def test_re_review_has_a_different_id_than_a_review_request_for_the_same_pr():
     again = suggestions._item("re_review", **args)
     own = suggestions._item("ci_failed", **args)
     assert len({requested["id"], again["id"], own["id"]}) == 3
+    assert "previous_ids" not in requested
+    assert "previous_ids" not in again
+    assert requested["id"] not in own["previous_ids"]
+    assert again["id"] not in own["previous_ids"]
 
 
 def test_pr_identity_is_the_canonical_url_across_criterion_transitions():
@@ -278,6 +282,12 @@ def test_pr_identity_is_the_canonical_url_across_criterion_transitions():
     assert both["criterion"] == "changes_requested"
     assert merged["criterion"] == "merge_conflict"
     assert both["id"] == merged["id"] == expected
+    # The old hash might have represented any of the authored/mention signals.
+    previous = [
+        hashlib.sha256(f"{criterion}:{url}".encode()).hexdigest()[:24]
+        for criterion in (*suggestions.AUTHORED_CRITERIA, "mentioned")
+    ]
+    assert both["previous_ids"] == merged["previous_ids"] == previous
 
 
 def test_issue_identity_is_the_canonical_url_across_criterion_transitions():
@@ -296,7 +306,13 @@ def test_issue_identity_is_the_canonical_url_across_criterion_transitions():
     }
     assigned = suggestions._item("assigned_issues", **args)
     new = suggestions._item("new_issues", **args)
-    assert assigned["id"] == new["id"] == hashlib.sha256(url.encode()).hexdigest()[:24]
+    mentioned = suggestions._item("mentioned", **args)
+    assert assigned["id"] == new["id"] == mentioned["id"] == hashlib.sha256(url.encode()).hexdigest()[:24]
+    previous = [
+        hashlib.sha256(f"{criterion}:{url}".encode()).hexdigest()[:24]
+        for criterion in ("mentioned", "assigned_issues", "new_issues")
+    ]
+    assert assigned["previous_ids"] == new["previous_ids"] == mentioned["previous_ids"] == previous
 
 
 def test_stacked_pr_card_identity_is_the_displayed_members_url(monkeypatch):
@@ -948,6 +964,7 @@ def test_the_declared_api_version_matches_the_manifest():
     assert _manifest_api_version() == suggestions.DECLARED_API_VERSION
     # The manifest has to declare the level that accepts `author`, or the field never ships.
     assert _manifest_api_version() >= suggestions.AUTHOR_API_VERSION
+    assert _manifest_api_version() >= suggestions.PREVIOUS_IDS_API_VERSION
 
 
 def _authored_items():
@@ -1406,6 +1423,10 @@ def test_a_stacked_review_card_keeps_a_members_re_review_obligation(monkeypatch)
     prompt = items[0]["draft"]["prompt"]
     assert "the diff since the commit you reviewed" in prompt
     assert "whether each earlier point is addressed" in prompt
+    assert items[0]["criterion"] == "re_review"
+    # The prior review request must not suppress the re-review occurrence,
+    # even when the requests for different PRs share one grouped card.
+    assert "previous_ids" not in items[0]
 
 
 def test_a_stack_member_that_is_no_longer_open_leaves_its_companions_published(monkeypatch):
@@ -2567,6 +2588,70 @@ def test_stack_card_id_follows_the_best_ranked_member(monkeypatch):
         assert items[0]["source_ref"] == f"acme/widgets#{newer}"
         assert items[0]["variables"]["pr_number"] == str(newer)
         assert items[0]["id"] == _rr_id(url)
+        other = 43 if newer == 42 else 42
+        assert items[0]["previous_ids"] == [_rr_id(f"https://github.com/acme/widgets/pull/{other}")]
+
+
+def test_old_manifest_omits_all_previous_ids_from_the_complete_snapshot(monkeypatch):
+    # API 74 rejects the field on ingest (old hosts deny unknown fields).
+    monkeypatch.setattr(suggestions, "DECLARED_API_VERSION", suggestions.PREVIOUS_IDS_API_VERSION - 1)
+    bottom, top = _stacked_pair()
+    client = FakeClient({" review-requested:@me": [bottom, top], "assignee:@me": [_issue()]})
+    items = _fetch_items(
+        monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
+    )
+    assert len(items) == 2
+    assert all("previous_ids" not in item for item in items)
+    assert all(item.get("author") == item["variables"]["author"] for item in items)
+
+
+def test_previous_ids_prioritize_member_ids_and_keep_legacy_aliases(monkeypatch):
+    reviews = {"nodes": [_review("rev", "CHANGES_REQUESTED")], "pageInfo": PAGE_DONE}
+    bottom = _authored_pr(
+        number=42,
+        url="https://github.com/acme/widgets/pull/42",
+        headRefName="part-1",
+        reviews=reviews,
+        updatedAt="2026-10-22T10:00:00Z",
+    )
+    top = _authored_pr(
+        number=43,
+        url="https://github.com/acme/widgets/pull/43",
+        headRefName="part-2",
+        baseRefName="part-1",
+        reviews=reviews,
+        updatedAt="2026-10-20T10:00:00Z",
+    )
+    [item] = _fetch_items(
+        monkeypatch,
+        FakeClient({" author:@me": [bottom, top]}),
+        enabled={"changes_requested"},
+        repos_raw="",
+        orgs_raw="",
+    )
+    bottom_url, top_url = bottom["url"], top["url"]
+    assert item["id"] == hashlib.sha256(bottom_url.encode()).hexdigest()[:24]
+    assert item["previous_ids"] == [
+        hashlib.sha256(top_url.encode()).hexdigest()[:24],
+        *(
+            hashlib.sha256(f"{criterion}:{url}".encode()).hexdigest()[:24]
+            for url in (bottom_url, top_url)
+            for criterion in (*suggestions.AUTHORED_CRITERIA, "mentioned")
+        ),
+    ]
+
+
+def test_previous_ids_are_bounded_and_unique_across_publication():
+    past_ids = [f"old-{n}" for n in range(40)]
+    items = [
+        {"id": "first", "previous_ids": ["first", "second", past_ids[0], past_ids[0], *past_ids]},
+        {"id": "second", "previous_ids": ["first", "second", past_ids[0], "another"]},
+        {"id": "third", "previous_ids": ["second", "another"]},
+    ]
+    suggestions._bound_previous_ids(items)
+    assert items[0]["previous_ids"] == past_ids[: suggestions.MAX_PREVIOUS_IDS]
+    assert items[1]["previous_ids"] == ["another"]
+    assert "previous_ids" not in items[2]
 
 
 def test_an_item_whose_state_cannot_be_read_is_dropped(monkeypatch):
@@ -3046,6 +3131,10 @@ def test_worker_round_trip_queries_only_enabled_sources(monkeypatch, tmp_path):
     assert len(snapshots) == 1
     assert [item["criterion"] for item in snapshots[0]] == ["assigned_issues"]
     assert snapshots[0][0]["source_ref"] == "acme/widgets#7"
+    assert snapshots[0][0]["previous_ids"] == [
+        hashlib.sha256(f"{criterion}:https://github.com/acme/widgets/issues/7".encode()).hexdigest()[:24]
+        for criterion in ("mentioned", "assigned_issues", "new_issues")
+    ]
     assert queries == ["is:open is:issue assignee:@me repo:acme/widgets"]
     assert not [message for message in sent if message.get("method") == "suggestions.error"]
 
