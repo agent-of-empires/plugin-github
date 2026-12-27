@@ -84,6 +84,8 @@ UI_STATE_SET = "ui.state.set"
 UI_STATE_REMOVE = "ui.state.remove"
 UI_NOTIFY = "ui.notify"
 SESSIONS_LIST = "sessions.list"
+SESSION_LIFECYCLE_CHANGED = "session.lifecycle.changed"
+PLUGIN_SETTINGS_CHANGED = "plugin.settings.changed"
 CONFIG_GET = "config.get"
 REFRESH_SETTING_KEY = "ui_refresh_secs"
 # Boolean plugin setting -> session-row chip category it enables (#36). Each
@@ -133,18 +135,22 @@ SELECT_PR_METHOD = uistate.SELECT_METHOD
 # REST requests/hr and ~600 GraphQL queries/hr. It excludes token-gated native
 # stack lookups, which add REST calls as their five-minute cache expires and use
 # a separate retry cooldown. In unchanged primary state, REST returns 304 and
-# rich GraphQL fetches are gated by digest/freshness ceilings. The fast local
-# session tick (SESSION_POLL_SECS) stays separate and unthrottled. See refresh.py
-# and README.
+# rich GraphQL fetches are gated by digest/freshness ceilings. Local session
+# reconciliation stays separate from network polling. See refresh.py and README.
 DEFAULT_REFRESH_SECS = 120
 # A wedged host must never freeze the worker: outbound host RPCs time out and
 # the caller falls back (default interval, empty session list).
 HOST_RPC_TIMEOUT = 10.0
 OWNER_ACCOUNTS_STARTUP_TIMEOUT = 0.5
-# Fast tick: a cheap local `sessions.list` to notice a created/removed session
-# within a couple seconds, decoupled from the (network) GitHub refresh. A short
-# timeout so a wedged host stalls one tick, not the loop.
-SESSION_POLL_SECS = 2.0
+# Lifecycle notifications (host API >= 19, already covered by session.read)
+# invalidate the topology. Coalesce bursts into one authoritative sessions.list
+# rather than trusting a possibly stale event summary. Missed events, branch
+# changes and snoozes still need a reconciliation tick; idle hosts no longer
+# project their full session list every two seconds.
+SESSION_EVENT_COALESCE_SECS = 0.25
+SESSION_RECONCILE_SECS = 30.0
+SESSION_RETRY_SECS = 5.0
+# Bound both config.get and sessions.list so a wedged host stalls one tick.
 SESSION_LIST_TIMEOUT = 0.5
 # Positive, bounded jitter added to each network deadline so independently
 # started workers do not align their ticks into synchronized bursts against the
@@ -271,7 +277,7 @@ class Runtime:
         # a network round trip. None until the first push (cached replay or refresh).
         self._last_snapshot: dict[str, Any] | None = None
         # Loop state, initialized in run(): the workspace topology seen by the
-        # fast tick, the resolved poll interval, and the next-fire deadlines.
+        # reconciliation, the resolved poll interval, and the next-fire deadlines.
         self._seen_topology: dict[str, tuple[Any, ...]] = {}
         self._interval = 0
         # Enabled session-row chip categories; resolved from settings in run(),
@@ -297,6 +303,7 @@ class Runtime:
         # Own deadline: session refreshes re-arm the network tick and must not postpone discovery.
         self._next_suggestions: float | None = None
         self._next_poll: float | None = None
+        self._session_event_due: float | None = None
         self._suggestions_refresh_due = False
         self._checks_due = False
 
@@ -347,13 +354,7 @@ class Runtime:
         method = msg.get("method", "")
         params = msg.get("params") or {}
         msg_id = msg.get("id")
-        if method == SUGGESTIONS_REFRESH:
-            # A host notification: flag a rediscovery for the loop, nothing to answer.
-            self._suggestions_refresh_due = True
-            return
-        if method == SUGGESTIONS_CHECKS_RUN:
-            # Also a notification: the host only sends it when the user asks to recheck.
-            self._checks_due = True
+        if self._handle_notification(method, params):
             return
         if self._held_requests is not None:
             self._held_requests.append(msg)
@@ -376,6 +377,34 @@ class Runtime:
             self.refresh_due = True
         elif method == SELECT_PR_METHOD:
             self._select_pr(params)
+
+    def _handle_notification(self, method: str, params: Any) -> bool:
+        """Set main-loop flags for host notifications, including during an outbound RPC."""
+        if method == SUGGESTIONS_REFRESH:
+            self._suggestions_refresh_due = True
+            return True
+        if method == SUGGESTIONS_CHECKS_RUN:
+            self._checks_due = True
+            return True
+        return self._schedule_session_reconciliation(method, params)
+
+    def _schedule_session_reconciliation(self, method: str, params: Any) -> bool:
+        """Consume topology-invalidating notifications without replying or calling the host.
+
+        The event summary may be stale (or absent for deletions); obtain an
+        authoritative session list on the main loop, not recursively while
+        call_host waits for a reply. Keep the first deadline so sustained
+        activity cannot starve reconciliation, and coalesce the rest of the burst.
+        """
+        invalidates = method == SESSION_LIFECYCLE_CHANGED or (
+            method == PLUGIN_SETTINGS_CHANGED
+            and isinstance(params, dict)
+            and isinstance(params.get("changed_keys"), list)
+            and INCLUDE_SNOOZED_SETTING_KEY in params["changed_keys"]
+        )
+        if invalidates and self._session_event_due is None:
+            self._session_event_due = time.monotonic() + SESSION_EVENT_COALESCE_SECS
+        return invalidates
 
     def _select_pr(self, params: dict[str, Any]) -> None:
         """Point one session's pane at a different PR and repaint from cache.
@@ -412,7 +441,7 @@ class Runtime:
         burns the user's GitHub quota, and trashed sessions in particular can pile
         up in the hundreds and exhaust the host's per-plugin UI-state quota,
         starving live sessions' panes. Filtering at the source (not just in the
-        snapshot) keeps the fast local session tick consistent, it compares these
+        snapshot) keeps local session reconciliation consistent, it compares these
         ids against the pushed set, so a snapshot-only filter would diff the dropped
         session forever and refresh every tick. A previously-pushed session that
         becomes archived or trashed simply drops out of the list and the refresh
@@ -432,7 +461,7 @@ class Runtime:
         host-side ``exclude`` fixes)."""
         # Re-read the opt-in on every call: the host writes settings without
         # restarting the worker, so a value cached at startup would never flip.
-        # Its read shares this call's timeout, so the fast tick's short deadline
+        # Its read shares this call's timeout, so the reconciliation's short deadline
         # bounds both RPCs rather than the setting read stalling the tick alone.
         self._include_snoozed = self.resolve_include_snoozed(timeout)
         exclude = ["archived", "trashed"] if self._include_snoozed else ["archived", "snoozed", "trashed"]
@@ -643,9 +672,9 @@ class Runtime:
         Off on the first answer: a snoozed row is parked, so polling it spends the
         user's GitHub quota on state they set aside. A failed read keeps the last
         value instead, because dropping the snoozed ids changes the session
-        topology: the fast tick then runs a full refresh whose prune removes the
+        topology: reconciliation then runs a full refresh whose prune removes the
         parked rows' slots. ``timeout`` bounds the read so a caller on a short
-        deadline (the fast session tick) is not stalled by the default."""
+        deadline (session reconciliation) is not stalled by the default."""
         return self._setting_bool(INCLUDE_SNOOZED_SETTING_KEY, default=self._include_snoozed, timeout=timeout)
 
     def resolve_dense_glyphs(self) -> bool:
@@ -859,8 +888,8 @@ class Runtime:
             logging.getLogger(__name__).warning("host did not accept the setup checks: %r", result)
 
     def _service_ticks(self) -> None:
-        """Run whichever refresh is due: an inbound github.refresh, a fast local
-        tick that noticed a session change, or the slower network tick."""
+        """Run whichever refresh is due: an inbound github.refresh, local
+        reconciliation that noticed a session change, or the network tick."""
         # Take the flag before the checks run: a notification that arrives while they do stays pending.
         suggestions_due = self._suggestions_refresh_due
         self._suggestions_refresh_due = False
@@ -873,19 +902,26 @@ class Runtime:
             self._publish_checks()
         if suggestions_due:
             self._run_suggestions()
-        now = time.monotonic()
         if self.refresh_due:
             self.refresh_due = False
             target = self._refresh_target
             self._refresh_target = None
             self._refresh_and_reset(force=True, only_session=target)
-        if self._next_poll is not None and now >= self._next_poll:
+        now = time.monotonic()
+        if self._next_poll is not None and (
+            now >= self._next_poll or (self._session_event_due is not None and now >= self._session_event_due)
+        ):
+            # Take the invalidation before calling the host: a notification
+            # handled by call_host during either the list or refresh must remain
+            # pending for the next iteration.
+            self._session_event_due = None
             sessions = self.list_sessions(SESSION_LIST_TIMEOUT)
-            if sessions is not None:
-                topology = self._session_topology(sessions)
-                if topology != self._seen_topology:
-                    self._refresh_and_reset(sessions)
-            self._next_poll = now + SESSION_POLL_SECS
+            if sessions is not None and self._session_topology(sessions) != self._seen_topology:
+                self._refresh_and_reset(sessions)
+            # A failed list is not an empty list. Keep the previous UI and retry
+            # sooner, but never spin on a wedged host.
+            delay = SESSION_RETRY_SECS if sessions is None else SESSION_RECONCILE_SECS
+            self._next_poll = time.monotonic() + delay
         if self._next_network is not None and now >= self._next_network:
             self.run_refresh()
             self._rearm_network()
@@ -897,7 +933,8 @@ class Runtime:
         has no queued message to wake it, so pending work means no wait at all."""
         if self._suggestions_refresh_due or self._checks_due:
             return 0.0
-        wakes = [t for t in (self._next_network, self._next_suggestions, self._next_poll) if t is not None]
+        event_due = self._session_event_due if self._next_poll is not None else None
+        wakes = [t for t in (self._next_network, self._next_suggestions, self._next_poll, event_due) if t is not None]
         return max(0.0, min(wakes) - time.monotonic()) if wakes else None
 
     def run(self) -> None:
@@ -925,12 +962,13 @@ class Runtime:
         self._publish_checks()
         self._interval = self.resolve_interval()
         # interval 0 disables all background polling (startup + on github.refresh
-        # still push); otherwise a fast local tick notices session changes and a
-        # slower network tick catches external PR/state changes.
+        # still push); otherwise lifecycle notifications and periodic local
+        # reconciliation notice session changes, and the separate network tick
+        # catches external PR/state changes.
         now = time.monotonic()
         self._next_network = now + self._interval + _network_jitter(self._interval) if self._interval > 0 else None
         self._next_suggestions = now + self._interval + _network_jitter(self._interval) if self._interval > 0 else None
-        self._next_poll = now + SESSION_POLL_SECS if self._interval > 0 else None
+        self._next_poll = now + SESSION_RECONCILE_SECS if self._interval > 0 else None
         while not self.stopped:
             try:
                 item = self.inbox.get(timeout=self._wait_timeout())
