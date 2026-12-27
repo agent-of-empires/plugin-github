@@ -84,6 +84,7 @@ from typing import Any
 from datetime import datetime
 from datetime import timezone
 
+from aoe_github_plugin import fix_ci
 from aoe_github_plugin import lookup
 from aoe_github_plugin.hosts import GitHubHost
 from aoe_github_plugin.graphql import MERGED_COLOR
@@ -1406,7 +1407,7 @@ def _stack_section(repo: dict[str, Any], pull: dict[str, Any]) -> dict[str, Any]
     }
 
 
-def _pull_detail_blocks(pull: dict[str, Any]) -> list[dict[str, Any]]:
+def _pull_detail_blocks(repo: dict[str, Any], pull: dict[str, Any], *, fresh: bool) -> list[dict[str, Any]]:
     """Selected PR details; stack-only entries deliberately omit unqueried review verdicts."""
     if pull.get("stack_only"):
         return [
@@ -1419,6 +1420,17 @@ def _pull_detail_blocks(pull: dict[str, Any]) -> list[dict[str, Any]]:
             }
         ]
     blocks: list[dict[str, Any]] = [_merge_callout(pull)]
+    if fresh and (fix_target := fix_ci.target(repo, pull)) is not None:
+        blocks.append(
+            {
+                "kind": "action",
+                "label": "Fix CI in session",
+                "icon": "wrench",
+                "method": fix_ci.METHOD,
+                "params": {"pr": fix_target.url},
+                "tooltip": "Recheck this PR and ask the current agent for draft local fixes; never push automatically.",
+            }
+        )
     if not _is_merged(pull) and not _is_closed(pull):
         candidates = (
             _review_section(pull),
@@ -1594,6 +1606,7 @@ def _pane_blocks(
     auth: dict[str, Any],
     rate_limit: Any = None,
     selected_key: Any = None,
+    fresh: bool = False,
 ) -> list[dict[str, Any]]:
     """The pane's block list: a PR selector across the workspace, then the selected
     PR's detail, then whatever repos contribute no PR. No leading heading block: the
@@ -1639,7 +1652,7 @@ def _pane_blocks(
         stack = _stack_section(*selection)
         if stack is not None:
             middle.append(stack)
-        middle.extend(_pull_detail_blocks(selection[1]))
+        middle.extend(_pull_detail_blocks(*selection, fresh=fresh))
 
     status_rows = _repo_status_rows(repos)
     if status_rows:
@@ -1744,6 +1757,7 @@ def snapshot_ui_state_params(
             }
         )
         selected_key = (selected or {}).get(sid)
+        freshness = session.get("freshness")
         pane_payload: dict[str, Any] = {
             "title": "GitHub",
             "default_location": PANE_DEFAULT_LOCATION,
@@ -1756,6 +1770,7 @@ def snapshot_ui_state_params(
                 auth=auth,
                 rate_limit=rate_limit,
                 selected_key=selected_key,
+                fresh=isinstance(freshness, dict) and freshness.get("stale") is False,
             ),
         }
         footer = _pane_footer(session.get("freshness"), _resolve_selection(_session_pulls(repos), selected_key))
