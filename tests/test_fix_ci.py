@@ -265,3 +265,79 @@ def test_failed_refresh_repaints_retry_with_new_nonce_and_does_not_replay(monkey
     assert not rt._fix_ci_pending
     rt.handle_inbound({**request, "params": {**action["params"], "session_id": SID}})
     assert rt._fix_ci_pending
+
+
+def test_worker_waits_past_read_timeout_for_delayed_delivery(monkeypatch):
+    sent = []
+    rt = main.Runtime(send=sent.append)
+    request = _request(rt, sent)
+    monkeypatch.setattr(rt, "run_refresh", lambda **_kwargs: _snapshot())
+    now = [0.0]
+    waits = []
+
+    def next_reply(timeout):
+        waits.append(timeout)
+        # A dormant session may take 15s to revive and accept input.
+        if timeout < 15:
+            raise main.queue.Empty
+        now[0] += 15
+        [rpc] = [message for message in sent if message["method"] == fix_ci.MESSAGE_METHOD]
+        return {"jsonrpc": "2.0", "id": rpc["id"], "result": {"disposition": "sent"}}
+
+    monkeypatch.setattr(main.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(rt.inbox, "get", next_reply)
+    rt.handle_inbound(request)
+    rt._run_fix_ci()
+    rt.handle_inbound(request)
+    rt._run_fix_ci()
+    assert waits == [30.0]
+    assert len([message for message in sent if message["method"] == fix_ci.MESSAGE_METHOD]) == 1
+    [notice] = [message["params"] for message in sent if message["method"] == main.UI_NOTIFY]
+    assert notice["tone"] == "success"
+
+
+@pytest.mark.parametrize(
+    ("error", "definite"),
+    [
+        ({"data": {"kind": "rate_limited"}}, True),
+        ({"data": {"kind": "agent_blocked"}}, True),
+        ({"data": {"kind": "input_line_busy"}}, True),
+        ({"data": {"kind": "session_archived"}}, True),
+        ({"data": {"kind": "delivery_timeout"}}, False),
+        ({"data": {"kind": "before_start_hook_failed", "queued_id": "queued"}}, False),
+        ({"data": {"kind": "agent_blocked", "queued_id": "queued"}}, False),
+        ({"data": {"kind": "unrecognized"}}, False),
+        ({"data": {"kind": []}}, False),
+        ({"data": None}, False),
+        (None, False),
+    ],
+)
+def test_worker_distinguishes_definite_refusal_from_unknown_delivery(monkeypatch, error, definite):
+    sent = []
+    rt = main.Runtime(send=sent.append)
+    request = _request(rt, sent)
+    monkeypatch.setattr(rt, "run_refresh", lambda **_kwargs: _snapshot())
+
+    def next_reply(timeout):
+        if error is None:
+            raise main.queue.Empty
+        [rpc] = [message for message in sent if message["method"] == fix_ci.MESSAGE_METHOD]
+        return {
+            "jsonrpc": "2.0",
+            "id": rpc["id"],
+            "error": {"code": -32000, "message": "raw host error must not be forwarded"} | error,
+        }
+
+    monkeypatch.setattr(rt.inbox, "get", next_reply)
+    rt.handle_inbound(request)
+    rt._run_fix_ci()
+    rt.handle_inbound(request)
+    rt._run_fix_ci()
+    assert len([message for message in sent if message["method"] == fix_ci.MESSAGE_METHOD]) == 1
+    [notice] = [message["params"] for message in sent if message["method"] == main.UI_NOTIFY]
+    assert notice["tone"] == "warn"
+    assert ("Nothing sent" in notice["body"]) is definite
+    assert ("Could not confirm delivery" in notice["body"]) is not definite
+    assert "raw host error" not in notice["body"]
+    if definite:
+        assert error["data"]["kind"] in notice["body"]

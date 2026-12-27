@@ -144,6 +144,10 @@ DEFAULT_REFRESH_SECS = 120
 # A wedged host must never freeze the worker: outbound host RPCs time out and
 # the caller falls back (default interval, empty session list).
 HOST_RPC_TIMEOUT = 10.0
+# The host's sessions.message.send deadline includes a 10s structured worker
+# wait and 15s terminal revival/readiness. Allow transport slack above 25s;
+# this mutation must not time out at the ordinary read RPC deadline.
+MESSAGE_RPC_TIMEOUT = 30.0
 OWNER_ACCOUNTS_STARTUP_TIMEOUT = 0.5
 # Fast tick: a cheap local `sessions.list` to notice a created/removed session
 # within a couple seconds, decoupled from the (network) GitHub refresh. A short
@@ -245,6 +249,11 @@ def _network_jitter(interval: int) -> float:
     return random.uniform(0.0, min(NETWORK_JITTER_MAX, interval * NETWORK_JITTER_FRAC))  # noqa: S311 - not crypto
 
 
+@dataclass(frozen=True)
+class _HostRpcError:
+    kind: str | None
+
+
 @dataclass
 class _DisplayedFixCi:
     url: str
@@ -330,11 +339,14 @@ class Runtime:
             self.inbox.put(msg)
         self.inbox.put(_EOF)
 
-    def call_host(self, method: str, params: dict[str, Any], timeout: float = HOST_RPC_TIMEOUT) -> Any:
+    def call_host(
+        self, method: str, params: dict[str, Any], timeout: float = HOST_RPC_TIMEOUT, *, return_error: bool = False
+    ) -> Any:
         """Blocking worker->host RPC: send the request, then drain the queue
         until its reply arrives, servicing any inbound host requests meanwhile.
-        Returns the result, ``None`` on an error reply, on EOF (the stream
-        closed -- the runtime is then stopping), or on ``timeout`` (a wedged
+        Returns the result, ``None`` on an error reply (unless the caller opts in
+        to a typed error), on EOF (the stream closed -- the runtime is then
+        stopping), or on ``timeout`` (a wedged
         host must never freeze the worker; the caller falls back)."""
         req_id = next(_outbound_ids)
         self.send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
@@ -352,6 +364,13 @@ class Runtime:
                 self.inbox.put(_EOF)  # re-arm so the main loop also sees EOF
                 return None
             if item.get("id") == req_id and "method" not in item:
+                if return_error and "error" in item:
+                    error = item["error"]
+                    data = error.get("data") if isinstance(error, dict) else None
+                    # Some error replies accompany a kept message. Never claim
+                    # refusal when the host reports a queued id or ambiguous data.
+                    kind = data.get("kind") if isinstance(data, dict) and "queued_id" not in data else None
+                    return _HostRpcError(kind if isinstance(kind, str) and "result" not in item else None)
                 return item.get("result")
             self.handle_inbound(item)
 
@@ -455,9 +474,16 @@ class Runtime:
             if self.stopped:
                 return
             attempted_delivery = True
-            result = self.call_host(fix_ci.MESSAGE_METHOD, {"session_id": sid, "message": target.prompt()})
+            result = self.call_host(
+                fix_ci.MESSAGE_METHOD,
+                {"session_id": sid, "message": target.prompt()},
+                timeout=MESSAGE_RPC_TIMEOUT,
+                return_error=True,
+            )
             if isinstance(result, dict) and result.get("disposition") in ("sent", "steered", "queued"):
                 self._notify_fix_ci(sid, f"Draft fix request {result['disposition']} to the session.", ok=True)
+            elif isinstance(result, _HostRpcError) and result.kind in fix_ci.DEFINITE_REFUSALS:
+                self._notify_fix_ci(sid, f"Host refused delivery ({result.kind}). Nothing sent.")
             else:
                 self._notify_fix_ci(sid, "Could not confirm delivery. Check the session before retrying.")
         except Exception:  # noqa: BLE001 - malformed host or snapshot must not stop the worker

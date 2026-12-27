@@ -17,6 +17,10 @@ from aoe_github_plugin.hosts import canonical_hostname
 
 METHOD = "github.fixCi"
 MESSAGE_METHOD = "sessions.message.send"
+# Stable host error kinds known to refuse before delivering any input.
+# Other errors (including delivery_timeout and queued launch failures) may
+# accompany a delivered or retained message: do not infer a definite refusal.
+DEFINITE_REFUSALS = frozenset({"rate_limited", "agent_blocked", "input_line_busy", "session_archived"})
 
 _PR_PATH = re.compile(r"/([A-Za-z0-9_.-]{1,100})/([A-Za-z0-9_.-]{1,100})/pull/([1-9][0-9]{0,15})\Z")
 

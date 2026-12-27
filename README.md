@@ -73,8 +73,10 @@ GitHub writes. Check names and logs are not interpolated into the request.
 The plugin itself does not perform GitHub writes. The message asks the agent
 not to write; it does not change the agent’s existing approval mode. For terminal
 sessions the host delivers plain input. The host may queue or steer the message
-when the agent is busy; the worker
-never retries an uncertain delivery. Background refreshes and suggestions do not
+when the agent is busy. The worker allows 30 seconds for the host's bounded
+message delivery, reports known refusals separately, and never automatically
+retries an uncertain delivery. After an uncertain response, check the session
+before clicking again. Background refreshes and suggestions do not
 invoke this action. Existing pane buttons are read-only in the terminal.
 
 ### GitHub suggestions
