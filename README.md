@@ -70,7 +70,10 @@ worker needs the `session.message` capability but no session creation or
 unattended approval grant. It asks the current agent to verify the checkout and
 logs, prepare draft local fixes and tests, and show the plan and diff before any
 GitHub writes. Check names and logs are not interpolated into the request.
-The host may queue or steer the message when the agent is busy; the worker
+The plugin itself does not perform GitHub writes. The message asks the agent
+not to write; it does not change the agent’s existing approval mode. For terminal
+sessions the host delivers plain input. The host may queue or steer the message
+when the agent is busy; the worker
 never retries an uncertain delivery. Background refreshes and suggestions do not
 invoke this action. Existing pane buttons are read-only in the terminal.
 

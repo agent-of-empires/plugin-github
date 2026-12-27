@@ -1428,7 +1428,7 @@ def _pull_detail_blocks(repo: dict[str, Any], pull: dict[str, Any], *, fresh: bo
                 "icon": "wrench",
                 "method": fix_ci.METHOD,
                 "params": {"pr": fix_target.url},
-                "tooltip": "Recheck this PR and ask the current agent for draft local fixes; never push automatically.",
+                "tooltip": "Recheck this PR and ask the current agent for draft local fixes without pushing.",
             }
         )
     if not _is_merged(pull) and not _is_closed(pull):

@@ -5761,3 +5761,29 @@ def test_a_signed_out_mapped_link_leaves_a_row_that_found_its_own_pull_alone(tmp
     row = _rows_by_repo(snap)["o/r"]
     assert row["pulls"]
     assert row["error"] is None
+
+
+def test_stale_duplicate_never_overwrites_a_fresh_pull():
+    origin = ("github.com", "o", "r", "main")
+    upstream = ("github.com", "up", "r", "main")
+    fresh = {"url": "a", "title": "current"}
+    cached = {"url": "a", "title": "cached"}
+    for candidates in ([origin, upstream], [upstream, origin]):
+        result = refresh._checkout_results(
+            {origin: candidates},
+            {origin: {"pulls": [fresh], "_stale": False}, upstream: {"pulls": [cached], "_stale": True}},
+        )[origin]
+        assert result["pulls"] == [fresh]
+        assert result["_cached_urls"] == set()
+
+
+def test_stack_handover_preserves_the_winning_records_staleness():
+    held = {"pulls": [{"url": "u", "title": "cached"}], "error": None}
+    pointer = {"pulls": [{"url": "u", "stack_only": True, "stack": ["s"]}], "error": None}
+    rows = [_row(held, stale=True, stale_ids={id(held["pulls"][0])}), _row(pointer)]
+    refresh._dedupe_session_pulls(rows)
+    refresh._record_fresh_pull_urls(rows)
+    assert pointer["pulls"] == []
+    assert held["pulls"][0]["stack"] == ["s"]
+    assert rows[0].served_stale(held["pulls"][0])
+    assert held["fresh_pull_urls"] == []

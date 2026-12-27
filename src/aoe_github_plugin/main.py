@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import os
 import sys
+import copy
 import json
 import math
 import time
@@ -40,6 +41,7 @@ import contextlib
 from typing import Any
 from datetime import datetime
 from datetime import timedelta
+from dataclasses import dataclass
 from collections.abc import Callable
 
 from aoe_github_plugin import checks
@@ -243,6 +245,13 @@ def _network_jitter(interval: int) -> float:
     return random.uniform(0.0, min(NETWORK_JITTER_MAX, interval * NETWORK_JITTER_FRAC))  # noqa: S311 - not crypto
 
 
+@dataclass
+class _DisplayedFixCi:
+    url: str
+    nonce: str | None
+    payload: dict[str, Any]
+
+
 class Runtime:
     """The worker's main-loop runtime. Owns the inbound queue, the outbound host
     RPC correlation, and the periodic refresh. The reader thread is the only
@@ -305,7 +314,7 @@ class Runtime:
         # blocking call_host() is waiting for its own reply. Never retry a send
         # without an explicit new click; an ambiguous timeout may have delivered.
         self._fix_ci_pending: dict[tuple[str, str], None] = {}
-        self._fix_ci_tokens: dict[str, tuple[str, str]] = {}
+        self._fix_ci_tokens: dict[str, _DisplayedFixCi] = {}
         self._active_fix_ci: tuple[str, str] | None = None
 
     def _read_stdin(self) -> None:
@@ -397,13 +406,18 @@ class Runtime:
         if not isinstance(sid, str) or not sid or not isinstance(url, str) or not url or len(url) > 512:
             return
         request = (sid, url)
-        if not isinstance(nonce, str) or self._fix_ci_tokens.get(sid) != (url, nonce):
+        displayed = self._fix_ci_tokens.get(sid)
+        if not isinstance(nonce, str) or displayed is None or (displayed.url, displayed.nonce) != (url, nonce):
             return
         # A nonce binds the action to the latest displayed pane and is spent on
         # the first click. It is not proof of human intent, but stops forged
         # cross-session targets and replays of a previously rendered action.
-        del self._fix_ci_tokens[sid]
-        if request == self._active_fix_ci or len(self._fix_ci_pending) >= 32:
+        displayed.nonce = None
+        if request == self._active_fix_ci or request in self._fix_ci_pending:
+            return
+        if len(self._fix_ci_pending) >= 32:
+            self._notify_fix_ci(sid, "Fix CI queue is full. Nothing sent; retry after other requests finish.")
+            self._rearm_fix_ci(sid, url)
             return
         self._fix_ci_pending[request] = None
 
@@ -429,23 +443,34 @@ class Runtime:
         del self._fix_ci_pending[request]
         sid, url = request
         self._active_fix_ci = request
+        retry = True
+        attempted_delivery = False
         try:
             snapshot = self.run_refresh(force=True, only_session=sid)
             target = fix_ci.from_snapshot(snapshot, sid, url, self.trusted_hosts)
+            retry = snapshot is None or target is not None
             if target is None:
                 self._notify_fix_ci(sid, "No verified failing checks for this checkout PR. Nothing sent.")
                 return
             if self.stopped:
                 return
+            attempted_delivery = True
             result = self.call_host(fix_ci.MESSAGE_METHOD, {"session_id": sid, "message": target.prompt()})
             if isinstance(result, dict) and result.get("disposition") in ("sent", "steered", "queued"):
                 self._notify_fix_ci(sid, f"Draft fix request {result['disposition']} to the session.", ok=True)
             else:
                 self._notify_fix_ci(sid, "Could not confirm delivery. Check the session before retrying.")
         except Exception:  # noqa: BLE001 - malformed host or snapshot must not stop the worker
-            self._notify_fix_ci(sid, "Could not confirm delivery. Check the session before retrying.")
+            message = (
+                "Could not confirm delivery. Check the session before retrying."
+                if attempted_delivery
+                else "Could not verify the checkout PR. Nothing sent."
+            )
+            self._notify_fix_ci(sid, message)
         finally:
             self._active_fix_ci = None
+            if retry and not self.stopped:
+                self._rearm_fix_ci(sid, url)
 
     def _select_pr(self, params: dict[str, Any]) -> None:
         """Point one session's pane at a different PR and repaint from cache.
@@ -526,9 +551,33 @@ class Runtime:
         for block in payload.get("blocks") or []:
             if block.get("method") == fix_ci.METHOD:
                 nonce = secrets.token_urlsafe(24)
-                self._fix_ci_tokens[sid] = (block["params"]["pr"], nonce)
                 block["params"]["nonce"] = nonce
+                self._fix_ci_tokens[sid] = _DisplayedFixCi(block["params"]["pr"], nonce, payload)
                 return
+
+    def _rearm_fix_ci(self, sid: str, url: str) -> None:
+        """Replace only the still-displayed spent action; never replay a request."""
+        displayed = self._fix_ci_tokens.get(sid)
+        if displayed is None or displayed.url != url or displayed.nonce is not None:
+            return
+        # A failed refresh may not have repainted the pane (including with
+        # polling disabled). Give the user a new single-use token to retry.
+        with contextlib.suppress(Exception):
+            payload = copy.deepcopy(displayed.payload)
+            self._bind_fix_ci_action(sid, payload)
+            self.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": next(_outbound_ids),
+                    "method": UI_STATE_SET,
+                    "params": {
+                        "slot": uistate.PANE_SLOT[0],
+                        "id": uistate.PANE_SLOT[1],
+                        "session_id": sid,
+                        "payload": payload,
+                    },
+                }
+            )
 
     def _push_snapshot(self, snapshot: dict[str, Any]) -> set[str]:
         """Emit ``ui.state.set`` for every session in the snapshot and return the

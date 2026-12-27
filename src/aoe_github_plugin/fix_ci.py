@@ -79,9 +79,12 @@ def _identity(repo: dict[str, Any], pull: dict[str, Any]) -> tuple[str, str] | N
 def target(repo: dict[str, Any], pull: dict[str, Any]) -> Target | None:
     """The exact, open checkout PR with at least one currently visible failing run."""
     identity = _identity(repo, pull)
+    fresh_urls = repo.get("fresh_pull_urls")
+    if identity is None or not isinstance(fresh_urls, list) or identity[0] not in fresh_urls:
+        return None
     checks = pull.get("checks")
     runs = checks.get("runs") if isinstance(checks, dict) else None
-    if identity is None or not isinstance(runs, list):
+    if not isinstance(runs, list):
         return None
     failing = sum(isinstance(run, dict) and run.get("state") == "failing" for run in runs)
     return Target(*identity, failing) if failing else None

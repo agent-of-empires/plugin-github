@@ -4,6 +4,7 @@ import pytest
 
 from aoe_github_plugin import main
 from aoe_github_plugin import fix_ci
+from aoe_github_plugin import refresh
 from aoe_github_plugin import uistate
 from aoe_github_plugin.hosts import GitHubHost
 
@@ -36,6 +37,7 @@ def _repo(pull=None, **changes):
         "path": "/checkout",
         "branch": "branch",
         "pulls": [_pull() if pull is None else pull],
+        "fresh_pull_urls": [PR_URL],
     } | changes
 
 
@@ -92,6 +94,8 @@ def test_exact_fork_head_and_failed_runs_show_the_action_and_safe_prompt():
         _repo(branch="different-branch"),
         _repo(repo="other-fork/project"),
         _repo(error={"kind": "timeout", "hint": "refresh failed"}),
+        _repo(fresh_pull_urls=[]),
+        _repo(fresh_pull_urls=None),
     ],
 )
 def test_no_action_or_target_for_mismatched_closed_or_nonfailing_pull(repo):
@@ -213,3 +217,51 @@ def test_forged_target_and_stale_render_token_do_not_queue_work():
     assert not rt._fix_ci_pending
     assert SID not in rt._fix_ci_tokens
     assert _actions(_snapshot(freshness={"stale": True})) == []
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_upstream_only_pull_requires_fresh_record_even_when_origin_succeeded(monkeypatch, stale):
+    origin = ("github.com", "fork", "project", "branch")
+    upstream = ("github.com", "upstream", "project", "branch")
+    result = refresh._checkout_results(
+        {origin: [origin, upstream]},
+        {
+            origin: {"pulls": [], "_stale": False},
+            upstream: {"pulls": [_pull()], "_stale": stale},
+        },
+    )[origin]
+    session = {"id": SID, "project_path": "/checkout"}
+    monkeypatch.setattr(
+        refresh,
+        "_resolve_checkouts",
+        lambda *_a, **_kw: (
+            [(session, [("/checkout", "branch")])],
+            {("/checkout", "branch"): ("github.com", "fork/project", origin)},
+            {},
+            {},
+        ),
+    )
+    monkeypatch.setattr(refresh, "_fetch_all", lambda *_a, **_kw: ({origin: result}, {}, {}))
+    snapshot = refresh.build_snapshot([session], force=True)
+    actual = snapshot["sessions"][0]
+    assert actual["freshness"]["stale"] is False
+    assert actual["repos"][0]["fresh_pull_urls"] == ([] if stale else [PR_URL])
+    assert bool(_actions(snapshot)) is not stale
+    assert (fix_ci.from_snapshot(snapshot, SID, PR_URL, {"github.com": GitHubHost.dotcom()}) is None) is stale
+
+
+def test_failed_refresh_repaints_retry_with_new_nonce_and_does_not_replay(monkeypatch):
+    sent = []
+    rt = main.Runtime(send=sent.append)
+    request = _request(rt, sent)
+    monkeypatch.setattr(rt, "run_refresh", lambda **_kwargs: None)
+    rt.call_host = lambda *_a, **_kw: pytest.fail("must not deliver an agent message")
+    rt.handle_inbound(request)
+    rt._service_ticks()
+    [pane] = [m["params"] for m in sent if m["method"] == main.UI_STATE_SET]
+    [action] = [b for b in pane["payload"]["blocks"] if b.get("method") == fix_ci.METHOD]
+    assert action["params"]["nonce"] != request["params"]["nonce"]
+    rt.handle_inbound(request)
+    assert not rt._fix_ci_pending
+    rt.handle_inbound({**request, "params": {**action["params"], "session_id": SID}})
+    assert rt._fix_ci_pending
