@@ -2616,7 +2616,7 @@ def test_large_stack_preserves_only_the_anchors_legacy_aliases(monkeypatch):
             reviews=reviews,
             updatedAt="2026-10-22T10:00:00Z" if index == 0 else "2026-10-20T10:00:00Z",
         )
-        for index in range(suggestions.MAX_PREVIOUS_IDS + 2)
+        for index in range(34)  # More members than the host's 32-alias limit.
     ]
     [item] = _fetch_items(
         monkeypatch,
@@ -2668,17 +2668,25 @@ def test_linked_issue_merge_and_split_never_move_another_issues_identity(monkeyp
         assert state == {hashlib.sha256(new["url"].encode()).hexdigest()[:24]: "dismissed/linked/auto-started"}
 
 
-def test_previous_ids_are_bounded_and_unique_across_publication():
-    past_ids = [f"old-{n}" for n in range(40)]
-    items = [
-        {"id": "first", "previous_ids": ["first", "second", past_ids[0], past_ids[0], *past_ids]},
-        {"id": "second", "previous_ids": ["first", "second", past_ids[0], "another"]},
-        {"id": "third", "previous_ids": ["second", "another"]},
-    ]
-    suggestions._bound_previous_ids(items)
-    assert items[0]["previous_ids"] == past_ids[: suggestions.MAX_PREVIOUS_IDS]
-    assert items[1]["previous_ids"] == ["another"]
-    assert "previous_ids" not in items[2]
+def test_previous_ids_are_disjoint_for_distinct_published_sources(monkeypatch):
+    own = _failing_authored_pr()
+    requested = _pr(number=43, url="https://github.com/acme/widgets/pull/43")
+    issue = _issue()
+    items = _fetch_items(
+        monkeypatch,
+        FakeClient({" author:@me": [own], " review-requested:@me": [requested], "assignee:@me": [issue]}),
+        enabled={"changes_requested", "review_requested", "assigned_issues"},
+        repos_raw="",
+        orgs_raw="",
+    )
+    by_url = {item["source_url"]: item for item in items}
+    assert set(by_url) == {own["url"], requested["url"], issue["url"]}
+    assert len(by_url[own["url"]]["previous_ids"]) == 5
+    assert len(by_url[issue["url"]]["previous_ids"]) == 3
+    assert "previous_ids" not in by_url[requested["url"]]
+    aliases = [alias for item in items for alias in item.get("previous_ids", [])]
+    assert len(set(aliases)) == len(aliases) == 8
+    assert set(aliases).isdisjoint(item["id"] for item in items)
 
 
 def test_an_item_whose_state_cannot_be_read_is_dropped(monkeypatch):

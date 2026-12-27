@@ -132,8 +132,8 @@ continue following the same source across criteria. The worker emits
 #184 for the displayed source only. The host moves dismissals, stale times,
 auto-start state and session links, deleting the previous IDs' state. Initial
 reviews and re-reviews do not alias each other: a fresh review must not inherit
-a prior phase's once-only state. Each item sends at most 32 unique previous
-IDs. A group can form or split through ordinary body references, so co-membership
+a prior phase's once-only state. An ordinary PR carries five legacy hashes and
+an issue carries three, below the host's 32-alias limit. A group can form or split through ordinary body references, so co-membership
 is not proof of shared identity, even within a stack. Rank changes that select
 a different anchor do not migrate state between members; that needs a distinct,
 persistent group identity or a host contract that distinguishes group and member

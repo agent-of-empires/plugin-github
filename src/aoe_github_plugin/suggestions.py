@@ -57,7 +57,6 @@ AUTHOR_API_VERSION = 33
 # Previous IDs are a write-on-ingest migration hint, not a persisted field (#7427).
 # The host rejects a nonempty hint unless the plugin manifest declares API 75.
 PREVIOUS_IDS_API_VERSION = 75
-MAX_PREVIOUS_IDS = 32
 # Mirrors `api_version` in aoe-plugin.toml (a test keeps the two in step). Keep
 # the payload gates so a lower declared level omits unsupported fields.
 DECLARED_API_VERSION = 75
@@ -988,7 +987,10 @@ def _legacy_previous_ids(criterion: str, kind: str, url: str) -> list[str]:
     All non-review criteria for the same source now intentionally share a URL
     ID, so a state recorded under a different old criterion also follows it.
     Review requests and re-reviews never changed their hash and must be kept
-    separate from each other as well as from ordinary PR suggestions.
+    separate from each other as well as from ordinary PR suggestions. Each
+    list has at most five distinct hashes (three for issues), below the host's
+    limit of 32. Ranking deduplicates by source URL and grouping preserves
+    only the anchor's own aliases.
     """
     if DECLARED_API_VERSION < PREVIOUS_IDS_API_VERSION or _identity_family(criterion):
         return []
@@ -2622,29 +2624,6 @@ def _merge_stacks(items: list[dict[str, Any]], viewer_login: str | None = None) 
     return merged
 
 
-def _bound_previous_ids(items: list[dict[str, Any]]) -> None:
-    """Keep the payload inside the host's whole-publication validation contract.
-
-    IDs still published have their own state, not an alias. An alias cannot be
-    repeated across items. Only the displayed source's own legacy hashes are
-    eligible for the wire's 32-ID cap, regardless of group size.
-    """
-    claimed = {item["id"] for item in items}
-    for item in items:
-        aliases = item.pop("previous_ids", [])
-        if DECLARED_API_VERSION < PREVIOUS_IDS_API_VERSION:
-            continue
-        kept: list[str] = []
-        for old in aliases:
-            if old not in claimed:
-                kept.append(old)
-                claimed.add(old)
-                if len(kept) == MAX_PREVIOUS_IDS:
-                    break
-        if kept:
-            item["previous_ids"] = kept
-
-
 def _rank(  # noqa: PLR0913 - keyword-only scope plumbing
     items: list[dict[str, Any]],
     *,
@@ -2865,7 +2844,6 @@ def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings p
     except RuntimeError as exc:
         # Defense in depth for arbitrary token formats that a generic pattern cannot know.
         raise RuntimeError(_safe_error_text(str(exc), secrets=(token,))) from exc
-    _bound_previous_ids(kept)
     for item in kept:
         # Grouping data has done its job; the host rejects a key it does not know.
         item.pop(STACK_KEY, None)
