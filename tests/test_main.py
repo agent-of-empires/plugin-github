@@ -293,7 +293,7 @@ def test_include_snoozed_is_re_resolved_on_every_list_sessions():
 
 def test_failed_config_get_keeps_snoozed_sessions_when_opted_in():
     # A transient host failure must not read as "the user turned the opt-in off":
-    # dropping the snoozed ids changes the session topology, so the fast tick would
+    # dropping the snoozed ids changes the session topology, so reconciliation would
     # run a full refresh and prune the parked rows' slots only to repaint them next
     # tick. The last value wins, and the host is still asked to keep them.
     replies = {"value": True}
@@ -314,7 +314,7 @@ def test_failed_config_get_keeps_snoozed_sessions_when_opted_in():
 
 
 def test_list_sessions_passes_its_timeout_to_the_setting_read():
-    # The fast tick's 0.5s deadline must cover the per-call config.get too, or a
+    # The reconciliation list's 0.5s deadline must cover the per-call config.get too, or a
     # wedged host stalls the tick for the 10s default and then for the list call.
     timeouts = []
 
@@ -1334,7 +1334,7 @@ def test_startup_reads_owner_accounts_before_the_first_refresh(monkeypatch):
     rows = [{"id": "a", "owner": "hobby-org", "gh_account": "home-acct"}]
     rt, _ = _accounts_runtime(rows)
     rt.stdin = iter([])
-    rt.list_sessions = lambda *_a, **_kw: None
+    rt.list_sessions = lambda *_a, **_kw: []
     seen = []
     monkeypatch.setattr(rt, "run_refresh", lambda *_a, **_kw: seen.append(rt._owner_accounts))
     monkeypatch.setattr(rt, "_refresh_suggestions", lambda *_a, **_kw: None)
@@ -1343,3 +1343,42 @@ def test_startup_reads_owner_accounts_before_the_first_refresh(monkeypatch):
     rt.run()
 
     assert seen == [(("hobby-org", "home-acct"),)]
+
+
+@pytest.mark.parametrize(
+    ("startup_lists", "interval", "delay"),
+    [
+        ([None, None], 120, main.SESSION_RETRY_SECS),
+        ([None, []], 120, main.SESSION_RECONCILE_SECS),
+        ([[]], 120, main.SESSION_RECONCILE_SECS),
+        ([None, None], 0, None),
+    ],
+)
+def test_startup_reconciliation_deadline_matches_session_list_outcome(monkeypatch, startup_lists, interval, delay):
+    # Drive the actual startup and initial host RPCs, without sleeping or
+    # contacting GitHub. Exit at the first event-loop wait.
+    now = 100.0
+    sent = []
+    rt = main.Runtime(send=sent.append)
+    replies = iter(startup_lists)
+    lists = []
+    monkeypatch.setattr(rt, "_read_stdin", lambda: None)
+    monkeypatch.setattr(main.time, "monotonic", lambda: now)
+    monkeypatch.setattr(rt, "call_host", lambda *_a, **_kw: {"value": False})
+    monkeypatch.setattr(rt, "_refresh_suggestions", lambda: None)
+    monkeypatch.setattr(rt, "_publish_checks", lambda: None)
+    monkeypatch.setattr(rt, "resolve_interval", lambda: interval)
+    monkeypatch.setattr(main.refresh, "load_snapshot", lambda: None)
+    monkeypatch.setattr(main.refresh, "save_snapshot", lambda _snapshot: None)
+    _fake_per_session_params(monkeypatch)
+
+    def list_sessions(*_args):
+        reply = next(replies)
+        lists.append(reply)
+        return reply
+
+    monkeypatch.setattr(rt, "list_sessions", list_sessions)
+    monkeypatch.setattr(rt.inbox, "get", lambda **_kwargs: main._EOF)
+    rt.run()
+    assert lists == startup_lists
+    assert rt._next_poll == (now + delay if delay is not None else None)

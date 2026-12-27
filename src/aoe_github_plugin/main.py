@@ -954,9 +954,12 @@ class Runtime:
         sessions = self.list_sessions()
         if sessions is not None:
             self._replay_cached(sessions)
-            self.run_refresh(sessions)
         else:
-            self.run_refresh()
+            # Preserve the second startup attempt, but retain its outcome to
+            # choose the initial reconciliation deadline.
+            sessions = self.list_sessions()
+        if sessions is not None:
+            self.run_refresh(sessions)
         # Suggestions do not depend on AoE sessions, so they run even with none.
         self._refresh_suggestions()
         # Checks run here, on the host's checks.run and on suggestions.refresh; no timer repeats them.
@@ -969,7 +972,8 @@ class Runtime:
         now = time.monotonic()
         self._next_network = now + self._interval + _network_jitter(self._interval) if self._interval > 0 else None
         self._next_suggestions = now + self._interval + _network_jitter(self._interval) if self._interval > 0 else None
-        self._next_poll = now + SESSION_RECONCILE_SECS if self._interval > 0 else None
+        delay = SESSION_RETRY_SECS if sessions is None else SESSION_RECONCILE_SECS
+        self._next_poll = now + delay if self._interval > 0 else None
         while not self.stopped:
             try:
                 item = self.inbox.get(timeout=self._wait_timeout())
