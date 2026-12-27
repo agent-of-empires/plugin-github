@@ -5726,6 +5726,25 @@ def test_newly_equal_credentials_do_not_share_an_old_rate_gate(tmp_path):
     assert refresh._backoff["github.com#work"]["rest"]["until"] == 0
 
 
+def test_stack_handover_keeps_stale_direct_pull_and_session_stamp():
+    held = {"pulls": [{"url": "u", "title": "cached"}], "error": None}
+    pointer = {"pulls": [{"url": "u", "stack_only": True, "stack": ["s"]}], "error": None}
+    # Both checkout origins answered fresh; only the direct upstream record is cached.
+    rows = [_row(held, stale_ids={id(held["pulls"][0])}), _row(pointer)]
+    fingerprint = (("checkout", ("github.com", "o", "r", "feature")),)
+    results = [{"_fresh": True, "_stale": False}]
+    assert refresh._session_freshness("s", fingerprint, results, "t1") == {"refreshed_at": "t1", "stale": False}
+    refresh._dedupe_session_pulls(rows)
+    assert pointer["pulls"] == []
+    assert held["pulls"][0]["stack"] == ["s"]
+    displayed_stale = any(row.served_stale(pull) for row in rows for pull in row.entry["pulls"])
+    assert displayed_stale
+    assert refresh._session_freshness("s", fingerprint, results, "t2", displayed_stale=displayed_stale) == {
+        "refreshed_at": "t1",
+        "stale": True,
+    }
+
+
 def test_mixed_fresh_origin_and_distinct_cached_upstream_does_not_advance_session_stamp(tmp_path, monkeypatch):
     sessions = _accounts_sessions(tmp_path, "https://github.com/o/r.git")
     _git(tmp_path / "ws" / "r0", "remote", "add", "upstream", "https://github.com/acme/r.git")

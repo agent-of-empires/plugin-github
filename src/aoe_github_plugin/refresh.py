@@ -2689,6 +2689,7 @@ def _place_linked_pull(row: _RepoRow, linked_by_url: dict[Any, dict[str, Any]], 
             stack = pull.get("stack")
             placed = {**direct, "stack": stack} if stack else direct
             merged.append(placed)
+            row.stale_ids.discard(id(pull))
             if linked_stale:
                 row.stale_ids.add(id(placed))
         else:
@@ -2787,17 +2788,21 @@ class _RepoRow:
         return id(pull) in self.stale_ids
 
 
-def _hand_over_stack(home: list[dict[str, Any]], url: Any, stack: Any) -> None:
+def _hand_over_stack(home: _RepoRow, url: Any, stack: Any) -> None:
     """Give ``url``'s stack map in ``home`` to a copy of that record.
 
     A stack the record already has wins unless the incoming one is longer: a
     singleton map says nothing the record does not already know.
     """
-    for position, record in enumerate(home):
+    for position, record in enumerate(home.entry["pulls"]):
         if record.get("url") != url:
             continue
         if stack and len(stack) > len(record.get("stack") or []):
-            home[position] = {**record, "stack": stack}
+            replacement = {**record, "stack": stack}
+            home.entry["pulls"][position] = replacement
+            if home.served_stale(record):
+                home.stale_ids.discard(id(record))
+                home.stale_ids.add(id(replacement))
         return
 
 
@@ -2832,7 +2837,7 @@ def _dedupe_session_pulls(rows: list[_RepoRow]) -> None:
             if url is None or winner.get(url) == index:
                 kept.append(pull)
                 continue
-            _hand_over_stack(rows[winner[url]].entry["pulls"], url, pull.get("stack"))
+            _hand_over_stack(rows[winner[url]], url, pull.get("stack"))
         row.entry["pulls"] = kept
 
 
