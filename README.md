@@ -129,13 +129,15 @@ still represents the whole grouped card. For ordinary PRs and issues, including
 mentions, assigned and new issues, the URL remains the identity, so dismissals
 continue following the same source across criteria. The worker emits
 `previous_ids` (API 75) with the old criterion-based hashes that existed before
-#184, plus current IDs of other live group members in the same identity family
-when a ranking swap changes the anchor. The host moves dismissals, stale times,
-auto-start state and session links, and ignores repeated hints after consuming
-them. Initial reviews and re-reviews do not alias each other: a fresh review
-must not inherit a prior phase's once-only state. Each item sends at most 32
-unique previous IDs, prioritizing live group members over old hashes; these
-hints only describe still-known members, not vanished ones. Its `reason` lists
+#184 for the displayed source only. The host moves dismissals, stale times,
+auto-start state and session links, deleting the previous IDs' state. Initial
+reviews and re-reviews do not alias each other: a fresh review must not inherit
+a prior phase's once-only state. Each item sends at most 32 unique previous
+IDs. A group can form or split through ordinary body references, so co-membership
+is not proof of shared identity, even within a stack. Rank changes that select
+a different anchor do not migrate state between members; that needs a distinct,
+persistent group identity or a host contract that distinguishes group and member
+state. Its `reason` lists
 the group's members (a stack base upward)
 and its draft prompt carries every member's URL and requirement in that order,
 shortening the URL list rather than the draft-only boundary if the group is too

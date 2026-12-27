@@ -2575,30 +2575,6 @@ def _anchor_index(items: list[dict[str, Any]], indices: list[int]) -> int:
     return min(indices)
 
 
-def _group_previous_ids(items: list[dict[str, Any]], indices: list[int], anchor_index: int) -> list[str]:
-    """Move state from potential earlier anchors in the same identity family.
-
-    A ranking swap can change the displayed member, including after a worker
-    restart. The other members' current IDs come first (most recent format),
-    then the pre-#184 hashes. Do not equate an initial review with a re-review:
-    otherwise a fresh re-review could inherit the initial review's auto-start.
-    """
-    if DECLARED_API_VERSION < PREVIOUS_IDS_API_VERSION:
-        return []
-    anchor = items[anchor_index]
-    family = _identity_family(anchor["criterion"])
-    members = [
-        items[index]
-        for index in indices
-        if index != anchor_index and _identity_family(items[index]["criterion"]) == family
-    ]
-    return [
-        *(member["id"] for member in members),
-        *anchor.get("previous_ids", []),
-        *(old for member in members for old in member.get("previous_ids", [])),
-    ]
-
-
 def _merge_stacks(items: list[dict[str, Any]], viewer_login: str | None = None) -> list[dict[str, Any]]:
     """One item per linked group, at the group's best-ranked position; every other item unchanged.
 
@@ -2607,10 +2583,10 @@ def _merge_stacks(items: list[dict[str, Any]], viewer_login: str | None = None) 
     own-work member (an authored PR criterion or an assigned issue), else the best-ranked one, so a
     review-side PR anchors a card only when the group holds no own work. A session
     started from it binds to the member it shows, and its id hashes that member's URL. Its reason
-    and draft prompt name every PR or issue in the group. When ranking changes, the group's other
-    live members in the same identity family are possible former anchor IDs. Emit them (plus the
-    legacy IDs) for the host to reconcile, rather than changing the displayed member's ID contract.
-    It runs after revalidation, so only members GitHub still reports as open can be former anchors.
+    and draft prompt name every PR or issue in the group. Only the displayed member's own legacy
+    IDs are carried forward. Other members' IDs are distinct identities: grouping can change via
+    untrusted references, and the host's rename permanently consumes their state. Membership
+    (including an apparent rank swap) cannot prove that state belongs to this card.
     """
     groups = _stack_groups(items)
     if not groups:
@@ -2632,9 +2608,6 @@ def _merge_stacks(items: list[dict[str, Any]], viewer_login: str | None = None) 
                 "prompt": f"{UNTRUSTED} {clamp(prompt, PROMPT_BYTES - len(UNTRUSTED) - 1)}",
             },
         }
-        previous_ids = _group_previous_ids(items, indices, anchor_index)
-        if previous_ids:
-            card["previous_ids"] = previous_ids
         if viewer_login is not None:
             card[_MEMBER_CATEGORIES_KEY] = [
                 (str(items[index].get("variables", {}).get("repo", "")), _categorize_item(items[index], viewer_login))
@@ -2653,8 +2626,8 @@ def _bound_previous_ids(items: list[dict[str, Any]]) -> None:
     """Keep the payload inside the host's whole-publication validation contract.
 
     IDs still published have their own state, not an alias. An alias cannot be
-    repeated across items. Group member IDs precede legacy hashes so the most
-    recent anchors win the budget on a stack larger than the wire's 32-ID cap.
+    repeated across items. Only the displayed source's own legacy hashes are
+    eligible for the wire's 32-ID cap, regardless of group size.
     """
     claimed = {item["id"] for item in items}
     for item in items:

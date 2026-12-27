@@ -2588,8 +2588,8 @@ def test_stack_card_id_follows_the_best_ranked_member(monkeypatch):
         assert items[0]["source_ref"] == f"acme/widgets#{newer}"
         assert items[0]["variables"]["pr_number"] == str(newer)
         assert items[0]["id"] == _rr_id(url)
-        other = 43 if newer == 42 else 42
-        assert items[0]["previous_ids"] == [_rr_id(f"https://github.com/acme/widgets/pull/{other}")]
+        # A rank change alone is not proof of persistent identity continuity.
+        assert "previous_ids" not in items[0]
 
 
 def test_old_manifest_omits_all_previous_ids_from_the_complete_snapshot(monkeypatch):
@@ -2605,40 +2605,67 @@ def test_old_manifest_omits_all_previous_ids_from_the_complete_snapshot(monkeypa
     assert all(item.get("author") == item["variables"]["author"] for item in items)
 
 
-def test_previous_ids_prioritize_member_ids_and_keep_legacy_aliases(monkeypatch):
+def test_large_stack_preserves_only_the_anchors_legacy_aliases(monkeypatch):
     reviews = {"nodes": [_review("rev", "CHANGES_REQUESTED")], "pageInfo": PAGE_DONE}
-    bottom = _authored_pr(
-        number=42,
-        url="https://github.com/acme/widgets/pull/42",
-        headRefName="part-1",
-        reviews=reviews,
-        updatedAt="2026-10-22T10:00:00Z",
-    )
-    top = _authored_pr(
-        number=43,
-        url="https://github.com/acme/widgets/pull/43",
-        headRefName="part-2",
-        baseRefName="part-1",
-        reviews=reviews,
-        updatedAt="2026-10-20T10:00:00Z",
-    )
+    prs = [
+        _authored_pr(
+            number=42 + index,
+            url=f"https://github.com/acme/widgets/pull/{42 + index}",
+            headRefName=f"part-{index}",
+            baseRefName=f"part-{index - 1}" if index else "main",
+            reviews=reviews,
+            updatedAt="2026-10-22T10:00:00Z" if index == 0 else "2026-10-20T10:00:00Z",
+        )
+        for index in range(suggestions.MAX_PREVIOUS_IDS + 2)
+    ]
     [item] = _fetch_items(
         monkeypatch,
-        FakeClient({" author:@me": [bottom, top]}),
+        FakeClient({" author:@me": prs}),
         enabled={"changes_requested"},
         repos_raw="",
         orgs_raw="",
     )
-    bottom_url, top_url = bottom["url"], top["url"]
-    assert item["id"] == hashlib.sha256(bottom_url.encode()).hexdigest()[:24]
+    anchor_url = prs[0]["url"]
+    assert item["id"] == hashlib.sha256(anchor_url.encode()).hexdigest()[:24]
     assert item["previous_ids"] == [
-        hashlib.sha256(top_url.encode()).hexdigest()[:24],
-        *(
-            hashlib.sha256(f"{criterion}:{url}".encode()).hexdigest()[:24]
-            for url in (bottom_url, top_url)
-            for criterion in (*suggestions.AUTHORED_CRITERIA, "mentioned")
-        ),
+        hashlib.sha256(f"{criterion}:{anchor_url}".encode()).hexdigest()[:24]
+        for criterion in (*suggestions.AUTHORED_CRITERIA, "mentioned")
     ]
+
+
+def test_linked_issue_merge_and_split_never_move_another_issues_identity(monkeypatch):
+    assigned = _issue(number=7)
+    new = _issue(number=8, url="https://github.com/acme/widgets/issues/8")
+    # Model three successive complete publications over the same store. Only
+    # distinct IDs named as aliases (and not published) can be renamed by AoE.
+    state = {}
+    for linked in (False, True, False):
+        new["body"] = "See #7" if linked else "Independent report"
+        items = _fetch_items(
+            monkeypatch,
+            FakeClient({"assignee:@me": [assigned], "created:>=": [new]}),
+            enabled={"assigned_issues", "new_issues"},
+            repos_raw="acme/widgets",
+            orgs_raw="",
+        )
+        by_url = {item["source_url"]: item for item in items}
+        assert set(by_url) == ({assigned["url"]} if linked else {assigned["url"], new["url"]})
+        for url, item in by_url.items():
+            # Current and historical IDs of every non-anchor are excluded.
+            assert item["previous_ids"] == [
+                hashlib.sha256(f"{criterion}:{url}".encode()).hexdigest()[:24]
+                for criterion in ("mentioned", "assigned_issues", "new_issues")
+            ]
+        # Seed state for the contributor's still-open issue after the independent
+        # publication, then exercise the host's destructive alias semantics.
+        if not state:
+            state[by_url[new["url"]]["id"]] = "dismissed/linked/auto-started"
+        current = {item["id"] for item in items}
+        for item in items:
+            for old in item["previous_ids"]:
+                if old not in current and old in state:
+                    state[item["id"]] = state.pop(old)
+        assert state == {hashlib.sha256(new["url"].encode()).hexdigest()[:24]: "dismissed/linked/auto-started"}
 
 
 def test_previous_ids_are_bounded_and_unique_across_publication():
