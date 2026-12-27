@@ -144,9 +144,10 @@ HOST_RPC_TIMEOUT = 10.0
 OWNER_ACCOUNTS_STARTUP_TIMEOUT = 0.5
 # Lifecycle notifications (host API >= 19, already covered by session.read)
 # invalidate the topology. Coalesce bursts into one authoritative sessions.list
-# rather than trusting a possibly stale event summary. Missed events, branch
-# changes and snoozes still need a reconciliation tick; idle hosts no longer
-# project their full session list every two seconds.
+# rather than trusting a possibly stale event summary. Missed events, snoozes
+# and host-reported topology changes still need a reconciliation tick; live
+# checkout-only branch changes are detected by the normal network refresh.
+# Idle hosts no longer project their full session list every two seconds.
 SESSION_EVENT_COALESCE_SECS = 0.25
 SESSION_RECONCILE_SECS = 30.0
 SESSION_RETRY_SECS = 5.0
@@ -931,7 +932,7 @@ class Runtime:
     def _wait_timeout(self) -> float | None:
         """How long the loop may block on the inbox. A flag raised while an RPC was waiting
         has no queued message to wake it, so pending work means no wait at all."""
-        if self._suggestions_refresh_due or self._checks_due:
+        if self.refresh_due or self._suggestions_refresh_due or self._checks_due:
             return 0.0
         event_due = self._session_event_due if self._next_poll is not None else None
         wakes = [t for t in (self._next_network, self._next_suggestions, self._next_poll, event_due) if t is not None]

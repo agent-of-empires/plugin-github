@@ -513,8 +513,12 @@ hundred points/hr where the pre-digest design burned its way through the entire
 5000/hr budget). Local session reconciliation is separate from network polling:
 `session.lifecycle.changed` notifications coalesce into an authoritative
 `sessions.list` read (also on changes to `include_snoozed_sessions`). A 30-second
-fallback catches missed notifications, branch changes, and snoozes, which may not
-emit lifecycle events. Only a changed workspace topology triggers a refresh.
+fallback catches missed notifications, snoozes, and host-reported workspace
+topology changes, which may not emit lifecycle events. Only a changed topology
+triggers a refresh; live checkout-only branch changes that leave the host's
+metadata unchanged are detected by the next network refresh (configured via
+`ui_refresh_secs`, 120 seconds by default plus jitter and processing time) or by
+a manual Refresh.
 A failed list leaves existing UI intact and retries after five seconds. With
 background polling enabled, the local reconciliation cadence is independent of
 `ui_refresh_secs`; setting it to `0` disables both automatic paths.

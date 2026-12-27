@@ -947,6 +947,47 @@ def test_lifecycle_event_during_list_is_not_lost(monkeypatch):
     assert rt._session_event_due is None
 
 
+@pytest.mark.parametrize("background_enabled", [True, False])
+def test_refresh_requested_during_host_rpc_wakes_loop_immediately(monkeypatch, background_enabled):
+    now = 100.0
+    monkeypatch.setattr(main.time, "monotonic", lambda: now)
+    refreshes = []
+    sent = []
+
+    def host(message):
+        sent.append(message)
+        if message.get("method") == main.CONFIG_GET:
+            rt.inbox.put({"jsonrpc": "2.0", "id": 2, "method": "github.refresh", "params": {"session_id": "second"}})
+            rt.inbox.put({"jsonrpc": "2.0", "id": message["id"], "result": {"value": False}})
+
+    rt = main.Runtime(send=host)
+    if background_enabled:
+        rt._interval = 120
+        rt._next_network = rt._next_suggestions = now + 120
+        rt._next_poll = now + main.SESSION_RECONCILE_SECS
+
+    def refresh(_sessions=None, *, force=False, only_session=None):
+        refreshes.append((force, only_session))
+        if only_session == "first":
+            assert rt.call_host(main.CONFIG_GET, {"key": main.INCLUDE_SNOOZED_SETTING_KEY}) == {"value": False}
+
+    monkeypatch.setattr(rt, "run_refresh", refresh)
+    rt.handle_inbound({"jsonrpc": "2.0", "id": 1, "method": "github.refresh", "params": {"session_id": "first"}})
+    rt._service_ticks()
+    # The second click was acknowledged and consumed by the first refresh's RPC.
+    # No queued message can wake the loop; even with all background ticks off,
+    # its pending manual refresh must be serviced without waiting.
+    assert refreshes == [(True, "first")]
+    assert any(msg.get("id") == 2 and "result" in msg for msg in sent)
+    assert rt.inbox.empty()
+    assert rt.refresh_due
+    assert rt._wait_timeout() == 0.0
+    rt._service_ticks()
+    assert refreshes == [(True, "first"), (True, "second")]
+    assert not rt.refresh_due
+    assert rt._wait_timeout() == (main.SESSION_RECONCILE_SECS if background_enabled else None)
+
+
 def test_failed_reconciliation_keeps_ui_and_retries(monkeypatch):
     rt, now, sent, lists = _reconciliation_runtime(monkeypatch, None)
     rt.handle_inbound(_lifecycle_event("deleted"))
