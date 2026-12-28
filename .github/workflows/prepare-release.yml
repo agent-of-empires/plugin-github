@@ -31,8 +31,9 @@ jobs:
       VERSION: ${{ github.event.inputs.version }}
     steps:
       # RELEASE_TOKEN (a PAT) is used so the branch push + PR open come from a
-      # real user, which is what triggers checks.yml on the release PR. A PR
-      # opened with the default GITHUB_TOKEN would not fire `pull_request` runs.
+      # real user: checks.yml then starts immediately. A PR opened with the
+      # default GITHUB_TOKEN gets its `pull_request` runs in an approval-required
+      # state instead, until a maintainer approves them.
       - uses: actions/checkout@v7
         with:
           ref: main
