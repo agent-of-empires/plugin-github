@@ -49,8 +49,8 @@ jobs:
             exit 1
           fi
           release=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --json databaseId,isDraft,isPrerelease,targetCommitish \
-            --jq 'select(.isDraft and (.isPrerelease | not)) | [.databaseId, .targetCommitish] | @tsv')
+            --json apiUrl,isDraft,isPrerelease,targetCommitish \
+            --jq 'select(.isDraft and (.isPrerelease | not)) | [(.apiUrl | split("/") | last), .targetCommitish] | @tsv')
           read -r id sha <<< "$release"
           if [[ ! "$id" =~ ^[0-9]+$ || ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
             echo "Expected a stable draft release pinned to a commit for $RELEASE_TAG." >&2
@@ -143,15 +143,11 @@ jobs:
         run: |
           set -euo pipefail
           endpoint="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
-          ref="refs/tags/$RELEASE_TAG"
           verify_draft() {
             local draft remote_commit
             draft=$(gh api "$endpoint") || return
-            remote_commit=$(git ls-remote --exit-code origin "$ref" "${ref}^{}" | awk -v ref="$ref" '
-              $2 == ref { tag = $1 }
-              $2 == ref "^{}" { peeled = $1 }
-              END { print (peeled != "" ? peeled : tag) }
-            ') || return
+            remote_commit=$(gh api -H 'Accept: application/vnd.github.sha' \
+              "repos/$GITHUB_REPOSITORY/commits/refs/tags/$RELEASE_TAG") || return
             if [[ "$remote_commit" != "$RELEASE_SHA" ]] || ! jq -e --arg tag "$RELEASE_TAG" \
               --arg sha "$RELEASE_SHA" '.draft and (.prerelease | not) and .tag_name == $tag and .target_commitish == $sha' \
               <<< "$draft" > /dev/null; then

@@ -853,9 +853,9 @@ If GitHub refuses to publish an older draft after workflow files changed on
 `main`, leave it unpublished and ask a maintainer to review the pinned release.
 
 The post-release job uses the existing `AOE_FEATURED_PR_TOKEN` to open a PR in
-Agent of Empires pinning this version in `plugins/featured.toml`. If the token
-is unset, pin the released tree by hand. The plugin is installable at this
-version once the pin merges.
+Agent of Empires pinning this version in `plugins/featured.toml`. If the job
+does not open a PR, pin the released tree by hand. Installation requires an
+AoE build that includes the merged pin.
 
 The release includes the source archive, wheel and source distribution.
 
