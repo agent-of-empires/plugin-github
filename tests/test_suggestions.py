@@ -25,13 +25,14 @@ STATE_ALIAS_RE = re.compile(
 )
 
 
-def _state_answers(query, states):
+def _state_answers(query, states, details=None):
     """One ``(repository, item)`` node per alias in a state query; absent means open.
 
     A ``DROPPED`` entry answers the way GitHub does for a deleted target: a null node and a
     path-specific error next to valid siblings.
     """
     answers, errors = {}, []
+    details = details or {}
     for index, (owner, name, number) in enumerate(STATE_ALIAS_RE.findall(query)):
         target = f"{owner}/{name}#{number}"
         state = states.get(target, "OPEN")
@@ -41,6 +42,8 @@ def _state_answers(query, states):
         node = None if state is None else {"issueState": state}
         if state == "DRAFT":
             node = {"pullState": "OPEN", "pullDraft": True}
+        if node is not None:
+            node.update(details.get(target, {}))
         answers[f"s{index}"] = {"issueOrPullRequest": node}
     return answers, errors
 
@@ -61,11 +64,13 @@ class FakeClient:
         context_pages=None,
         timeline_pages=None,
         states=None,
+        state_details=None,
         stacks=None,
     ):
         self.searches = searches or {}
         # "owner/repo#12" -> "OPEN"/"CLOSED"/"MERGED", or None for an item GitHub no longer returns.
         self.states = states or {}
+        self.state_details = state_details or {}
         self.login = login
         self.notifications = notifications if notifications is not None else []
         self.comments = comments or {}
@@ -103,7 +108,7 @@ class FakeClient:
             # selection across both fragments has to fail here the way it does on GitHub.
             if "{ state }" in query:
                 return {"errors": [{"message": "Fields 'state' conflict: the halves have different types"}]}
-            answers, errors = _state_answers(query, self.states)
+            answers, errors = _state_answers(query, self.states, self.state_details)
             return {
                 "data": {
                     "rateLimit": {"cost": 1, "remaining": 4000},
@@ -1549,7 +1554,10 @@ def test_a_not_found_timeline_continuation_drops_the_item(monkeypatch):
     issue["id"] = "ISSUE_7"
     issue["timelineItems"] = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}
     pr = _pr(body="")
-    client = FakeClient({" review-requested:@me": [pr], "assignee:@me": [issue]})
+    client = FakeClient(
+        {" review-requested:@me": [pr], "assignee:@me": [issue]},
+        state_details={"acme/widgets#7": {"id": issue["id"], "timelineItems": issue["timelineItems"]}},
+    )
     client.timeline_pages = [
         {
             "data": {"rateLimit": {"cost": 1, "remaining": 4000}, "node": None},
@@ -1935,7 +1943,10 @@ def test_any_timeline_continuation_error_drops_only_that_item(monkeypatch):
     issue["id"] = "ISSUE_7"
     issue["timelineItems"] = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}
     pr = _pr(body="")
-    client = FakeClient({" review-requested:@me": [pr], "assignee:@me": [issue]})
+    client = FakeClient(
+        {" review-requested:@me": [pr], "assignee:@me": [issue]},
+        state_details={"acme/widgets#7": {"id": issue["id"], "timelineItems": issue["timelineItems"]}},
+    )
     client.timeline_pages = [{"errors": [{"type": "INTERNAL", "message": "boom"}], "data": {"node": None}}]
     items = _fetch_items(
         monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
@@ -2003,12 +2014,149 @@ def test_grouping_queries_select_timeline_cross_references():
     assert "createdAt" not in suggestions._TIMELINE_EVENT_FIELDS
 
 
+def _paged_timeline_node(node_id):
+    return {"id": node_id, "timelineItems": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}}
+
+
+def _timeline_page(*events):
+    return {
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4000},
+            "node": {"timelineItems": {"nodes": list(events), "pageInfo": PAGE_DONE}},
+        }
+    }
+
+
+def test_timeline_only_pages_open_candidates_after_cut_and_deduplication(monkeypatch):
+    # Forty distinct nodes match two criteria. The initial result pages and
+    # revalidation both advertise continuation. Only three survive the cut.
+    count, limit = 40, 3
+    issues = [
+        _issue(number=n, url=f"https://github.com/acme/widgets/issues/{n}", **_paged_timeline_node(f"I{n}"))
+        for n in range(1, count + 1)
+    ]
+    client = FakeClient(
+        {"assignee:@me": issues, "created:>=": issues},
+        state_details={f"acme/widgets#{n}": _paged_timeline_node(f"I{n}") for n in range(1, count + 1)},
+        timeline_pages=[_timeline_page()] * (count * 2 + limit),
+    )
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"assigned_issues", "new_issues"},
+        repos_raw="acme/widgets",
+        orgs_raw="",
+        limit_raw=limit,
+    )
+    assert len(items) == limit
+    assert client.queries.count("timeline") == limit
+    assert client.node_ids == [f"I{n}" for n in range(1, limit + 1)]
+
+
+def test_timeline_pagination_is_deduplicated_by_node_id_even_if_aliases_differ(monkeypatch):
+    lower = _issue(number=7, **_paged_timeline_node("I7"))
+    upper = _issue(
+        number=7,
+        url="https://github.com/Acme/Widgets/issues/7",
+        repository={"nameWithOwner": "Acme/Widgets"},
+        **_paged_timeline_node("I7"),
+    )
+    client = FakeClient(
+        {"assignee:@me": [lower, upper]},
+        state_details={"acme/widgets#7": _paged_timeline_node("I7"), "Acme/Widgets#7": _paged_timeline_node("I7")},
+        timeline_pages=[_timeline_page()] * 4,
+    )
+    _fetch_items(monkeypatch, client, enabled={"assigned_issues"}, repos_raw="", orgs_raw="")
+    assert client.queries.count("timeline") == 1
+    assert client.node_ids == ["I7"]
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_mention_enrichment_defers_continuation_until_after_cut(monkeypatch, limit):
+    review = _pr(number=43, url="https://github.com/acme/widgets/pull/43")
+    client = FakeClient(
+        {"review-requested:@me": [review]},
+        notifications=[
+            _notification(
+                subject={
+                    "type": "PullRequest",
+                    "title": "Mention",
+                    "url": "https://api.github.com/repos/acme/widgets/pulls/42",
+                }
+            )
+        ],
+        state_details={"acme/widgets#42": _paged_timeline_node("PR42")},
+        timeline_pages=[_timeline_page()],
+    )
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested", "mentioned"},
+        repos_raw="",
+        orgs_raw="",
+        limit_raw=limit,
+    )
+    assert len(items) == limit
+    assert client.queries.count("states") == 2  # one mention lookup, one remaining candidate query
+    assert client.queries.count("timeline") == limit - 1
+    if limit == 2:
+        assert client.node_ids == ["PR42"]
+        assert client.queries.index("timeline") > max(
+            i for i, method in enumerate(client.queries) if method == "states"
+        )
+
+
+def test_closed_candidate_does_not_spend_timeline_budget(monkeypatch):
+    issue = _issue(**_paged_timeline_node("I7"))
+    client = FakeClient(
+        {"assignee:@me": [issue]},
+        states={"acme/widgets#7": "CLOSED"},
+        state_details={"acme/widgets#7": _paged_timeline_node("I7")},
+    )
+    assert _fetch_items(monkeypatch, client, enabled={"assigned_issues"}, repos_raw="", orgs_raw="") == []
+    assert "timeline" not in client.queries
+
+
+def test_unavailable_timeline_is_not_retried_for_duplicate_node(monkeypatch):
+    lower = _issue(number=7, **_paged_timeline_node("I7"))
+    upper = _issue(
+        number=7,
+        url="https://github.com/Acme/Widgets/issues/7",
+        repository={"nameWithOwner": "Acme/Widgets"},
+        **_paged_timeline_node("I7"),
+    )
+    client = FakeClient(
+        {"assignee:@me": [lower, upper]},
+        state_details={"acme/widgets#7": _paged_timeline_node("I7"), "Acme/Widgets#7": _paged_timeline_node("I7")},
+        timeline_pages=[{"data": {"node": None}}],
+    )
+    assert _fetch_items(monkeypatch, client, enabled={"assigned_issues"}, repos_raw="", orgs_raw="") == []
+    assert client.node_ids == ["I7"]
+
+
+def test_rate_limited_timeline_stops_refresh_and_arms_graphql_gate(monkeypatch):
+    issue = _issue(**_paged_timeline_node("I7"))
+    client = FakeClient(
+        {"assignee:@me": [issue]},
+        state_details={"acme/widgets#7": _paged_timeline_node("I7")},
+        timeline_pages=[{"data": {"rateLimit": {"remaining": 0}, "node": None}}],
+    )
+    armed = []
+    monkeypatch.setattr(refresh, "arm_backoff", lambda api, _reset_at=None: armed.append(api))
+    with pytest.raises(RuntimeError, match="rate limit"):
+        _fetch_items(monkeypatch, client, enabled={"assigned_issues"}, repos_raw="", orgs_raw="")
+    assert set(armed) == {"graphql"}
+
+
 def test_a_timeline_link_on_a_later_page_groups_the_items(monkeypatch):
     issue = _issue(number=7, body="")
     issue["id"] = "ISSUE_7"
     issue["timelineItems"] = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}
     pr = _pr(body="")
-    client = FakeClient({" review-requested:@me": [pr], "assignee:@me": [issue]})
+    client = FakeClient(
+        {" review-requested:@me": [pr], "assignee:@me": [issue]},
+        state_details={"acme/widgets#7": {"id": issue["id"], "timelineItems": issue["timelineItems"]}},
+    )
     client.timeline_pages = [
         {
             "data": {
@@ -2051,7 +2199,10 @@ def test_a_timeline_continuation_that_returns_null_drops_the_item(monkeypatch):
     issue["id"] = "ISSUE_7"
     issue["timelineItems"] = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}
     pr = _pr(body="")
-    client = FakeClient({" review-requested:@me": [pr], "assignee:@me": [issue]})
+    client = FakeClient(
+        {" review-requested:@me": [pr], "assignee:@me": [issue]},
+        state_details={"acme/widgets#7": {"id": issue["id"], "timelineItems": issue["timelineItems"]}},
+    )
     # The first (and only) timeline continuation page returns no node (deleted target).
     client.timeline_pages = [{"data": {"rateLimit": {"cost": 1, "remaining": 4000}, "node": None}}]
     items = _fetch_items(
