@@ -2600,6 +2600,7 @@ def _place_linked_pull(row: _RepoRow, linked_by_url: dict[Any, dict[str, Any]], 
             stack = pull.get("stack")
             placed = {**direct, "stack": stack} if stack else direct
             merged.append(placed)
+            row.stale_ids.discard(id(pull))
             if linked_stale:
                 row.stale_ids.add(id(placed))
         else:
@@ -2696,17 +2697,21 @@ class _RepoRow:
         return id(pull) in self.stale_ids
 
 
-def _hand_over_stack(home: list[dict[str, Any]], url: Any, stack: Any) -> None:
+def _hand_over_stack(home: _RepoRow, url: Any, stack: Any) -> None:
     """Give ``url``'s stack map in ``home`` to a copy of that record.
 
     A stack the record already has wins unless the incoming one is longer: a
     singleton map says nothing the record does not already know.
     """
-    for position, record in enumerate(home):
+    for position, record in enumerate(home.entry["pulls"]):
         if record.get("url") != url:
             continue
         if stack and len(stack) > len(record.get("stack") or []):
-            home[position] = {**record, "stack": stack}
+            replacement = {**record, "stack": stack}
+            home.entry["pulls"][position] = replacement
+            if home.served_stale(record):
+                home.stale_ids.discard(id(record))
+                home.stale_ids.add(id(replacement))
         return
 
 
@@ -2741,8 +2746,18 @@ def _dedupe_session_pulls(rows: list[_RepoRow]) -> None:
             if url is None or winner.get(url) == index:
                 kept.append(pull)
                 continue
-            _hand_over_stack(rows[winner[url]].entry["pulls"], url, pull.get("stack"))
+            _hand_over_stack(rows[winner[url]], url, pull.get("stack"))
         row.entry["pulls"] = kept
+
+
+def _record_fresh_pull_urls(rows: list[_RepoRow]) -> None:
+    """Expose the provenance of the final displayed records to guarded actions."""
+    for row in rows:
+        row.entry["fresh_pull_urls"] = [
+            pull["url"]
+            for pull in row.entry["pulls"]
+            if isinstance(pull.get("url"), str) and not row.served_stale(pull)
+        ]
 
 
 def _stale_record_ids(entry: dict[str, Any], *, stale: bool, cached_urls: Any) -> set[int]:
@@ -2777,11 +2792,14 @@ def _checkout_results(
         for candidate in candidates:
             source = fetched[candidate]
             for pull in source.get("pulls", []):
-                pulls[pull["url"]] = pull
+                url = pull["url"]
                 if source.get("_stale"):
-                    cached.add(pull["url"])
+                    cached.add(url)
+                    if url in answered:
+                        continue
                 else:
-                    answered.add(pull["url"])
+                    answered.add(url)
+                pulls[url] = pull
         result = _pulls_result(list(pulls.values()), fresh=not origin.get("_stale"), stale=bool(origin.get("_stale")))
         if origin.get("error"):
             result["error"] = origin["error"]
@@ -2986,6 +3004,7 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
         # kept once, by the row that answered most recently, whichever path put
         # the copies there.
         _dedupe_session_pulls(rows)
+        _record_fresh_pull_urls(rows)
         fingerprint = _session_fingerprint(session_keys)
         # Each role reads its own result map: a checkout's verdict under a key is
         # this Session's only when it checks that key out, and a link's only when
