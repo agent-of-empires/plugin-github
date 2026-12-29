@@ -181,8 +181,8 @@ jobs:
             any($assets[]; (.id | tostring) == $id and .state == "uploaded"))' "${uploaded[@]}" <<< "$draft" > /dev/null
           jq -r '.body // ""' <<< "$draft" > RELEASE_NOTES.md
           cat RELEASE_METADATA.md >> RELEASE_NOTES.md
-          # With the exact tag already present, this target does not create or move it.
-          gh api -X PATCH "$endpoint" -f target_commitish=main -F draft=false -F body=@RELEASE_NOTES.md \
+          gh api -X PATCH "$endpoint" -f tag_name="$RELEASE_TAG" \
+            -f target_commitish="$RELEASE_SHA" -F draft=false -F body=@RELEASE_NOTES.md \
             | jq -e --arg tag "$RELEASE_TAG" 'select((.draft | not) and .tag_name == $tag).html_url'
 
   featured-pr:

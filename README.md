@@ -849,6 +849,8 @@ applies before publication. GitHub Actions checks that exact commit, then
 uploads the release assets and publishes. If checks or upload fail, retry the
 unpublished draft with `gh workflow run release.yml --ref main -f tag=vX.Y.Z`.
 Do not move release tags.
+If GitHub refuses to publish an older draft after workflow files changed on
+`main`, leave it unpublished and ask a maintainer to review the pinned release.
 
 The post-release job uses the existing `AOE_FEATURED_PR_TOKEN` to open a PR in
 Agent of Empires pinning this version in `plugins/featured.toml`. If the token
