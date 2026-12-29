@@ -840,17 +840,22 @@ token; the owner mapping currently only routes session and checkout lookups.
 
 ## Releases
 
-Tagging `vX.Y.Z` runs the checks and publishes a GitHub Release with a source
-archive and its content hash (`.github/workflows/release.yml`). On a successful
-publish the `featured-pr` job then opens a PR on `agent-of-empires/agent-of-empires`
-that pins the release's source tree hash in `plugins/featured.toml`, marking it
-trusted. It no-ops if the version is already pinned.
+Release Please opens a PR with the next version and changelog. If GitHub
+requests approval to run the bot's checks, select **Approve workflows to run**
+on the latest commit. Review the versions and changelog and merge after CI passes.
 
-That job needs an `AOE_FEATURED_PR_TOKEN` secret (a fine-scoped PAT or App token
-with contents and pull-request write on `agent-of-empires/agent-of-empires`); it
-is skipped with a warning if the secret is unset. It runs behind the
-required-reviewer `release` environment, so it waits for maintainer approval
-before the cross-repo PR opens.
+The merge tags the release commit and creates a draft. The `release` environment
+applies before publication. GitHub Actions checks that exact commit, then
+uploads the release assets and publishes. If checks or upload fail, retry the
+unpublished draft with `gh workflow run release.yml --ref main -f tag=vX.Y.Z`.
+Do not move release tags.
+
+The post-release job uses the existing `AOE_FEATURED_PR_TOKEN` to open a PR in
+Agent of Empires pinning this version in `plugins/featured.toml`. If the token
+is unset, pin the released tree by hand. The plugin is installable at this
+version once the pin merges.
+
+The release includes the source archive, wheel and source distribution.
 
 ## Discovery
 

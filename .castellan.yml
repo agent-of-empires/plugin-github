@@ -21,15 +21,16 @@ paths:
     - Cargo.toml
   release:
     - .github/workflows/release.yml
-    - .github/workflows/prepare-release.yml
-    - .github/workflows/tag-release-pr.yml
+    - .github/workflows/release-please.yml
+    - .release-please-manifest.json
+    - release-please-config.json
 
 teams:
   maintainers: maintainers
   protected: protected
 
 skip_branches:
-  - release-staging/*
+
   - release-plz-*
 
 prompt:
