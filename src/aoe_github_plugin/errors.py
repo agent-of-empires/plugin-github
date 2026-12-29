@@ -88,6 +88,13 @@ class AccountTokenError(GitHubAuthError):
         )
 
 
+class OwnerAccountsUnavailableError(GitHubError):
+    kind = "owner_accounts_unavailable"
+
+    def __init__(self) -> None:
+        super().__init__("Could not load the GitHub owner-account mapping. Refresh the plugin and try again.")
+
+
 class NetworkError(GitHubError):
     kind = "network"
 

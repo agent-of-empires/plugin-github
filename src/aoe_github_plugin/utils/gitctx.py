@@ -98,13 +98,91 @@ def _public_gh_environment(path: str) -> dict[str, str]:
     return env
 
 
-def gh_pr_repository(path: str) -> tuple[str, str] | None:
+def gh_configured_base(path: str) -> tuple[str, str] | None:
+    """One unambiguous locally configured gh base, without a network lookup.
+
+    gh honors remote.<name>.gh-resolved before its implicit remote/parent
+    inference. In account-routing mode we cannot safely let it infer a target
+    using an arbitrary credential, so only an explicit public base qualifies.
+    """
+    try:
+        command = subprocess.run(
+            ["git", "-C", path, "config", "--get-regexp", r"^remote\..*\.gh-resolved$"],
+            env=checkout_environment(),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        rows = command.stdout.splitlines()
+        if command.returncode or len(rows) != 1:
+            return None
+        key, value = rows[0].split(maxsplit=1)
+        remote = key.removeprefix("remote.").removesuffix(".gh-resolved")
+        command = subprocess.run(
+            ["git", "-C", path, "remote", "get-url", remote],
+            env=checkout_environment(),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        parts = remote_parts(command.stdout) if not command.returncode else None
+        if parts is None or parts[0] != "github.com":
+            return None
+        if value == "base":
+            return parts[1], parts[2]
+        if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", value):
+            return None
+        owner, repo = value.split("/", 1)
+        return (owner, repo) if repo not in {".", ".."} else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+
+
+def _gh_pr_args(repository: tuple[str, str] | None, head: tuple[str, str] | None, *, mapped: bool) -> list[str]:
+    args = ["gh", "pr", "view", "--json", "url,state"]
+    if repository is not None:
+        repo = "/".join(repository)
+        if (
+            not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo)
+            or repository[1] in {".", ".."}
+            or head is None
+            or not re.fullmatch(r"[A-Za-z0-9-]+", head[0])
+            or not head[1]
+            or head[1].startswith("/")
+            or any(c in head[1] for c in ":\r\n")
+        ):
+            raise GhDiscoveryError
+        # --repo and an explicit owner:branch selector prevent gh from
+        # consulting its implicit parent/default target or branch config.
+        args += ["--repo", f"github.com/{repo}", "--", f"{head[0]}:{head[1]}"]
+    elif mapped or head is not None:
+        raise GhDiscoveryError
+    return args
+
+
+def gh_pr_repository(
+    path: str,
+    *,
+    token: str | None = None,
+    repository: tuple[str, str] | None = None,
+    head: tuple[str, str] | None = None,
+) -> tuple[str, str] | None:
     """Return the open PR destination, or None for a confirmed closed PR."""
     try:
+        env = _public_gh_environment(path)
+        args = _gh_pr_args(repository, head, mapped=token is not None)
+        if token is not None:
+            # The mapped credential is scoped to the verified github.com
+            # checkout; never switch the user's active gh account or put a
+            # token in argv, and don't inherit a competing environment token.
+            env.pop("GITHUB_TOKEN", None)
+            env["GH_TOKEN"] = token
         proc = subprocess.run(
-            ["gh", "pr", "view", "--json", "url,state"],
+            args,
             cwd=path,
-            env=_public_gh_environment(path),
+            env=env,
             capture_output=True,
             text=True,
             timeout=5,
@@ -127,7 +205,12 @@ def gh_pr_repository(path: str) -> tuple[str, str] | None:
     match = re.fullmatch(r"https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/pull/[1-9][0-9]*", url)
     if not match or match[2] in {".", ".."}:
         raise GhDiscoveryError
-    return match[1], match[2]
+    result_repo = (match[1], match[2])
+    if repository is not None and tuple(part.casefold() for part in result_repo) != tuple(
+        part.casefold() for part in repository
+    ):
+        raise GhDiscoveryError
+    return result_repo
 
 
 def remote_owner_repos(path: str, trusted: dict[str, GitHubHost] | None = None) -> list[tuple[GitHubHost, str, str]]:

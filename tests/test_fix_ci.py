@@ -134,6 +134,7 @@ def test_worker_refreshes_only_target_and_sends_one_bounded_message(monkeypatch,
     def build(sessions, *, force, **_kwargs):
         assert sessions == [{"id": SID}]
         assert force is True
+        assert _kwargs["settings"].owner_accounts == (("fork", "work"),)
         calls.append("fresh")
         return _snapshot()
 
@@ -147,6 +148,8 @@ def test_worker_refreshes_only_target_and_sends_one_bounded_message(monkeypatch,
             # The host can deliver a duplicate click while the RPC is waiting.
             rt.handle_inbound(request)
             return {"disposition": disposition} if disposition else None
+        if method == main.CONFIG_GET and params["key"] == main.OWNER_ACCOUNTS_SETTING_KEY:
+            return {"value": [{"owner": "fork", "gh_account": "work"}]}
         return {"value": True}
 
     rt.call_host = host
@@ -244,7 +247,9 @@ def test_upstream_only_pull_requires_fresh_record_even_when_origin_succeeded(mon
     monkeypatch.setattr(refresh, "_fetch_all", lambda *_a, **_kw: ({origin: result}, {}, {}))
     snapshot = refresh.build_snapshot([session], force=True)
     actual = snapshot["sessions"][0]
-    assert actual["freshness"]["stale"] is False
+    # The merged account-routing fix marks a session stale when any winning
+    # displayed pull was served from cache, even with a fresh origin response.
+    assert actual["freshness"]["stale"] is stale
     assert actual["repos"][0]["fresh_pull_urls"] == ([] if stale else [PR_URL])
     assert bool(_actions(snapshot)) is not stale
     assert (fix_ci.from_snapshot(snapshot, SID, PR_URL, {"github.com": GitHubHost.dotcom()}) is None) is stale
@@ -341,3 +346,31 @@ def test_worker_distinguishes_definite_refusal_from_unknown_delivery(monkeypatch
     assert "raw host error" not in notice["body"]
     if definite:
         assert error["data"]["kind"] in notice["body"]
+
+
+def test_fix_ci_cannot_refresh_or_deliver_until_owner_mapping_is_known(monkeypatch):
+    sent = []
+    rt = main.Runtime(send=sent.append)
+    request = _request(rt, sent)
+    monkeypatch.setattr(rt, "list_sessions", lambda: [{"id": SID}])
+    monkeypatch.setattr(main.refresh, "build_snapshot", lambda *_a, **_kw: pytest.fail("unknown account routing"))
+    calls = []
+
+    def host(method, params, timeout=None):
+        calls.append((method, params))
+        assert method == main.CONFIG_GET
+        if params["key"] == main.OWNER_ACCOUNTS_SETTING_KEY:
+            assert timeout == main.HOST_RPC_TIMEOUT
+            return None
+        return {"value": False}
+
+    rt.call_host = host
+    rt.handle_inbound(request)
+    rt._service_ticks()
+    assert len(calls) == 1
+    assert rt._owner_accounts is None
+    [notice] = [message["params"] for message in sent if message["method"] == main.UI_NOTIFY]
+    assert "Nothing sent" in notice["body"]
+    assert not rt._fix_ci_pending
+    rt.handle_inbound(request)
+    assert not rt._fix_ci_pending
