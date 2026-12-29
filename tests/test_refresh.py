@@ -5493,6 +5493,59 @@ def test_empty_owner_accounts_keeps_one_token_per_host(tmp_path):
     assert snap["auth"]["github.com"]["present"] is True
 
 
+def test_gh_destination_uses_explicit_base_owner_and_isolates_remapped_accounts(tmp_path, monkeypatch):
+    checkout = tmp_path / "repo"
+    _make_repo(checkout, remote="https://github.com/origin/r.git")
+    _git(checkout, "remote", "add", "upstream", "https://github.com/other/r.git")
+    calls = []
+
+    def lookup(_path, *, token=None, repository=None, head=None):
+        calls.append((token, repository, head))
+        return repository
+
+    monkeypatch.setattr(refresh.gh_cache, "gh_pr_repository", lookup)
+    path = str(checkout)
+    env = _AccountsEnv(accounts={"work": "work-tok", "home": "home-tok"})
+    accounts = (("origin", "work"), ("other", "home"))
+
+    def resolve(mapping):
+        return refresh._gh_destination(
+            path, "feature", host="github.com", force=False, accounts=mapping, origin=("origin", "r"), env=env
+        )
+
+    # gh would implicitly prefer the upstream; without local proof, skip it.
+    assert resolve(accounts) is None
+    assert calls == []
+    # A configured parent that is not a remote is still safe with an explicit target and selector.
+    _git(checkout, "config", "remote.origin.gh-resolved", "other/parent")
+    assert resolve(accounts) == ("other", "parent")
+    assert resolve(accounts) == ("other", "parent")
+    assert calls == [("home-tok", ("other", "parent"), ("origin", "feature"))]
+    assert resolve((("origin", "work"), ("other", "work"))) == ("other", "parent")
+    assert calls[-1] == ("work-tok", ("other", "parent"), ("origin", "feature"))
+    assert resolve((("origin", "work"), ("other", "missing"))) is None
+    assert len(calls) == 2  # never fall back to the default token
+
+
+def test_failed_remapped_account_does_not_expose_another_accounts_cached_pulls(tmp_path):
+    sessions = _accounts_sessions(tmp_path, "https://github.com/acme/r.git")
+    transport = _identity_transport([])
+    refresh.build_snapshot(
+        sessions, env=_AccountsEnv(accounts={"work": "work-tok"}), transport=transport, settings=_WORK_ONLY
+    )
+    snap = refresh.build_snapshot(
+        sessions,
+        env=_AccountsEnv(),
+        transport=transport,
+        settings=refresh.SnapshotSettings(owner_accounts=(("acme", "home"),)),
+        force=True,
+    )
+    row = _rows_by_repo(snap)["acme/r"]
+    assert row["pulls"] == []
+    assert row["error"]["kind"] == "account_token"
+    assert row["account"] == "home"
+
+
 def test_mapped_owners_share_one_identity_and_fetch_with_its_token(tmp_path):
     sessions = _accounts_sessions(
         tmp_path,
@@ -5523,6 +5576,46 @@ def test_mapped_owners_share_one_identity_and_fetch_with_its_token(tmp_path):
         "acme-labs/r": 2,
         "o/r": 1,
     }
+
+
+def test_failed_account_stale_duplicate_cannot_replace_fresh_pull_in_checkout():
+    origin = ("github.com", "o", "r", "o", "feature")
+    upstream = ("github.com", "acme", "r", "o", "feature")
+    key = ("github.com", "o", "r", "feature")
+    url = "https://github.com/acme/r/pull/7"
+    result = refresh._checkout_results(
+        {key: [origin, upstream]},
+        {
+            origin: {"pulls": [{"url": url, "title": "fresh"}], "_fresh": True, "_stale": False},
+            upstream: {
+                "pulls": [{"url": url, "title": "stale"}],
+                "_fresh": False,
+                "_stale": True,
+                "error": {"kind": "account_token"},
+            },
+        },
+    )[key]
+    assert result["pulls"] == [{"url": url, "title": "fresh"}]
+    assert result["_cached_urls"] == set()
+    assert "error" not in result
+
+
+def test_transient_mapped_token_failure_keeps_only_its_cached_pulls_and_error(tmp_path):
+    sessions = _accounts_sessions(tmp_path, "https://github.com/acme/r.git", "https://github.com/o/r.git")
+    requests = []
+    transport = _identity_transport(requests)
+    refresh.build_snapshot(
+        sessions, env=_AccountsEnv(accounts={"work": "work-tok"}), transport=transport, settings=_WORK_ONLY
+    )
+    before = len(requests)
+    snap = refresh.build_snapshot(sessions, env=_AccountsEnv(), transport=transport, settings=_WORK_ONLY, force=True)
+    rows = _rows_by_repo(snap)
+    assert [pull["number"] for pull in rows["acme/r"]["pulls"]] == [2]
+    assert rows["acme/r"]["error"]["kind"] == "account_token"
+    assert [pull["number"] for pull in rows["o/r"]["pulls"]] == [1]
+    assert rows["o/r"]["error"] is None
+    assert snap["sessions"][0]["freshness"]["stale"] is True
+    assert not [request for request in requests[before:] if request.owner == "acme"]
 
 
 def test_mapped_origin_without_a_token_never_falls_back_to_the_default_token(tmp_path):
@@ -5592,6 +5685,100 @@ def test_one_identitys_rate_limit_does_not_stop_another_on_the_same_host(tmp_pat
     row = _rows_by_repo(snap)["o/r"]
     assert row["error"] is None
     assert [pull["number"] for pull in row["pulls"]] == [1]
+
+
+@pytest.mark.parametrize("limit", ["rest", "graphql", "budget", "stack"])
+def test_equal_default_and_mapped_credentials_share_rate_gate_not_caches(tmp_path, limit):
+    sessions = _accounts_sessions(tmp_path, "https://github.com/acme/r.git", "https://github.com/o/r.git")
+    env = _AccountsEnv(accounts={"work": "default-tok"})
+    requests = []
+    transport = _identity_transport(requests, limit=limit, limited=("default-tok",))
+    refresh.build_snapshot(sessions, env=env, transport=transport, settings=_WORK_ONLY)
+    kind = "graphql" if limit == "budget" else limit
+    assert {request.owner for request in requests if request.kind == kind} == {"o"}
+    # The next refresh retains both scope gates, rather than retrying under a different label.
+    before = len(requests)
+    refresh.build_snapshot(sessions, env=env, transport=transport, settings=_WORK_ONLY, force=True)
+    assert not [request for request in requests[before:] if request.kind == kind]
+
+
+def test_newly_equal_credentials_do_not_share_an_old_rate_gate(tmp_path):
+    sessions = _accounts_sessions(tmp_path, "https://github.com/acme/r.git", "https://github.com/o/r.git")
+    requests = []
+    transport = _identity_transport(requests, limit="rest", limited=("default-tok",))
+    refresh.build_snapshot(
+        sessions, env=_AccountsEnv(accounts={"work": "work-tok"}), transport=transport, settings=_WORK_ONLY
+    )
+    assert refresh._backoff["github.com"]["rest"]["until"] > time.monotonic()
+    assert refresh._backoff["github.com#work"]["rest"]["until"] == 0
+    before = len(requests)
+    # Default switches to the mapped account's healthy token: its old scope
+    # remains backed off, but must not contaminate the now-equal mapped scope.
+    snap = refresh.build_snapshot(
+        sessions,
+        env=_AccountsEnv(defaults={"github.com": "work-tok"}, accounts={"work": "work-tok"}),
+        transport=transport,
+        settings=_WORK_ONLY,
+        force=True,
+    )
+    assert any(request.owner == "acme" and request.kind == "rest" for request in requests[before:])
+    assert _rows_by_repo(snap)["acme/r"]["error"] is None
+    assert refresh._backoff["github.com#work"]["rest"]["until"] == 0
+
+
+def test_stack_handover_keeps_stale_direct_pull_and_session_stamp():
+    held = {"pulls": [{"url": "u", "title": "cached"}], "error": None}
+    pointer = {"pulls": [{"url": "u", "stack_only": True, "stack": ["s"]}], "error": None}
+    # Both checkout origins answered fresh; only the direct upstream record is cached.
+    rows = [_row(held, stale_ids={id(held["pulls"][0])}), _row(pointer)]
+    fingerprint = (("checkout", ("github.com", "o", "r", "feature")),)
+    results = [{"_fresh": True, "_stale": False}]
+    assert refresh._session_freshness("s", fingerprint, results, "t1") == {"refreshed_at": "t1", "stale": False}
+    refresh._dedupe_session_pulls(rows)
+    assert pointer["pulls"] == []
+    assert held["pulls"][0]["stack"] == ["s"]
+    displayed_stale = any(row.served_stale(pull) for row in rows for pull in row.entry["pulls"])
+    assert displayed_stale
+    assert refresh._session_freshness("s", fingerprint, results, "t2", displayed_stale=displayed_stale) == {
+        "refreshed_at": "t1",
+        "stale": True,
+    }
+
+
+def test_mixed_fresh_origin_and_distinct_cached_upstream_does_not_advance_session_stamp(tmp_path, monkeypatch):
+    sessions = _accounts_sessions(tmp_path, "https://github.com/o/r.git")
+    _git(tmp_path / "ws" / "r0", "remote", "add", "upstream", "https://github.com/acme/r.git")
+    monkeypatch.setattr(refresh, "_remote_repos", _configured_remotes)
+    stale = False
+
+    def fetch_all(destinations, *_args, **_kwargs):
+        key = next(iter(destinations))
+        origin, upstream = ("github.com", "o", "r", "o", "feature"), ("github.com", "acme", "r", "o", "feature")
+        pulled = {
+            origin: {
+                "pulls": [{"number": 1, "url": "https://github.com/o/r/pull/1", "state": "open"}],
+                "_fresh": True,
+                "_stale": False,
+            },
+            upstream: {
+                "pulls": [{"number": 2, "url": "https://github.com/acme/r/pull/2", "state": "open"}],
+                "_fresh": not stale,
+                "_stale": stale,
+            },
+        }
+        if stale:
+            pulled[upstream]["error"] = {"kind": "account_token"}
+        return refresh._checkout_results({key: [origin, upstream]}, pulled), {}, {"github.com": True}
+
+    monkeypatch.setattr(refresh, "_fetch_all", fetch_all)
+    monkeypatch.setattr(refresh, "_utc_now_iso", lambda: "2026-10-01T10:00:00Z")
+    first = refresh.build_snapshot(sessions, env=_AccountsEnv(), settings=_WORK_ONLY)
+    assert first["sessions"][0]["freshness"]["stale"] is False
+    stale = True
+    monkeypatch.setattr(refresh, "_utc_now_iso", lambda: "2026-10-01T11:00:00Z")
+    second = refresh.build_snapshot(sessions, env=_AccountsEnv(), settings=_WORK_ONLY, force=True)
+    assert {p["number"] for p in second["sessions"][0]["repos"][0]["pulls"]} == {1, 2}
+    assert second["sessions"][0]["freshness"] == {"refreshed_at": "2026-10-01T10:00:00Z", "stale": True}
 
 
 def test_rate_limit_notice_names_the_account_not_the_internal_key(tmp_path):
@@ -5724,7 +5911,9 @@ def test_numbered_lookups_of_a_mapped_owner_use_its_token(tmp_path, via):
     assert 7 in [pull["number"] for pull in snap["sessions"][0]["repos"][0]["pulls"]]
 
 
-@pytest.mark.parametrize(("via", "numbers", "error_kind"), [("checkout", [], "account_token"), ("link", [7], None)])
+@pytest.mark.parametrize(
+    ("via", "numbers", "error_kind"), [("checkout", [7], "account_token"), ("link", [2, 7], "account_token")]
+)
 def test_numbered_lookups_of_a_signed_out_mapped_owner_make_no_request(tmp_path, via, numbers, error_kind):
     sessions = _numbered_accounts_session(tmp_path, via)
     requests = []

@@ -19,6 +19,7 @@ def _runtime():
     sent: list = []
     rt = m.Runtime(send=sent.append)
     rt.call_host = _const({"value": True})
+    rt._owner_accounts = ()  # previously acknowledged empty mapping
     return rt, sent
 
 
@@ -102,6 +103,7 @@ def test_fast_poll_retries_removal_after_transient_send_failure(tmp_path, monkey
 
     rt = m.Runtime(send=send)
     rt.call_host = _const(None)
+    rt._owner_accounts = ()  # previously acknowledged empty mapping
     rt.run_refresh(sessions=[{"id": "gone", "project_path": str(tmp_path)}])
     assert (uistate.PANE_SLOT[0], uistate.PANE_SLOT[1]) in visible_slots
     rt.list_sessions = _const([])

@@ -3,6 +3,7 @@
 import os
 import sys
 import json
+import threading
 import subprocess
 
 import httpx
@@ -100,7 +101,7 @@ def _runtime_with_snapshot(monkeypatch, snapshot):
     capture sink for the messages it sends."""
     sent = []
     rt = main.Runtime(send=sent.append)
-    rt.call_host = lambda *_a, **_kw: {"value": True}
+    rt.call_host = lambda _method, params, **_kw: {"value": None if params.get("key") == "owner_accounts" else True}
 
     def fake_build_snapshot(sessions, force=False, **_kwargs):
         out = {"sessions": [], "version": 2, "auth": {"github.com": {"present": True}}}
@@ -203,7 +204,7 @@ def test_required_checks_setting_reaches_refresh(monkeypatch):
     monkeypatch.setattr(main.refresh, "build_snapshot", spy_build_snapshot)
     rt = main.Runtime(send=lambda _m: None)
     rt._required_checks_only = True
-    rt.call_host = lambda *_a, **_kw: {"value": True}
+    rt.call_host = lambda _method, params, **_kw: {"value": None if params.get("key") == "owner_accounts" else True}
     rt.run_refresh(sessions=[])
     assert seen == [True]
 
@@ -218,7 +219,7 @@ def test_ignore_bot_approval_recommendations_setting_reaches_refresh(monkeypatch
     monkeypatch.setattr(main.refresh, "build_snapshot", spy_build_snapshot)
     rt = main.Runtime(send=lambda _m: None)
     # Opt-in: enabling the setting (config returns True) must reach SnapshotSettings.
-    rt.call_host = lambda *_a, **_kw: {"value": True}
+    rt.call_host = lambda _method, params, **_kw: {"value": None if params.get("key") == "owner_accounts" else True}
     rt.run_refresh(sessions=[])
     assert seen == [True]
 
@@ -371,7 +372,7 @@ def test_snoozed_session_keeps_its_row_badge_and_row_column_when_opted_in(monkey
 
     def fake_call_host(method, params, **_kw):
         if method == main.CONFIG_GET:
-            return {"value": True}
+            return {"value": None if params.get("key") == "owner_accounts" else True}
         return {"sessions": [{"id": "s1", "project_path": "/a", "archived": False, "snoozed": True}]}
 
     rt.call_host = fake_call_host
@@ -405,7 +406,8 @@ def test_snoozed_session_never_reaches_build_snapshot_by_default(monkeypatch):
         "sessions": [
             {"id": "active", "project_path": "/a"},
             {"id": "snoozed", "project_path": "/b", "snoozed": True},
-        ]
+        ],
+        "value": None,
     }
     rt.run_refresh()
     assert seen == [["active"]]
@@ -426,7 +428,8 @@ def test_archived_session_never_reaches_build_snapshot(monkeypatch):
         "sessions": [
             {"id": "active", "project_path": "/a"},
             {"id": "arch", "project_path": "/b", "archived": True},
-        ]
+        ],
+        "value": None,
     }
     rt.run_refresh()
     assert seen_sessions == [["active"]]
@@ -442,7 +445,7 @@ def test_run_refresh_passes_ignore_submodules_setting(monkeypatch):
     monkeypatch.setattr(main.refresh, "build_snapshot", spy_build_snapshot)
     rt = main.Runtime(send=lambda _m: None)
     rt._ignore_submodules = False
-    rt.call_host = lambda *_a, **_kw: {"value": False}
+    rt.call_host = lambda _method, params, **_kw: {"value": None if params.get("key") == "owner_accounts" else False}
     rt.run_refresh(sessions=[])
     assert seen == [False]
 
@@ -497,7 +500,7 @@ def test_scoped_refresh_targets_only_the_clicked_session(monkeypatch):
     sent: list = []
     rt = main.Runtime(send=sent.append)
     rt.pushed_session_ids = {"s1", "s2"}
-    rt.call_host = lambda *_a, **_kw: {"value": True}
+    rt.call_host = lambda _method, params, **_kw: {"value": None if params.get("key") == "owner_accounts" else True}
     _fake_per_session_params(monkeypatch)
 
     rt.run_refresh(sessions=[{"id": "s1"}, {"id": "s2"}], force=True, only_session="s1")
@@ -516,7 +519,7 @@ def test_full_refresh_still_prunes_vanished(monkeypatch):
     sent: list = []
     rt = main.Runtime(send=sent.append)
     rt.pushed_session_ids = {"s1", "gone"}
-    rt.call_host = lambda *_a, **_kw: {"value": True}
+    rt.call_host = lambda _method, params, **_kw: {"value": None if params.get("key") == "owner_accounts" else True}
     _fake_per_session_params(monkeypatch)
 
     rt.run_refresh(sessions=[{"id": "s1"}], force=True)
@@ -533,7 +536,7 @@ def test_pr_less_session_removes_row_column_not_empty_set(monkeypatch):
     # empty payload, which the host rejects with `missing field text`.
     sent: list = []
     rt = main.Runtime(send=sent.append)
-    rt.call_host = lambda *_a, **_kw: {"value": True}
+    rt.call_host = lambda _method, params, **_kw: {"value": None if params.get("key") == "owner_accounts" else True}
     snapshot = {
         "sessions": [{"session_id": "s1", "repos": [{"name": "r", "repo": "o/r", "pulls": []}]}],
         "version": 2,
@@ -590,7 +593,7 @@ def test_select_pr_repaints_from_cache_without_a_network_refresh(monkeypatch):
     # every click, and the click's spinner only needs the UI revision to move.
     sent: list = []
     rt = main.Runtime(send=sent.append)
-    rt.call_host = lambda *_a, **_kw: {"value": True}
+    rt.call_host = lambda _method, params, **_kw: {"value": None if params.get("key") == "owner_accounts" else True}
     monkeypatch.setattr(main.refresh, "build_snapshot", lambda _sessions, **_k: _two_pr_snapshot())
     rt.run_refresh(sessions=[{"id": "s1"}], force=True)
     # Default selection is the most-actionable PR (awaiting review beats approved).
@@ -607,7 +610,7 @@ def test_select_pr_repaints_from_cache_without_a_network_refresh(monkeypatch):
 def test_select_pr_ignores_a_malformed_click_and_acks_it(monkeypatch):
     sent: list = []
     rt = main.Runtime(send=sent.append)
-    rt.call_host = lambda *_a, **_kw: {"value": True}
+    rt.call_host = lambda _method, params, **_kw: {"value": None if params.get("key") == "owner_accounts" else True}
     monkeypatch.setattr(main.refresh, "build_snapshot", lambda _sessions, **_k: _two_pr_snapshot())
     rt.run_refresh(sessions=[{"id": "s1"}], force=True)
     sent.clear()
@@ -641,6 +644,7 @@ def test_replay_cached_pushes_only_live_sessions_marked_stale(tmp_path, monkeypa
                 {"session_id": "gone", "repos": []},
             ],
             "version": 2,
+            "owner_accounts": [],
             "auth": {"github.com": {"present": True}},
         }
     )
@@ -656,12 +660,40 @@ def test_replay_cached_pushes_only_live_sessions_marked_stale(tmp_path, monkeypa
     monkeypatch.setattr(main.uistate, "snapshot_ui_state_params", fake_params)
     sent = []
     rt = main.Runtime(send=sent.append)
+    rt._owner_accounts = ()
     rt._replay_cached([{"id": "s1", "project_path": "/a"}])
     assert seen["ids"] == ["s1"]
     assert seen["stale"] == [True]
     pushes = [m for m in sent if m["method"] == "ui.state.set"]
     assert [p["params"]["session_id"] for p in pushes] == ["s1"]
     assert rt.pushed_session_ids == {"s1"}
+
+
+@pytest.mark.parametrize("mapping", [(), (("acme", "home"),), None])
+def test_snapshot_of_previous_mapping_is_not_replayed(tmp_path, monkeypatch, mapping):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    main.refresh.save_snapshot(
+        {
+            "version": 2,
+            "owner_accounts": [["acme", "work"]],
+            "sessions": [{"session_id": "s1", "repos": [{"repo": "acme/r", "pulls": [{"number": 7}]}]}],
+        }
+    )
+    sent = []
+    rt = main.Runtime(send=sent.append)
+    rt._owner_accounts = mapping
+    rt._replay_cached([{"id": "s1"}])
+    assert sent == []
+    assert rt._last_snapshot is None
+
+
+def test_legacy_snapshot_without_mapping_provenance_never_replays(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    main.refresh.save_snapshot({"version": 2, "sessions": [{"session_id": "s1", "repos": []}]})
+    rt = main.Runtime(send=lambda _m: None)
+    rt._owner_accounts = ()
+    rt._replay_cached([{"id": "s1"}])
+    assert rt._last_snapshot is None
 
 
 def test_replay_cached_without_cache_is_noop(tmp_path, monkeypatch):
@@ -679,9 +711,9 @@ def test_full_refresh_persists_snapshot(tmp_path, monkeypatch):
     monkeypatch.setattr(main.refresh, "build_snapshot", lambda *_a, **_kw: snap)
     monkeypatch.setattr(main.uistate, "snapshot_ui_state_params", lambda *_a, **_kw: [])
     rt = main.Runtime(send=lambda _m: None)
-    rt.call_host = lambda *_a, **_kw: {"value": True}
+    rt.call_host = lambda _method, params, **_kw: {"value": None if params.get("key") == "owner_accounts" else True}
     rt.run_refresh(sessions=[{"id": "s1"}])
-    assert main.refresh.load_snapshot() == snap
+    assert main.refresh.load_snapshot() == {**snap, "owner_accounts": []}
 
 
 def test_scoped_refresh_does_not_persist(tmp_path, monkeypatch):
@@ -692,7 +724,7 @@ def test_scoped_refresh_does_not_persist(tmp_path, monkeypatch):
     monkeypatch.setattr(main.refresh, "build_snapshot", lambda *_a, **_kw: snap)
     monkeypatch.setattr(main.uistate, "snapshot_ui_state_params", lambda *_a, **_kw: [])
     rt = main.Runtime(send=lambda _m: None)
-    rt.call_host = lambda *_a, **_kw: {"value": True}
+    rt.call_host = lambda _method, params, **_kw: {"value": None if params.get("key") == "owner_accounts" else True}
     rt.run_refresh(sessions=[{"id": "s1"}], only_session="s1")
     assert main.refresh.load_snapshot() is None
 
@@ -701,7 +733,7 @@ def test_startup_replays_cached_before_network(monkeypatch):
     # Acceptance #1: the cached repaint happens before the (network) refresh.
     order = []
     rt = main.Runtime(send=lambda _m: None, stdin=iter([]))
-    rt.call_host = lambda *_a, **_kw: {"value": True}
+    rt.call_host = lambda _method, params, **_kw: {"value": None if params.get("key") == "owner_accounts" else True}
     rt.list_sessions = lambda *_a, **_kw: [{"id": "s1", "project_path": "/a"}]
     monkeypatch.setattr(rt, "_replay_cached", lambda _sessions: order.append("replay"))
     monkeypatch.setattr(rt, "run_refresh", lambda *_a, **_kw: order.append("refresh"))
@@ -716,7 +748,7 @@ def test_select_pr_survives_a_drifted_cached_snapshot(monkeypatch):
     # which the mapper reads with .get) is a reachable source of one.
     sent: list = []
     rt = main.Runtime(send=sent.append)
-    rt.call_host = lambda *_a, **_kw: {"value": True}
+    rt.call_host = lambda _method, params, **_kw: {"value": None if params.get("key") == "owner_accounts" else True}
     monkeypatch.setattr(main.refresh, "build_snapshot", lambda _sessions, **_k: _two_pr_snapshot())
     rt.run_refresh(sessions=[{"id": "s1"}], force=True)
     rt._last_snapshot = {
@@ -747,7 +779,7 @@ def test_runtime_reuses_trust_until_manual_refresh(monkeypatch):
 
     env = Env()
     rt = main.Runtime(send=lambda _m: None, env=env)
-    rt.call_host = lambda *_a, **_kw: {"value": True}
+    rt.call_host = lambda _method, params, **_kw: {"value": None if params.get("key") == "owner_accounts" else True}
     captured = []
 
     def build(sessions, **kwargs):
@@ -830,6 +862,7 @@ def test_fast_poll_refreshes_changed_workspace_repos_without_new_session(tmp_pat
     subprocess.run(["git", "init", "-q", str(source)], check=True, capture_output=True)
     rt = main.Runtime(send=lambda _m: None)
     rt.call_host = lambda *_a, **_kw: None
+    rt._owner_accounts = ()  # previously acknowledged empty mapping
     session = {"id": "s1", "project_path": "/missing", "workspace_repos": []}
     rt.run_refresh(sessions=[session])
     session["workspace_repos"] = [{"source_path": str(source), "branch": "feature"}]
@@ -934,6 +967,7 @@ def test_rpc_status_and_open_keep_cli_discovery_on_public_github(tmp_path, monke
     monkeypatch.setattr(main.handlers, "GitHubClient", client)
     sent = []
     runtime = main.Runtime(send=sent.append, env=Env())
+    runtime._owner_accounts = ()  # host previously returned an empty mapping
     for request_id, method in ((10, "github.status"), (11, "github.open")):
         runtime.handle_inbound(
             {"jsonrpc": "2.0", "id": request_id, "method": method, "params": {"args": {"path": str(tmp_path)}}}
@@ -966,8 +1000,84 @@ def test_owner_accounts_reads_rows_in_order():
     )
 
 
-def test_owner_accounts_absent_setting_is_empty():
-    assert _owner_accounts_from(None) == ()
+def test_mapping_timeout_never_replays_private_repository_requests_with_default_account(monkeypatch):
+    seen, sent = [], []
+    rt = main.Runtime(send=sent.append)
+    monkeypatch.setattr(
+        main, "dispatch", lambda method, _params, **kwargs: seen.append((method, kwargs["accounts"])) or {}
+    )
+
+    def no_reply(_method, _params, **_kw):
+        for number, method in enumerate(("github.status", "github.open"), 1):
+            rt.handle_inbound({"jsonrpc": "2.0", "id": number, "method": method, "params": {}})
+
+    rt.call_host = no_reply
+    rt.load_owner_accounts()
+    assert seen == []
+    assert sent[0]["result"]["error"]["kind"] == "owner_accounts_unavailable"
+    assert sent[1]["error"]["data"]["kind"] == "owner_accounts_unavailable"
+
+
+def test_mapping_timeout_does_not_repeat_config_reads_on_fast_poll(monkeypatch):
+    calls = []
+    rt = main.Runtime(send=lambda _m: None)
+    sessions = [{"id": "s1", "project_path": "/repo"}]
+    rt.call_host = lambda _method, params, **_kw: calls.append(params["key"])
+    rt.run_refresh(sessions)
+    assert calls == ["owner_accounts"]
+    monkeypatch.setattr(rt, "list_sessions", lambda *_a, **_kw: sessions)
+    rt._next_poll = 0
+    rt._service_ticks()
+    assert calls == ["owner_accounts"]
+
+
+def test_mapping_can_recover_after_failed_startup_without_default_lookup(monkeypatch):
+    seen, sent = [], []
+    rt = main.Runtime(send=sent.append)
+    rt.call_host = lambda *_a, **_kw: None
+    monkeypatch.setattr(
+        main, "dispatch", lambda method, _params, **kwargs: seen.append((method, kwargs["accounts"])) or {}
+    )
+    monkeypatch.setattr(main.refresh, "build_snapshot", lambda *_a, **_kw: {"sessions": [], "auth": {}})
+    rt.load_owner_accounts()
+    rt.handle_inbound({"id": 1, "method": "github.status"})
+    assert seen == []
+    rt.call_host = lambda _method, params, **_kw: {
+        "value": [{"owner": "private-org", "gh_account": "work"}] if params.get("key") == "owner_accounts" else None
+    }
+    rt.run_refresh([])
+    rt.handle_inbound({"id": 2, "method": "github.status"})
+    assert seen == [("github.status", (("private-org", "work"),))]
+
+
+def test_delayed_mapping_reply_is_used_before_replaying_held_requests(monkeypatch):
+    seen, sent = [], []
+    rt = main.Runtime(send=sent.append)
+    monkeypatch.setattr(
+        main, "dispatch", lambda method, _params, **kwargs: seen.append((method, kwargs["accounts"])) or {}
+    )
+    rows = [{"owner": "private-org", "gh_account": "work"}]
+
+    def send(message):
+        if message.get("method") == "config.get":
+            rt.inbox.put({"jsonrpc": "2.0", "id": 1, "method": "github.status", "params": {}})
+            rt.inbox.put({"jsonrpc": "2.0", "id": 2, "method": "github.open", "params": {}})
+            # This reply reaches the host queue only after the old half-second limit.
+            threading.Timer(0.6, lambda: rt.inbox.put({"id": message["id"], "result": {"value": rows}})).start()
+        else:
+            sent.append(message)
+
+    rt.send = send
+    rt.load_owner_accounts()
+    assert seen == [("github.status", (("private-org", "work"),)), ("github.open", (("private-org", "work"),))]
+    assert [response["id"] for response in sent] == [1, 2]
+
+
+def test_owner_accounts_unanswered_setting_is_not_empty():
+    assert _owner_accounts_from(None) is None
+    assert _owner_accounts_from({}) is None
+    assert _owner_accounts_from({"value": "malformed"}) is None
+    assert _owner_accounts_from({"value": None}) == ()
 
 
 def test_owner_accounts_failed_read_keeps_the_last_mapping():
@@ -1090,6 +1200,7 @@ def test_rpc_handlers_get_no_accounts_when_the_setting_is_empty(monkeypatch):
     seen = []
     monkeypatch.setattr(main.handlers, "github_status", lambda _path, **kw: seen.append(kw) or {})
     rt.send = lambda _m: None
+    rt.load_owner_accounts()
 
     rt.handle_inbound({"jsonrpc": "2.0", "id": 1, "method": "github.status"})
 

@@ -801,7 +801,7 @@ other owner's private repos. GitHub answers 404, which reads as "no PR".
 
 Map each owner to the account that can see it:
 
-1. Run `gh auth login` once for each account.
+1. Use [GitHub CLI 2.40.0 or newer](https://github.com/cli/cli/releases/tag/v2.40.0), which supports `gh auth token --user`. Run `gh auth login` once for each account.
 2. Open the advanced setting **Per-owner GitHub accounts**.
 3. Add a row per owner. Fill in the owner (`acme-corp`) and the `gh` account
    exactly as `gh auth status` spells it.
@@ -811,16 +811,32 @@ an empty list changes nothing. Rows apply to github.com only. A GHES server
 keeps its own token.
 
 If you edit the raw settings JSON in the TUI, give every row a unique `"id"`.
-The web settings UI fills it in.
+The web settings UI fills it in. If the mapping cannot yet be read from the
+host, session and checkout lookups do not use the default token in its place;
+refresh and retry instead. A running worker uses the latest acknowledged mapping.
+Startup snapshots replay only if their recorded mapping matches the current one;
+older snapshots without that metadata wait for a live refresh.
 
 When an account is not signed in, its owner's rows show an error that names the
 account and the login command. The plugin never falls back to the default token
-for that owner, since that would bring the 404 back. In `github.status`, a failed
-account on an upstream is skipped like any other upstream failure. `github.open`
+for that owner, since that would bring the 404 back. The pane retains any
+last-known pulls for that same account and marks them stale with the token error.
+In `github.status`, a failed account on an upstream is skipped like any other upstream failure. `github.open`
 falls back to the compare URL.
 
-Limits: GitHub suggestions, the setup checks, and the `gh pr view` upstream
-discovery still run as the active `gh` account.
+With owner mappings configured, optional `gh pr view` discovery only uses an
+unambiguous explicitly configured GitHub base repository (`gh repo set-default`),
+constraining both the repository and branch and selecting the base owner's token
+without switching the active CLI account. Ambiguous parent/default inference is
+skipped; configured remotes still use their own mapped API credentials. The
+optional cache is scoped by target and account. When a session refresh uses the
+same token for both mapped and default scopes, it shares newly observed rate
+limits between those live clients, not historical gates of unverified provenance.
+Cached pull records remain separate. A mixed fresh/cached row retains the last
+successful session stamp when a distinct stale pull is still displayed.
+
+Limits: GitHub suggestions and their setup checks still use the default
+token; the owner mapping currently only routes session and checkout lookups.
 
 ## Releases
 
