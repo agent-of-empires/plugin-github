@@ -1656,6 +1656,7 @@ def test_a_long_stack_and_its_issue_still_merge_above_the_size_cap(monkeypatch):
         )
         for index in range(count)
     ]
+    prs[0]["closingIssuesReferences"] = {"nodes": [{"number": 7, "url": "https://github.com/acme/widgets/issues/7"}]}
     client = FakeClient({" review-requested:@me": prs, "assignee:@me": [_issue(number=7, body="")]})
     items = _fetch_items(
         monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
@@ -4172,6 +4173,13 @@ def test_prs_closing_one_issue_stay_within_the_size_cap(monkeypatch, closers):
         ("a stray ` tick\n\nFixes #7\n\nrun `make`", {7}),
         ("```make test``` passes.\n\nFixes #7", {7}),
         ("```\n#8\n````\nFixes #7, see `x`", {7}),
+        ("- step:\n\n  ```\n  #7\n  ```", set()),
+        ("`https://github.com/acme/widgets/pull/7`", set()),
+        ("- ```sh\n  see #8\n  ```\n\nRefs #7", {7}),
+        ("1. ```\r\n   #8\r\n   ```\r\n\r\nRefs #7", {7}),
+        ("> ```\n> #8\n> ```\n\nRefs #7", {7}),
+        ("```md\n```python\n#8\n```\n\nRefs #7", {7}),
+        ("[x](see #7) and [#8](https://example.com 'title')", {7}),
     ],
 )
 def test_a_number_that_github_does_not_link_is_no_reference(body, numbers):
@@ -4192,3 +4200,17 @@ def test_prs_closing_a_suggested_issue_of_another_repository_share_one_card(monk
         monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
     )
     assert len(items) == 2
+
+
+def test_a_closing_link_joins_before_the_mentions_that_fill_a_group(monkeypatch):
+    bodies = {42: "see #47", **dict.fromkeys(range(43, 47), "Part of #42"), 47: ""}
+    prs = [
+        _pr(number=number, url=f"https://github.com/acme/widgets/pull/{number}", body=body)
+        for number, body in bodies.items()
+    ]
+    prs[-1]["closingIssuesReferences"] = {"nodes": [{"number": 7, "url": "https://github.com/acme/widgets/issues/7"}]}
+    client = FakeClient({" review-requested:@me": prs, "assignee:@me": [_issue(number=7, body="")]})
+    items = _fetch_items(
+        monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
+    )
+    assert any(item["reason"].startswith("Linked 2 items") for item in items)

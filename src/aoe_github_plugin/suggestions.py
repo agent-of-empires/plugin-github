@@ -1473,9 +1473,11 @@ _REVIEW_KINDS = frozenset({"review_requested", "re_review", "re_review_dismissed
 _REF_URL_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:pull|issues)/(\d{1,9})\b")
 _REF_TEXT_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([1-9]\d{0,8})\b")
 _CODE_RE = re.compile(
-    r"^[ \t]*(`{3,}(?![^\n]*`)|~{3,})(?s:.*?)(?:^[ \t]*\1|\Z)|(?<!`)(`+)(?!`)[^\n]+?(?<!`)\2(?!`)", re.MULTILINE
+    r"^[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(`{3,}(?![^\n]*`)|~{3,})(?s:.*?)(?:^[ \t>]*\1[`~]*[ \t]*\r?$|\Z)"
+    r"|(?<!`)(`+)(?!`)[^\n]+?(?<!`)\2(?!`)",
+    re.MULTILINE,
 )
-_MARKDOWN_LINK_RE = re.compile(r"\[[^\[\]\n]*\]\([^()\n]*\)")
+_MARKDOWN_LINK_RE = re.compile(r"\[[^\[\]\n]*\]\([^()\s]*(?:[ \t]+[\"'][^()\n]*)?\)")
 
 
 def _github_identity(url: Any) -> tuple[str, int] | None:
