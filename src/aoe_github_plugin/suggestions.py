@@ -30,7 +30,6 @@ from aoe_github_plugin.auth import TokenEnvironment
 from aoe_github_plugin.auth import SystemEnvironment
 from aoe_github_plugin.auth import resolve_token
 from aoe_github_plugin.client import GitHubClient
-from aoe_github_plugin.errors import GitHubError
 from aoe_github_plugin.errors import NotFoundError
 from aoe_github_plugin.errors import GitHubAuthError
 from aoe_github_plugin.errors import RateLimitedError
@@ -317,12 +316,6 @@ query($id: ID!, $after: String) {{
 _notifications_cache: dict[str, Any] = {"etag": None, "items": []}
 # Mention previews by latest_comment_url, kept alongside the ETag so a 304 costs no preview GETs.
 _comment_cache: dict[str, tuple[str, str]] = {}
-# Native stack membership per pull request, cached so grouping does not repeat the REST call.
-# The value is the stack's member identities, base upward.
-_native_stack_cache: dict[tuple[str, str, int], tuple[float, list[tuple[str, int]]]] = {}
-# Per-host cooldown after an optional stack request hits the REST rate limit.
-_native_stack_backoff: dict[str, float] = {}
-NATIVE_STACK_TTL = 300.0
 
 
 def clamp(text: str, limit: int) -> str:
@@ -1638,14 +1631,6 @@ def _node_link_sources(node: dict[str, Any], repo: str) -> dict[str, set[tuple[s
     }
 
 
-def _node_links(node: dict[str, Any], repo: str) -> set[tuple[str, int]]:
-    """Every issue or PR this node references, from closing links, body text or timeline events."""
-    links: set[tuple[str, int]] = set()
-    for source in _node_link_sources(node, repo).values():
-        links.update(source)
-    return links
-
-
 def _canonical_sources(raw: Any) -> dict[str, set[tuple[str, int]]]:
     """Link sources from stored metadata, tolerating old entries without source detail."""
     if not isinstance(raw, dict):
@@ -1671,41 +1656,15 @@ def _sources_from_links(links: Any) -> dict[str, list[tuple[str, int]]]:
     return {"comment": targets} if targets else {}
 
 
-def _stack_entries(raw: dict[str, Any]) -> list[Any]:
-    entries = raw.get("entries")
-    if isinstance(entries, dict) and isinstance(entries.get("nodes"), list):
-        return entries["nodes"]
-    if isinstance(entries, list):
-        return entries
-    for key in ("pull_requests", "pullRequests"):
-        values = raw.get(key)
-        if isinstance(values, list):
-            return values
-    return []
-
-
-def _stack_raw(node: dict[str, Any]) -> tuple[Any, int | None]:
-    raw = node.get("stack")
-    entry = node.get("stackEntry")
-    own_position: int | None = None
-    if not isinstance(entry, dict):
-        return raw, own_position
-    position = entry.get("position")
-    if isinstance(position, int) and not isinstance(position, bool):
-        own_position = position
-    if not isinstance(raw, dict) and isinstance(entry.get("stack"), dict):
-        raw = entry["stack"]
-    return raw, own_position
-
-
 def _stack_members(raw: dict[str, Any], repo: str) -> tuple[list[tuple[str, int]], dict[tuple[str, int], int]]:
     members: list[tuple[str, int]] = []
     positions: dict[tuple[str, int], int] = {}
-    for index, member in enumerate(_stack_entries(raw)):
+    entries = raw.get("entries")
+    nodes = entries.get("nodes") if isinstance(entries, dict) else None
+    for index, member in enumerate(nodes if isinstance(nodes, list) else []):
         if not isinstance(member, dict):
             continue
-        pull = member.get("pullRequest") if isinstance(member.get("pullRequest"), dict) else member
-        member_identity = _ref_from_node(pull, repo)
+        member_identity = _ref_from_node(member.get("pullRequest"), repo)
         if member_identity is None:
             continue
         members.append(member_identity)
@@ -1717,13 +1676,10 @@ def _stack_members(raw: dict[str, Any], repo: str) -> tuple[list[tuple[str, int]
 
 
 def _stack_fields(node: dict[str, Any], repo: str, identity: tuple[str, int] | None) -> dict[str, Any]:
-    """Native stack membership and position from a PR node, in either GraphQL or REST shape."""
-    raw, own_position = _stack_raw(node)
-    if isinstance(raw, list):
-        raw = {"pull_requests": raw}
+    """Native stack membership and position from a GraphQL PR node."""
+    raw = node.get("stack")
     if not isinstance(raw, dict):
-        # A present ``stack: null`` is GitHub's answer that the PR is in no stack, so the REST lookup is skipped.
-        return {"stack_resolved": True} if "stack" in node and node["stack"] is None else {}
+        return {}
     members, positions = _stack_members(raw, repo)
     if not members:
         return {}
@@ -1734,9 +1690,8 @@ def _stack_fields(node: dict[str, Any], repo: str, identity: tuple[str, int] | N
         if stack_id is not None
         else (repo.lower(), "members", tuple(unique_members))
     )
-    own_position = own_position if own_position is not None else positions.get(identity) if identity else None
-    ordered = sorted(dict.fromkeys(members), key=lambda member: positions.get(member, 0))
-    return {"stack_key": stack_key, "stack_members": unique_members, "position": own_position, "stack_order": ordered}
+    own_position = positions.get(identity) if identity else None
+    return {"stack_key": stack_key, "stack_members": unique_members, "position": own_position}
 
 
 def _stack_info(pr: dict[str, Any], repo: str, kinds: list[str]) -> dict[str, Any]:
@@ -1834,7 +1789,7 @@ def _apply_pr_detail(info: dict[str, Any], detail: dict[str, Any], repo: str, id
         if isinstance(repo_name, str) and repo_name:
             info["repo"] = repo_name
     if "stack" in detail:
-        for key in ("stack_key", "stack_members", "position", "stack_order", "stack_resolved"):
+        for key in ("stack_key", "stack_members", "position"):
             info.pop(key, None)
         info.update(_stack_fields(detail, repo, identity))
 
@@ -2207,160 +2162,6 @@ def _is_stack_group(items: list[dict[str, Any]], indices: list[int]) -> bool:
         return False
     structural = _stack_roots(items, references=False)
     return len({structural[index] for index in indices}) == 1
-
-
-def _native_stack_numbers(response: Any, number: int) -> list[int] | None:
-    if not isinstance(response, list):
-        return None
-    for stack in response:
-        if not isinstance(stack, dict) or not isinstance(stack.get("pull_requests"), list):
-            continue
-        numbers = [
-            value
-            for member in stack["pull_requests"]
-            for value in [member.get("number") if isinstance(member, dict) else member]
-            if isinstance(value, int) and not isinstance(value, bool)
-        ]
-        if number in numbers:
-            return numbers
-    return None
-
-
-def _fetch_native_stack(client: GitHubClient, repo: str, number: int) -> list[tuple[str, int]] | None:
-    """The PR's native stack members base upward from GitHub's REST stacks endpoint."""
-    host = str(getattr(getattr(client, "host", None), "name", ""))
-    key = (host, repo.lower(), number)
-    now = time.monotonic()
-    cached = _native_stack_cache.get(key)
-    if cached is not None and now - cached[0] < NATIVE_STACK_TTL:
-        return cached[1]
-    # This lookup is optional, so a REST rate limit (shared or from an earlier stack call)
-    # skips it instead of spending requests that the primary refresh needs.
-    if now < refresh.backoff_until("rest") or now < _native_stack_backoff.get(host, 0.0):
-        return None
-    path = f"/repos/{repo}/stacks"
-    params = {"pull_request": str(number)}
-    try:
-        try:
-            response = client.get_json(path, params, api_version=refresh.STACK_API_VERSION)
-        except TypeError:
-            response = client.get_json(path, params)
-    except RateLimitedError:
-        # Optional enrichment: back off this lookup only, never the primary REST gate.
-        _native_stack_backoff[host] = now + NATIVE_STACK_TTL
-        return None
-    except (GitHubError, KeyError, TypeError):
-        return None
-    numbers = _native_stack_numbers(response, number)
-    if numbers is None:
-        # A list answer that does not contain this PR is a definite empty stack; cache it
-        # so the later attachment pass does not repeat the request. Errors stay uncached.
-        if isinstance(response, list):
-            _native_stack_cache[key] = (now, [])
-        return None
-    result = [(repo.lower(), value) for value in numbers]
-    _native_stack_cache[key] = (now, result)
-    return result
-
-
-def _stack_candidate_repos(items: list[dict[str, Any]]) -> set[str]:
-    """Repositories with several PR candidates, where a native stack may link them."""
-    counts: dict[str, int] = {}
-    for item in items:
-        repo = _item_info(item).get("repo")
-        if _item_kind(item) == "pr" and isinstance(repo, str) and repo:
-            counts[repo.lower()] = counts.get(repo.lower(), 0) + 1
-    return {repo for repo, count in counts.items() if count >= 2}
-
-
-def _attach_native_stacks(
-    client: GitHubClient, items: list[dict[str, Any]], stack_repos: set[str] | None = None
-) -> None:
-    """Fill missing native stack membership for PRs that may share a stack in ``items``.
-
-    A repository qualifies when it has several PR items here, or when ``stack_repos``
-    names it because the uncut candidates had several PRs in it.
-    """
-    by_repo: dict[str, list[int]] = {}
-    for index, item in enumerate(items):
-        info = _item_info(item)
-        repo = info.get("repo")
-        if _item_kind(item) == "pr" and isinstance(repo, str) and repo:
-            by_repo.setdefault(repo.lower(), []).append(index)
-    eligible = {repo for repo, indices in by_repo.items() if len(indices) >= 2}
-    if stack_repos:
-        eligible |= {repo.lower() for repo in stack_repos}
-    for repo, indices in by_repo.items():
-        if repo not in eligible:
-            continue
-        for index in indices:
-            _attach_native_stack(client, _item_info(items[index]), repo)
-
-
-def _attach_native_stack(client: GitHubClient, info: dict[str, Any], repo: str) -> None:
-    """Fill one PR item's native stack fields when the REST lookup reports a stack."""
-    number = info.get("number")
-    if not isinstance(number, int) or info.get("stack_key") is not None or info.get("stack_resolved"):
-        return
-    members = _fetch_native_stack(client, str(info.get("repo")), number)
-    if not members:
-        return
-    info["stack_key"] = (repo.lower(), "native", tuple(sorted(members)))
-    info["stack_members"] = sorted(members)
-    info["stack_order"] = list(members)
-    numbers = [member[1] for member in members]
-    if number in numbers:
-        info["position"] = numbers.index(number) + 1
-
-
-def _include_native_stack_members(kept: list[dict[str, Any]], candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Add ranked candidates that a kept item's native stack lists as members.
-
-    After the first pass that restores members from kept items' native stacks,
-    repeatedly admit any cut candidate whose ``links`` reference an already
-    admitted identity.  This allows a chain of linked cut candidates to be
-    restored as long as they connect to the stack.
-    """
-    kept_ids = {id(item) for item in kept}
-    admitted: dict[tuple[str, int], dict[str, Any]] = {}
-    for item in kept:
-        info = _item_info(item)
-        for raw in info.get("stack_members") or []:
-            member = _canonical_identity(raw)
-            if member is not None:
-                admitted[member] = info
-
-    admitted_ids = set(kept_ids)
-    remaining = list(candidates)
-    changed = True
-    while changed:
-        changed = False
-        next_remaining: list[dict[str, Any]] = []
-        for item in remaining:
-            if id(item) in admitted_ids:
-                continue
-            identity = _item_identity(item)
-            candidate_info = item.get(STACK_KEY)
-            if identity is None:
-                next_remaining.append(item)
-                continue
-            if not isinstance(candidate_info, dict):
-                next_remaining.append(item)
-                continue
-            links = {
-                link
-                for link in map(_canonical_identity, candidate_info.get("links") or [])
-                if link and link[0] == _item_repo(item)
-            }
-            if identity in admitted or links & admitted.keys():
-                admitted_ids.add(id(item))
-                admitted[identity] = candidate_info
-                changed = True
-            else:
-                next_remaining.append(item)
-        remaining = next_remaining
-
-    return [item for item in candidates if id(item) in admitted_ids]
 
 
 def _stack_reason(items: list[dict[str, Any]], order: list[int], anchor: dict[str, Any]) -> str:
@@ -2822,8 +2623,6 @@ def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings p
                 suppress_decided_reviews=suppress_decided_reviews_raw is True,
                 viewer=viewer,
             )
-            # Ranked first; the cut waits until native stack membership is known, so a
-            # member the REST lookup would connect is not dropped before the lookup runs.
             ranked = _rank(
                 items,
                 repos=repos,
@@ -2836,11 +2635,7 @@ def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings p
             # first: the cut then counts the groups they form, and a closed one holds no slot.
             seen: dict[tuple[str, int], tuple[str | None, dict[str, Any]]] = {}
             ranked = _enrich_mentioned(client, ranked, seen)
-            cut = _cut_slots(ranked, limit)
-            _attach_native_stacks(client, cut, _stack_candidate_repos(ranked))
-            candidates = _include_native_stack_members(cut, ranked)
-            revalidated = _drop_not_open(client, candidates, seen)
-            _attach_native_stacks(client, revalidated)
+            revalidated = _drop_not_open(client, _cut_slots(ranked, limit), seen)
             kept = _merge_stacks(revalidated, resolved_viewer)[:limit]
             # Only apply category limits when we have a resolved viewer; without one every
             # PR would count as "others" and the per-category caps would be meaningless.
