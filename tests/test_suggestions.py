@@ -4136,3 +4136,59 @@ def test_fetch_keeps_everything_with_a_mine_cap_and_an_unknown_viewer(monkeypatc
     )
     assert [item["source_ref"] for item in items] == ["acme/widgets#42", "acme/widgets#43"]
     assert client.queries.count("viewer") == 1
+
+
+@pytest.mark.parametrize("closers", [5, 6, 7, 14])
+def test_prs_closing_one_issue_stay_within_the_size_cap(monkeypatch, closers):
+    closing = {"nodes": [{"number": 7, "url": "https://github.com/acme/widgets/issues/7"}]}
+    prs = [
+        _pr(
+            number=42 + index,
+            url=f"https://github.com/acme/widgets/pull/{42 + index}",
+            body="Fixes #7",
+            closingIssuesReferences=closing,
+        )
+        for index in range(closers)
+    ]
+    client = FakeClient({" review-requested:@me": prs, "assignee:@me": [_issue(number=7, body="")]})
+    items = _fetch_items(
+        monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
+    )
+    assert len(items) == 1 + max(0, closers + 1 - suggestions.MAX_GROUP_SIZE)
+
+
+@pytest.mark.parametrize(
+    ("body", "numbers"),
+    [
+        ("```\nsee #7\n```\nand #8", {8}),
+        ("~~~sh\n#7\n~~~", set()),
+        ("```\n#7 never closed", set()),
+        ("`#7` and #8", {8}),
+        ("``a ` #7`` #8", {8}),
+        ("colour #001122 or #7", {7}),
+        ("[#7](https://example.com) and [anchor](#8), #9", {9}),
+        ("[fix](https://github.com/acme/widgets/pull/7)", {7}),
+        ("a stray ` tick, then #7", {7}),
+        ("a stray ` tick\n\nFixes #7\n\nrun `make`", {7}),
+        ("```make test``` passes.\n\nFixes #7", {7}),
+        ("```\n#8\n````\nFixes #7, see `x`", {7}),
+    ],
+)
+def test_a_number_that_github_does_not_link_is_no_reference(body, numbers):
+    assert suggestions._body_links(body, "acme/widgets") == {("acme/widgets", number) for number in numbers}
+
+
+def test_prs_closing_a_suggested_issue_of_another_repository_share_one_card(monkeypatch):
+    closing = {"nodes": [{"number": 1, "url": "https://github.com/acme/tracker/issues/1"}]}
+    prs = [
+        _pr(number=number, url=f"https://github.com/acme/widgets/pull/{number}", closingIssuesReferences=closing)
+        for number in (42, 43)
+    ]
+    issue = _issue(
+        number=1, url="https://github.com/acme/tracker/issues/1", body="", repository={"nameWithOwner": "acme/tracker"}
+    )
+    client = FakeClient({" review-requested:@me": prs, "assignee:@me": [issue]})
+    items = _fetch_items(
+        monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
+    )
+    assert len(items) == 2
