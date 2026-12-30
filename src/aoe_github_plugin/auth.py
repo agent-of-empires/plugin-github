@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import threading
 import subprocess
 from pathlib import Path
 
@@ -105,6 +106,40 @@ class SystemEnvironment(TokenEnvironment):
         except subprocess.TimeoutExpired:
             return False, "", f"gh auth token timed out after {GH_AUTH_TIMEOUT:g}s"
         return proc.returncode == 0, proc.stdout, proc.stderr
+
+
+class RefreshTokenEnvironment(TokenEnvironment):
+    """One operation's credential reads, shared by CLI discovery and API clients.
+
+    This is deliberately short-lived and does not persist credentials or expose
+    them in cache keys. Serialize gh lookups so concurrent checkout discovery
+    under the same account cannot spend one lookup per checkout.
+    """
+
+    def __init__(self, base: TokenEnvironment | None) -> None:
+        self._base = base or SystemEnvironment()
+        self._lock = threading.Lock()
+        self._tokens: dict[tuple[str, str | None], tuple[bool, str, str]] = {}
+
+    def env_var(self, key: str) -> str | None:
+        return self._base.env_var(key)
+
+    def gh_available(self) -> bool:
+        return self._base.gh_available()
+
+    def gh_config_hosts(self) -> list[str] | None:
+        return self._base.gh_config_hosts()
+
+    def gh_auth_token(self, hostname: str = "github.com", user: str | None = None) -> tuple[bool, str, str]:
+        key = (hostname, user)
+        with self._lock:
+            if key not in self._tokens:
+                self._tokens[key] = (
+                    self._base.gh_auth_token(hostname, user=user)
+                    if user is not None
+                    else self._base.gh_auth_token(hostname)
+                )
+            return self._tokens[key]
 
 
 TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")

@@ -56,6 +56,7 @@ from aoe_github_plugin.auth import TokenEnvironment
 from aoe_github_plugin.auth import SystemEnvironment
 from aoe_github_plugin.hosts import GitHubHost
 from aoe_github_plugin.hosts import discover_trusted_hosts
+from aoe_github_plugin.errors import OwnerAccountsUnavailableError
 from aoe_github_plugin.utils.rpc import error_response
 from aoe_github_plugin.utils.rpc import result_response
 
@@ -149,7 +150,6 @@ HOST_RPC_TIMEOUT = 10.0
 # wait and 15s terminal revival/readiness. Allow transport slack above 25s;
 # this mutation must not time out at the ordinary read RPC deadline.
 MESSAGE_RPC_TIMEOUT = 30.0
-OWNER_ACCOUNTS_STARTUP_TIMEOUT = 0.5
 # Lifecycle notifications (host API >= 19, already covered by session.read)
 # invalidate the topology. Coalesce bursts into one authoritative sessions.list
 # rather than trusting a possibly stale event summary. Missed events, snoozes
@@ -318,13 +318,14 @@ class Runtime:
         self._approved_overrides_stale_block = False
         self._ignore_bot_approval_recommendations = False
         self._ignored_commenters = graphql.parse_ignored_commenters(DEFAULT_IGNORED_COMMENTERS)
-        self._owner_accounts: OwnerAccounts = ()
+        self._owner_accounts: OwnerAccounts | None = None
         self._held_requests: list[dict[str, Any]] | None = None
         self._next_network: float | None = None
         # Own deadline: session refreshes re-arm the network tick and must not postpone discovery.
         self._next_suggestions: float | None = None
         self._next_poll: float | None = None
         self._session_event_due: float | None = None
+        self._starting_up = False
         self._suggestions_refresh_due = False
         self._checks_due = False
         # Explicit pane actions are deferred to the main loop, not run while a
@@ -396,17 +397,11 @@ class Runtime:
         if self._held_requests is not None:
             self._held_requests.append(msg)
             return
-        try:
-            result = dispatch(method, params, trusted=self.trusted_hosts, env=self.env, accounts=self._owner_accounts)
-        except Exception as exc:  # noqa: BLE001 - any failure becomes a JSON-RPC error
-            if isinstance(msg_id, int):
-                self.send(error_response(msg_id, exc))
+        # No routing decision is valid until the host actually returned the
+        # owner mapping. Fail closed even if the startup read times out, rather
+        # than looking up a mapped private repository with the default token.
+        if not self._dispatch_inbound(method, params, msg_id):
             return
-        if isinstance(msg_id, int):
-            self.send(result_response(msg_id, result))
-        self._after_dispatch(method, params)
-
-    def _after_dispatch(self, method: str, params: dict[str, Any]) -> None:
         if method == "github.refresh":
             # A clicked pane is one session; refresh just that one. A string id
             # scopes it; anything else (absent/null/non-string) falls back to a
@@ -524,9 +519,55 @@ class Runtime:
             and isinstance(params.get("changed_keys"), list)
             and INCLUDE_SNOOZED_SETTING_KEY in params["changed_keys"]
         )
-        if invalidates and self._session_event_due is None:
-            self._session_event_due = time.monotonic() + SESSION_EVENT_COALESCE_SECS
+        if invalidates:
+            # During startup the interval is not resolved yet: retain events
+            # received in host RPCs, then discard them if polling is disabled.
+            if self._next_poll is None and not self._starting_up:
+                self._session_event_due = None
+            elif self._session_event_due is None:
+                self._session_event_due = time.monotonic() + SESSION_EVENT_COALESCE_SECS
         return invalidates
+
+    def _dispatch_inbound(self, method: str, params: dict[str, Any], msg_id: Any) -> bool:
+        """Answer one request; report whether loop-side actions may proceed."""
+        if self._block_unmapped_request(method, msg_id):
+            return False
+        try:
+            result = dispatch(
+                method, params, trusted=self.trusted_hosts, env=self.env, accounts=self._owner_accounts or ()
+            )
+        except Exception as exc:  # noqa: BLE001 - any failure becomes a JSON-RPC error
+            if isinstance(msg_id, int):
+                self.send(error_response(msg_id, exc))
+            return False
+        if isinstance(msg_id, int):
+            self.send(result_response(msg_id, result))
+        return True
+
+    def _block_unmapped_request(self, method: str, msg_id: Any) -> bool:
+        """Keep status fail-soft; open must not invent a compare URL on unknown routing."""
+        if self._owner_accounts is not None or method not in {"github.status", "github.open"}:
+            return False
+        if not isinstance(msg_id, int):
+            return True
+        exc = OwnerAccountsUnavailableError()
+        if method == "github.status":
+            self.send(
+                result_response(
+                    msg_id,
+                    {
+                        "summary": str(exc),
+                        "repo": None,
+                        "host": None,
+                        "branch": None,
+                        "pulls": [],
+                        "error": {"kind": exc.kind, "hint": str(exc)},
+                    },
+                )
+            )
+        else:
+            self.send(error_response(msg_id, exc))
+        return True
 
     def _select_pr(self, params: dict[str, Any]) -> None:
         """Point one session's pane at a different PR and repaint from cache.
@@ -670,6 +711,12 @@ class Runtime:
             )
         return current_ids
 
+    def _mapping_provenance(self) -> list[list[str]] | None:
+        """Normalized, non-secret routing metadata for persisted snapshot replay."""
+        if self._owner_accounts is None:
+            return None
+        return sorted([[owner.casefold(), login] for owner, login in self._owner_accounts])
+
     def _replay_cached(self, sessions: list[dict[str, Any]]) -> None:
         """Paint last-known data from the persisted snapshot before the cold
         network refresh runs, so a restart is not blank for the whole fan-out.
@@ -680,7 +727,10 @@ class Runtime:
         fail-soft: a bad cache never blocks the real refresh."""
         with contextlib.suppress(Exception):
             snapshot = refresh.load_snapshot()
-            if snapshot is None:
+            provenance = self._mapping_provenance()
+            if snapshot is None or provenance is None or snapshot.get("owner_accounts") != provenance:
+                # Older caches have no routing provenance. A cold refresh is
+                # safer than repainting previous-account private data.
                 return
             live_ids = {s["id"] for s in sessions if isinstance(s, dict) and isinstance(s.get("id"), str)}
             cached = [s for s in snapshot["sessions"] if isinstance(s, dict) and s.get("session_id") in live_ids]
@@ -691,6 +741,18 @@ class Runtime:
             if not cached:
                 return
             self.pushed_session_ids |= self._push_snapshot({**snapshot, "sessions": cached})
+
+    def _ensure_owner_mapping(
+        self, sessions: list[dict[str, Any]], *, only_session: str | None
+    ) -> OwnerAccounts | None:
+        self._owner_accounts = self.resolve_owner_accounts()
+        if self._owner_accounts is not None:
+            return self._owner_accounts
+        # Observe topology even though routing is unavailable. The regular
+        # network/manual refresh retries the mapping, not every reconciliation.
+        if only_session is None:
+            self._seen_topology = self._session_topology(sessions)
+        return None
 
     def run_refresh(
         self,
@@ -723,12 +785,14 @@ class Runtime:
         if only_session is not None:
             sessions = [s for s in sessions if s.get("id") == only_session]
         with contextlib.suppress(Exception):
+            accounts = self._ensure_owner_mapping(sessions, only_session=only_session)
+            if accounts is None:
+                return None
             self._ignore_submodules = self.resolve_ignore_submodules()
             self._required_checks_only = self.resolve_required_checks_only()
             self._ignored_commenters = self.resolve_ignored_commenters()
             self._approved_overrides_stale_block = self.resolve_approved_overrides_stale_block()
             self._ignore_bot_approval_recommendations = self.resolve_ignore_bot_approval_recommendations()
-            self._owner_accounts = self.resolve_owner_accounts()
             snapshot = refresh.build_snapshot(
                 sessions,
                 env=self.env,
@@ -740,7 +804,7 @@ class Runtime:
                     ignored_commenters=self._ignored_commenters,
                     approved_overrides_stale_block=self._approved_overrides_stale_block,
                     ignore_bot_approval_recommendations=self._ignore_bot_approval_recommendations,
-                    owner_accounts=self._owner_accounts,
+                    owner_accounts=accounts,
                 ),
             )
             current_ids = self._push_snapshot(snapshot)
@@ -762,7 +826,7 @@ class Runtime:
                 self.pushed_session_ids = current_ids
                 # Persist the full snapshot so the next worker start can repaint
                 # this data instantly instead of blocking on a cold refresh.
-                refresh.save_snapshot(snapshot)
+                refresh.save_snapshot({**snapshot, "owner_accounts": self._mapping_provenance()})
             else:
                 # Scoped refresh: only the target was fetched, so an absence
                 # means "not refreshed", not "vanished". Add what was pushed
@@ -872,21 +936,26 @@ class Runtime:
     def load_owner_accounts(self) -> None:
         self._held_requests = []
         try:
-            self._owner_accounts = self.resolve_owner_accounts(OWNER_ACCOUNTS_STARTUP_TIMEOUT)
+            # Config reads can exceed half a second on a busy host. Use the
+            # ordinary bounded RPC timeout, holding requests until the mapping
+            # actually arrives or the read definitively fails.
+            self._owner_accounts = self.resolve_owner_accounts()
         finally:
             held, self._held_requests = self._held_requests, None
         for msg in held:
             self.handle_inbound(msg)
 
-    def resolve_owner_accounts(self, timeout: float = HOST_RPC_TIMEOUT) -> OwnerAccounts:
+    def resolve_owner_accounts(self, timeout: float = HOST_RPC_TIMEOUT) -> OwnerAccounts | None:
         if self.stopped:
             return self._owner_accounts
         result = self.call_host(CONFIG_GET, {"key": OWNER_ACCOUNTS_SETTING_KEY}, timeout=timeout)
-        if not isinstance(result, dict):
+        if not isinstance(result, dict) or "value" not in result:
             return self._owner_accounts
-        rows = result.get("value")
-        if not isinstance(rows, list):
+        rows = result["value"]
+        if rows is None:
             return ()
+        if not isinstance(rows, list):
+            return self._owner_accounts
         pairs: list[tuple[str, str]] = []
         seen: set[str] = set()
         for row in rows:
@@ -1100,6 +1169,7 @@ class Runtime:
         return max(0.0, min(wakes) - time.monotonic()) if wakes else None
 
     def run(self) -> None:
+        self._starting_up = True
         threading.Thread(target=self._read_stdin, daemon=True).start()
         self.load_owner_accounts()
         # Resolve chip-visibility settings before the first push so the startup
@@ -1114,7 +1184,8 @@ class Runtime:
         # feeds both so startup makes a single sessions.list call.
         sessions = self.list_sessions()
         if sessions is not None:
-            self._replay_cached(sessions)
+            if self._owner_accounts is not None:
+                self._replay_cached(sessions)
         else:
             # Preserve the second startup attempt, but retain its outcome to
             # choose the initial reconciliation deadline.
@@ -1135,6 +1206,9 @@ class Runtime:
         self._next_suggestions = now + self._interval + _network_jitter(self._interval) if self._interval > 0 else None
         delay = SESSION_RETRY_SECS if sessions is None else SESSION_RECONCILE_SECS
         self._next_poll = now + delay if self._interval > 0 else None
+        if self._next_poll is None:
+            self._session_event_due = None
+        self._starting_up = False
         while not self.stopped:
             try:
                 item = self.inbox.get(timeout=self._wait_timeout())

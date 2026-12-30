@@ -59,7 +59,7 @@ from aoe_github_plugin import lookup
 from aoe_github_plugin import graphql
 from aoe_github_plugin.auth import OwnerAccounts
 from aoe_github_plugin.auth import TokenEnvironment
-from aoe_github_plugin.auth import SystemEnvironment
+from aoe_github_plugin.auth import RefreshTokenEnvironment
 from aoe_github_plugin.auth import account_for
 from aoe_github_plugin.hosts import GitHubHost
 from aoe_github_plugin.hosts import scope_host
@@ -1547,7 +1547,9 @@ def _numbered_entry(
     }
 
 
-def _last_numbered_pulls(key: CheckoutKey, *, flags: _NormalizeFlags) -> list[dict[str, Any]]:
+def _last_numbered_pulls(
+    key: CheckoutKey, *, flags: _NormalizeFlags, require_own_head: bool = False
+) -> list[dict[str, Any]]:
     """The last pulls a by-number lookup cached for ``key``, without asking again.
 
     For the case where the lookup cannot run at all (no token): the record is real
@@ -1563,7 +1565,7 @@ def _last_numbered_pulls(key: CheckoutKey, *, flags: _NormalizeFlags) -> list[di
         number,
         flags.required_checks_only,
         flags.ignore_bot_approval_recommendations,
-        False,
+        require_own_head,
     )
     with _cache_lock:
         cached = _numbered_pull_cache.get(cache_key)
@@ -2290,6 +2292,8 @@ def _session_freshness(
     fingerprint: tuple[Any, ...],
     results: list[dict[str, Any]],
     refreshed_at: str,
+    *,
+    displayed_stale: bool = False,
 ) -> dict[str, Any] | None:
     """Freshness metadata for one session, conservative on partial failure.
 
@@ -2298,13 +2302,15 @@ def _session_freshness(
     validates the cache, so it counts: otherwise the stamp would look frozen
     during normal background polling and only move on a manual refresh. A
     stale fallback (backoff, error) keeps the last successful stamp. Each per-key
-    result already carries its own ``_stale``/``error`` verdict (a backoff-served
-    cache is marked stale at the source in ``_fetch_rich``), so a plain
-    ``not stale`` gate is enough; the old ``not pulls`` heuristic wrongly flagged
-    a confirmed-current repo with zero open PRs as stale."""
+    result already carries its own ``_stale``/``error`` verdict. Mixed-origin
+    results can also contain individual stale pulls; use the surviving displayed
+    records after deduplication rather than mislabeling a fresh replacement.
+    A confirmed-current repo with zero open PRs is not stale."""
     if not isinstance(session_id, str) or not fingerprint:
         return None
-    stale = any(result.get("_stale") is True or result.get("error") is not None for result in results)
+    stale = displayed_stale or any(
+        result.get("_stale") is True or result.get("error") is not None for result in results
+    )
     with _cache_lock:
         cached = _session_refresh_cache.get(session_id)
         if not stale:
@@ -2390,12 +2396,81 @@ def _open_identities(
     return identities
 
 
+def _shared_budget_scopes(identities: list[_Identity]) -> list[list[str]]:
+    """Group authenticated scopes with identical credentials in this refresh."""
+    groups: list[tuple[GitHubClient, list[str]]] = []
+    for identity in identities:
+        client = identity.authed_client
+        if client is None:
+            continue
+        for representative, scopes in groups:
+            if client.shares_credentials_with(representative):
+                scopes.append(identity.group.scope)
+                break
+        else:
+            groups.append((client, [identity.group.scope]))
+    return [scopes for _, scopes in groups if len(scopes) > 1]
+
+
+def _budget_observation(scope: str) -> tuple[dict[str, Any], dict[str, Any], float]:
+    """Snapshot observations around one authenticated serial fetch."""
+    with _cache_lock:
+        gates = {kind: dict(_backoff[scope][kind]) for kind in _BACKOFF_KINDS}
+        return gates, dict(_graphql_budget[scope]), _stack_backoff[scope]
+
+
+def _sync_new_budget_observations(
+    groups: list[list[str]], scope: str, before: tuple[dict[str, Any], dict[str, Any], float]
+) -> None:
+    """Share only new observations from a currently authenticated client.
+
+    Historical scope observations are not credential-proven: the default token
+    or a mapped login's stored credential may have changed since that gate was
+    set. A prior gate still applies to its own scope, but merely discovering
+    that two current tokens match must not transfer that old gate to the other
+    scope. The caches themselves remain identity-scoped.
+    """
+    peers = next((group for group in groups if scope in group), [])
+    if not peers:
+        return
+    before_gates, before_budget, before_stack = before
+    with _cache_lock:
+        for peer in peers:
+            if peer == scope:
+                continue
+            for kind in _BACKOFF_KINDS:
+                gate = _backoff[scope][kind]
+                if gate != before_gates[kind] and gate["until"] > _backoff[peer][kind]["until"]:
+                    if _active_backoff_locked(time.monotonic(), host=peer) is None:
+                        _backoff[peer]["notified"] = False
+                    _backoff[peer][kind] = dict(gate)
+            observation = _graphql_budget[scope]
+            if observation != before_budget and observation["remaining"] is not None:
+                _graphql_budget[peer] = dict(observation)
+            if _stack_backoff[scope] != before_stack:
+                _stack_backoff[peer] = max(_stack_backoff[peer], _stack_backoff[scope])
+
+
 def _fetch_identity(identity: _Identity, *, force: bool, flags: _NormalizeFlags) -> dict[RepoKey, dict[str, Any]]:
     """Its caches and gates are keyed by the identity's scoped host name, so the keys
     go in under that scope and come back under the real host."""
     keys, client = identity.group.keys, identity.opened
     if isinstance(client, AccountTokenError):
-        return {key: _error_entry(client) for key in keys}
+        # Never route a failed account through the default client. Preserve its
+        # own last-good result, explicitly stale with the auth error, even if an
+        # unrelated identity on the same host still refreshes successfully.
+        result = {}
+        for key in keys:
+            scoped_key = (identity.group.scope, *key[1:])
+            with _cache_lock:
+                rich = _graphql_cache.get(_rich_cache_key(scoped_key, flags=flags))
+                basic = _etag_cache.get(scoped_key)
+                # As in the ordinary GraphQL fallback, prefer the last REST
+                # open set when a subsequent probe disagreed with the rich one.
+                cached = rich if basic is None or _same_pull_set(basic["pulls"], rich) else basic
+                pulls = list(cached.get("pulls") or []) if cached is not None else []
+            result[key] = {**_pulls_result(pulls, fresh=False, stale=True), **_error_entry(client)}
+        return result
     scope = identity.group.scope
     scoped = [(scope, *key[1:]) for key in keys]
     if client.authenticated:
@@ -2447,8 +2522,15 @@ def _resolve_numbered(
         for key in group.links:
             last = _last_numbered_pulls((group.scope, *key[1:]), flags=flags)
             linked[key] = _pulls_result(last, fresh=False, stale=True)
-            if not last and isinstance(identity.opened, AccountTokenError):
+            if isinstance(identity.opened, AccountTokenError):
                 linked[key] |= _error_entry(identity.opened)
+        if isinstance(identity.opened, AccountTokenError):
+            for key in group.checkouts:
+                if results.get(key, {}).get("pulls"):
+                    continue
+                last = _last_numbered_pulls((group.scope, *key[1:]), flags=flags, require_own_head=True)
+                if last:
+                    results[key] = {**_pulls_result(last, fresh=False, stale=True), **_error_entry(identity.opened)}
         return
     # A checkout named after its PR (``pr-<n>``) has no branch the branch-keyed
     # lookups can match; resolve its number here, while this identity's client is
@@ -2521,11 +2603,18 @@ def _fetch_all(  # noqa: PLR0913 - explicit environment, host, transport and nor
         linked_results: dict[CheckoutKey, dict[str, Any]] = {}
         with contextlib.ExitStack() as stack:
             identities = _open_identities(stack, groups, env, transport)
+            shared = _shared_budget_scopes(identities)
             for identity in identities:
+                scope = identity.group.scope
+                before = _budget_observation(scope)
                 fetched.update(_fetch_identity(identity, force=force, flags=flags))
+                _sync_new_budget_observations(shared, scope, before)
             results_by_checkout = _checkout_results(by_checkout, fetched)
             for identity in identities:
+                scope = identity.group.scope
+                before = _budget_observation(scope)
                 _resolve_numbered(identity, results_by_checkout, linked_results, flags=flags, force=force)
+                _sync_new_budget_observations(shared, scope, before)
         has_token = all(identity.authed_client is not None for identity in identities if identity.group.login is None)
         return host_name, has_token, results_by_checkout, linked_results
 
@@ -2614,7 +2703,7 @@ def _show_link_account_error(covering: list[_RepoRow], result: dict[str, Any]) -
     if error.get("kind") != AccountTokenError.kind:
         return
     for row in covering:
-        if not row.entry["pulls"] and not row.entry.get("error"):
+        if not row.entry.get("error") and all(row.served_stale(pull) for pull in row.entry["pulls"]):
             row.entry["error"] = dict(error)
 
 
@@ -2645,8 +2734,8 @@ def _merge_suggested_pull(
         return False
     result = fetched.get(key) or {}
     pulls = _display_pulls(result.get("pulls") or [], settings)
+    _show_link_account_error(covering, result)
     if not pulls:
-        _show_link_account_error(covering, result)
         return True
     linked_by_url = {pull.get("url"): pull for pull in pulls if pull.get("url")}
     linked_stale = bool(result.get("_stale"))
@@ -2668,6 +2757,8 @@ def _merge_suggested_pull(
     # stands in front of it -- the rule the numbered path applies too. Its failure
     # still counts in the Session's freshness, which is tracked separately.
     for row in covering:
+        if linked_stale and (row.entry.get("error") or {}).get("kind") == AccountTokenError.kind:
+            continue
         if any(pull.get("url") in linked_by_url for pull in row.entry["pulls"]):
             row.entry["error"] = None
     return True
@@ -2803,7 +2894,7 @@ def _checkout_results(
         result = _pulls_result(list(pulls.values()), fresh=not origin.get("_stale"), stale=bool(origin.get("_stale")))
         if origin.get("error"):
             result["error"] = origin["error"]
-        elif not pulls and (account_error := _account_token_error(fetched[c] for c in candidates)) is not None:
+        elif not answered and (account_error := _account_token_error(fetched[c] for c in candidates)) is not None:
             result["error"] = account_error
         # A pull only an upstream fallback returned is stale whatever the origin
         # said, so aggregation keeps that per record rather than per checkout.
@@ -2825,18 +2916,36 @@ class _Resolved:
     remotes: list[tuple[str, str]]
 
 
-def _gh_destination(path: str, branch: str, *, host: str, force: bool) -> tuple[str, str] | None:
+def _gh_destination(  # noqa: PLR0913 - explicit checkout and identity policy
+    path: str,
+    branch: str,
+    *,
+    host: str,
+    force: bool,
+    accounts: OwnerAccounts = (),
+    origin: tuple[str, str] | None = None,
+    env: TokenEnvironment | None = None,
+) -> tuple[str, str] | None:
     """Share public destination discovery while respecting per-host backoff."""
     if host != "github.com":
         return None
-    now = time.monotonic()
-    with _cache_lock:
-        blocked = any(now < _backoff[host][kind]["until"] for kind in _BACKOFF_KINDS)
-    return gh_cache.destination(path, branch, force=force, blocked=blocked)
+
+    def blocked(login: str | None) -> bool:
+        now = time.monotonic()
+        scope = GitHubHost.dotcom().for_login(login).name
+        with _cache_lock:
+            return any(now < _backoff[scope][kind]["until"] for kind in _BACKOFF_KINDS)
+
+    return gh_cache.destination(path, branch, force=force, blocked=blocked, accounts=accounts, origin=origin, env=env)
 
 
 def _resolve_checkouts(
-    sessions: list[dict[str, Any]], settings: SnapshotSettings, trusted: dict[str, GitHubHost], *, force: bool = False
+    sessions: list[dict[str, Any]],
+    settings: SnapshotSettings,
+    trusted: dict[str, GitHubHost],
+    *,
+    force: bool = False,
+    env: TokenEnvironment | None = None,
 ) -> tuple[
     list[tuple[dict[str, Any], list[tuple[str, str | None]]]],
     dict[tuple[str, str | None], tuple[str | None, str | None, CheckoutKey | None]],
@@ -2863,7 +2972,15 @@ def _resolve_checkouts(
         host, repo, key = _identify(checkout, trusted, branch)
         remotes = _remote_repos(checkout, trusted, host)
         if branch is None and key is not None:
-            destination = _gh_destination(checkout, key[3], host=key[0], force=force)
+            destination = _gh_destination(
+                checkout,
+                key[3],
+                host=key[0],
+                force=force,
+                accounts=settings.owner_accounts,
+                origin=(key[1], key[2]),
+                env=env,
+            )
             if destination is not None and destination not in remotes:
                 remotes.append(destination)
         return _Resolved((path, branch), host, repo, key, remotes)
@@ -2938,8 +3055,9 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
     I/O; ``env`` and ``transport`` are test seams.
     """
 
-    trusted = trusted if trusted is not None else discover_trusted_hosts(env or SystemEnvironment())
-    per_session, ident, destinations, remotes = _resolve_checkouts(sessions, settings, trusted, force=force)
+    env = RefreshTokenEnvironment(env)
+    trusted = trusted if trusted is not None else discover_trusted_hosts(env)
+    per_session, ident, destinations, remotes = _resolve_checkouts(sessions, settings, trusted, force=force, env=env)
     # The pull request each suggestion-linked Session was started for, keyed by
     # Session id so it can be merged into that Session's own repo entries.
     suggested = _suggested_pulls(per_session, ident, remotes)
@@ -3010,7 +3128,10 @@ def build_snapshot(  # noqa: PLR0913 - explicit environment, host, transport and
         # this Session's only when it checks that key out, and a link's only when
         # it links it, so one Session never inherits another's failure.
         freshness_inputs = [(linked_fetched if role == "link" else fetched).get(key, {}) for role, key in fingerprint]
-        freshness = _session_freshness(session.get("id"), fingerprint, freshness_inputs, refreshed_at)
+        displayed_stale = any(row.served_stale(pull) for row in rows for pull in row.entry["pulls"])
+        freshness = _session_freshness(
+            session.get("id"), fingerprint, freshness_inputs, refreshed_at, displayed_stale=displayed_stale
+        )
         out_session = {
             "session_id": session.get("id"),
             "title": session.get("title") or "",

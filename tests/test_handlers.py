@@ -492,7 +492,7 @@ class _Recorder:
 
 @pytest.fixture
 def fork(tmp_path, monkeypatch):
-    monkeypatch.setattr(handlers.gh_cache, "gh_pr_repository", lambda _path: None)
+    monkeypatch.setattr(handlers.gh_cache, "gh_pr_repository", lambda _path, **_kwargs: None)
     return _fork_checkout(tmp_path)
 
 

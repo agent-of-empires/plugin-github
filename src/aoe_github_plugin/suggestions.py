@@ -542,13 +542,9 @@ def _search(client: GitHubClient, document: str, query: str, *, broad: bool = Fa
         search = data.get("search")
         if not isinstance(search, dict) or not isinstance(search.get("nodes"), list):
             raise TypeError("GitHub returned an invalid search")
-        nodes.extend(
-            completed
-            for node in search["nodes"]
-            if isinstance(node, dict) and node.get("url")
-            for completed in [_complete_timeline(client, node)]
-            if completed is not None
-        )
+        # Only the initial timeline page helps rank and cut the search results.
+        # Continuation is deferred to the open, retained candidates.
+        nodes.extend(node for node in search["nodes"] if isinstance(node, dict) and node.get("url"))
         info = search.get("pageInfo") or {}
         if not info.get("hasNextPage"):
             return nodes
@@ -870,9 +866,6 @@ def _state_lookup(
             node = repository.get("issueOrPullRequest") if isinstance(repository, dict) else None
             if not isinstance(node, dict):
                 continue
-            node = _complete_timeline(client, node)
-            if node is None:
-                continue
             state = node.get("issueState") or node.get("pullState")
             if isinstance(state, str):
                 # A draft reports OPEN, so it gets its own state to fail the OPEN check.
@@ -893,6 +886,8 @@ def _drop_not_open(
     client: GitHubClient,
     items: list[dict[str, Any]],
     seen: dict[tuple[str, int], tuple[str | None, dict[str, Any]]] | None = None,
+    *,
+    complete_timelines: bool = True,
 ) -> list[dict[str, Any]]:
     """Keep only the items GitHub still reports as open.
 
@@ -903,18 +898,27 @@ def _drop_not_open(
     leaves its stack's open PRs published. The lookups ride the existing GraphQL budget
     (``_data`` records the spend and trips the shared gate), and an item whose state cannot
     be read is no longer actionable either. The same node details enrich grouping for items
-    whose search shape lacked lineage (a mentioned pull request).
+    whose search shape lacked lineage (a mentioned pull request). Before the cut,
+    mentions use only the initial timeline page. After it, complete timelines once
+    by node ID for the retained open candidates, including cached mention details.
     """
     targets = list(dict.fromkeys(target for target in map(_state_target, items) if target is not None))
     if not targets:
         return items
     states, details = _state_lookup(client, targets, seen)
     kept: list[dict[str, Any]] = []
+    timelines: dict[str, dict[str, Any] | None] = {}
     for item in items:
         target = _state_target(item)
         if target is None or states.get(target) == "OPEN":
             if target is not None and target in details:
-                _apply_state_detail(item, details[target], target)
+                detail = details[target]
+                if complete_timelines:
+                    completed = _candidate_timeline(client, detail, timelines)
+                    if completed is None:
+                        continue
+                    detail = completed
+                _apply_state_detail(item, detail, target)
             kept.append(item)
     return kept
 
@@ -931,7 +935,7 @@ def _enrich_mentioned(
     mentioned = [item for item in items if item["criterion"] == "mentioned"]
     if not mentioned:
         return items
-    kept = _drop_not_open(client, mentioned, seen)
+    kept = _drop_not_open(client, mentioned, seen, complete_timelines=False)
     keep_ids = {id(item) for item in kept}
     return [item for item in items if item["criterion"] != "mentioned" or id(item) in keep_ids]
 
@@ -1558,6 +1562,25 @@ def _complete_timeline(client: GitHubClient, node: dict[str, Any]) -> dict[str, 
             return None
         pages += 1
     return {**node, "timelineItems": {"nodes": all_events}}
+
+
+def _candidate_timeline(
+    client: GitHubClient, node: dict[str, Any], timelines: dict[str, dict[str, Any] | None]
+) -> dict[str, Any] | None:
+    """Complete once per node ID in this refresh, caching even an unavailable continuation.
+
+    Reuse just the timeline connection, not the current state or other fields of
+    an alias. Nothing is cached across refreshes or credentials.
+    """
+    node_id = node.get("id")
+    if not isinstance(node_id, str):
+        return _complete_timeline(client, node)
+    if node_id not in timelines:
+        if not isinstance(node.get("timelineItems"), dict):
+            return node
+        timelines[node_id] = _complete_timeline(client, node)
+    completed = timelines[node_id]
+    return None if completed is None else {**node, "timelineItems": completed["timelineItems"]}
 
 
 def _apply_timeline_event(links: set[tuple[str, int]], event: dict[str, Any], repo: str) -> None:
