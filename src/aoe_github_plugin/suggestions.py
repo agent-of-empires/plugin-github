@@ -1471,7 +1471,13 @@ _STACK_REVIEW_DELIVERABLE: dict[str, str] = {
 }
 _REVIEW_KINDS = frozenset({"review_requested", "re_review", "re_review_dismissed"})
 _REF_URL_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:pull|issues)/(\d{1,9})\b")
-_REF_TEXT_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d{1,9})\b")
+_REF_TEXT_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([1-9]\d{0,8})\b")
+_CODE_RE = re.compile(
+    r"^[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(`{3,}(?!`)(?![^\n]*`)|~{3,})(?s:.*?)(?:^[ \t>]*\1[`~]*[ \t]*\r?$|\Z)"
+    r"|(?<!`)(`+)(?!`)[^\n]+?(?<!`)\2(?!`)",
+    re.MULTILINE,
+)
+_MARKDOWN_LINK_RE = re.compile(r"\[[^\[\]\n]*\]\([^()\s]*(?:[ \t]+[\"'][^()\n]*)?\)")
 
 
 def _github_identity(url: Any) -> tuple[str, int] | None:
@@ -1615,8 +1621,10 @@ def _timeline_links(node: dict[str, Any], repo: str) -> set[tuple[str, int]]:
 def _body_links(body: Any, repo: str) -> set[tuple[str, int]]:
     if not isinstance(body, str):
         return set()
-    links = {(f"{owner}/{name}".lower(), int(number)) for owner, name, number in _REF_URL_RE.findall(body)}
-    links.update((str(repo_name or repo).lower(), int(number)) for repo_name, number in _REF_TEXT_RE.findall(body))
+    prose = _CODE_RE.sub(" ", body)
+    links = {(f"{owner}/{name}".lower(), int(number)) for owner, name, number in _REF_URL_RE.findall(prose)}
+    text = _MARKDOWN_LINK_RE.sub(" ", prose)
+    links.update((str(repo_name or repo).lower(), int(number)) for repo_name, number in _REF_TEXT_RE.findall(text))
     return links
 
 
@@ -1982,11 +1990,11 @@ def _reference_pairs(
     """Item pairs joined by a reference that resolves to a known candidate of the same repository.
 
     Only references whose canonical identity is present in ``identities`` make a pair; two
-    items that close the same issue pair even when the issue itself is not a candidate.
+    items that close the same issue pair with each other when neither can pair with the issue itself.
     References that are not members of the candidate set are ignored, so an external epic or
     tracking issue cannot fuse unrelated items. A reference joins items of one repository only:
     a session works in one checkout. The third field marks a direct pair, a PR and an issue it
-    closes, which a hub's cap never drops.
+    closes, which is not dropped with a hub's edges.
     """
     pairs: list[tuple[int, int, bool]] = []
     closing_owners: dict[tuple[str, tuple[str, int]], list[int]] = {}
@@ -1998,6 +2006,8 @@ def _reference_pairs(
             if ref is not None and target is not None and target != index and ref[0] == _item_repo(item):
                 pairs.append((index, target, ref in closes))
         for closing in closes:
+            if closing in identities and closing[0] == _item_repo(item):
+                continue
             owners = closing_owners.setdefault((_item_repo(item), closing), [])
             pairs.extend((index, owner, False) for owner in owners)
             owners.append(index)
@@ -2009,11 +2019,22 @@ def _is_capped(items: list[dict[str, Any]], index: int) -> bool:
 
 
 def _union_references(
-    items: list[dict[str, Any]], identities: dict[tuple[str, int], int], union: Callable[[int, int], None]
+    items: list[dict[str, Any]],
+    identities: dict[tuple[str, int], int],
+    find: Callable[[int], int],
+    union: Callable[[int, int], None],
 ) -> None:
-    """Union the reference pairs, skipping every edge of a hub item (see ``_stack_groups``)."""
-    for first, second, direct in _reference_pairs(items, identities):
-        if direct or not (_is_capped(items, first) or _is_capped(items, second)):
+    """Union the reference pairs: closing pairs first, while their group stays within MAX_GROUP_SIZE units,
+    then the others, skipping every edge of a hub item (see ``_stack_groups``)."""
+    pairs = _reference_pairs(items, identities)
+    units = dict.fromkeys(map(find, range(len(items))), 1)
+    for first, second, direct in pairs:
+        root, joining = find(first), find(second)
+        if direct and root != joining and units[root] + units[joining] <= MAX_GROUP_SIZE:
+            union(root, joining)
+            units[root] += units[joining]
+    for first, second, direct in pairs:
+        if not (direct or _is_capped(items, first) or _is_capped(items, second)):
             union(first, second)
 
 
@@ -2045,7 +2066,7 @@ def _stack_roots(items: list[dict[str, Any]], *, references: bool = True) -> lis
     _union_branch_links([_stack_link(item) for item in items], union, _shared_base_members(items))
     _union_stack_members(items, identities, union)
     if references:
-        _union_references(items, identities, union)
+        _union_references(items, identities, find, union)
     return [find(index) for index in range(len(items))]
 
 
@@ -2063,7 +2084,7 @@ def _stack_groups(items: list[dict[str, Any]]) -> list[list[int]]:
     # A group of more than MAX_GROUP_SIZE units (a whole stack being one) is too broad to be one
     # task: the item whose references push it over (the one with the most) is a hub, and all its
     # edges are dropped for good (the flag keeps a later, partial regrouping from merging the
-    # survivors of a cut). Direct pairs elsewhere in the group, such as ``Fixes #N``, still merge.
+    # survivors of a cut). Direct pairs such as ``Fixes #N`` still merge, up to the cap.
     for _ in range(len(items)):
         hubs = [
             hub
