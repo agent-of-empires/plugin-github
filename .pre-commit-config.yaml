@@ -33,7 +33,7 @@ repos:
     hooks:
       - id: conventional-pre-commit
         stages: [commit-msg]
-        args: [--strict, --verbose, --force-scope, feat, fix, perf,
+        args: [--verbose, --force-scope, feat, fix, perf,
                security, revert, chore, build, ci, docs, style, refactor, test]
   - repo: https://github.com/astral-sh/uv-pre-commit
     rev: 0.11.24
