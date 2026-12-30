@@ -129,8 +129,8 @@ the current candidates, so it is not remembered after a sibling drops out. A low
 branch of the same name is not it; the upper PR may come from a fork, because
 its base names a branch the repository really has. Issues and PRs that reference
 each other also join one card: a PR's closing issue links, a body or comment
-reference (`#12` or `owner/repo#12`), and timeline cross-references are the
-edges, and only between items that are themselves suggestions in the same
+reference (`#12` or `owner/repo#12`, but not inside code or a Markdown link), and
+timeline cross-references are the edges, and only between items that are themselves suggestions in the same
 repository (a cross-repository reference never merges, since a session works in
 one checkout): two items that merely cite the same third reference stay separate,
 but two PRs that both close the same issue share one card. A group of more than 6
@@ -139,7 +139,8 @@ for one task: the item that pushes it over (the one with the most references, su
 as a tracking issue many items cite) loses all its reference edges and the rest
 regroup, so a direct pair such as a PR and the issue it closes still shares a card
 (even when that issue is the hub) while the items that only cite the hub become
-separate cards. A stack has no size
+separate cards. An issue closed by more PRs than fit keeps the first ones, up to 6
+units, and each other PR gets its own card. A stack has no size
 cap. Grouping crosses the
 own-PR and review sides, so one card's prompt keeps the boundary for every member
 it covers. The card is one displayed member, the anchor, in every displayed
