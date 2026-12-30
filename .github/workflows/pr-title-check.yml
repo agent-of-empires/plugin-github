@@ -1,8 +1,6 @@
 name: PR Title Check
 
-# Enforce Conventional Commits on the PR title. PRs are squash-merged, so the
-# title becomes the commit subject git-cliff consumes when generating
-# CHANGELOG.md and the release body. Mirrors the AoE core check.
+# Use the linted PR title as the squash commit subject; Release Please reads it.
 
 on:
   # GitHub blocks pull_request_target in public repos by default since 2026-12-02.
@@ -21,8 +19,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          # Keep this set in sync with cliff.toml's commit_parsers so accepted
-          # PR titles match what renders into the changelog.
           types: |
             feat
             fix
