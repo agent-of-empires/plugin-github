@@ -52,6 +52,8 @@ jobs:
     permissions:
       contents: write
     uses: ./.github/workflows/release.yml
+    secrets:
+      AOE_FEATURED_PR_TOKEN: ${{ secrets.AOE_FEATURED_PR_TOKEN }}
     with:
       tag: ${{ needs.prepare.outputs.tag }}
       release_id: ${{ needs.prepare.outputs.release_id }}

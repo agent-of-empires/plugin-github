@@ -877,8 +877,15 @@ Use `release.yml` only after a draft exists. If a tag exists but the draft
 cannot be recovered, leave the tag unchanged and ask a maintainer to recover
 the draft for that exact commit.
 
-If GitHub refuses to publish an older draft after workflow files changed on
-`main`, leave it unpublished and ask a maintainer to review the pinned release.
+If workflow files changed after the draft was cut, the built-in token cannot
+publish it. Leave the draft and its assets unchanged. A release maintainer must:
+
+1. Confirm the draft and its tag identify the same commit on protected `main`.
+2. Re-run the release checks against that exact commit in a read-only job. Verify
+   the expected asset names and SHA-256 digests against those build outputs.
+3. After the required approval, publish the existing draft in GitHub with an
+   identity authorized to update releases for that commit. Do not move the tag
+   or mark an older release as Latest.
 
 The post-release job uses the `release` environment secret
 `AOE_FEATURED_PR_TOKEN` to open a PR in Agent of Empires pinning this version

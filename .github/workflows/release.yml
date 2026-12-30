@@ -12,6 +12,9 @@ on:
       release_sha:
         type: string
         required: true
+    secrets:
+      AOE_FEATURED_PR_TOKEN:
+        required: false
   workflow_dispatch:
     inputs:
       tag:
