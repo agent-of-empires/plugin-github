@@ -100,7 +100,7 @@ jq -r '.body // ""' <<< "$verify_draft" > "$notes"
 cat "$metadata" >> "$notes"
 verify_assets "$inventory"
 verify_release true >/dev/null
-gh api -X PATCH "$endpoint" -F draft=false -f make_latest="$make_latest" -F "body=@$notes" >/dev/null
+gh api -X PATCH "$endpoint" -f tag_name="$RELEASE_TAG" -F draft=false -f make_latest="$make_latest" -F "body=@$notes" >/dev/null
 published=$(verify_release false)
 verify_assets "$inventory"
 jq -er '.html_url' <<< "$published"
