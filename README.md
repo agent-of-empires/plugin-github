@@ -849,6 +849,13 @@ applies before publication. GitHub Actions checks that exact commit, then
 uploads the release assets and publishes. If checks or upload fail, retry the
 unpublished draft with `gh workflow run release.yml --ref main -f tag=vX.Y.Z`.
 Do not move release tags.
+
+If Release Please fails before creating a draft, fix the failure and rerun
+**Release Please** from `main` (`gh workflow run release-please.yml --ref main`).
+Use `release.yml` only after a draft exists. If a tag exists but the draft
+cannot be recovered, leave the tag unchanged and ask a maintainer to recover
+the draft for that exact commit.
+
 If GitHub refuses to publish an older draft after workflow files changed on
 `main`, leave it unpublished and ask a maintainer to review the pinned release.
 
