@@ -1473,7 +1473,7 @@ _REVIEW_KINDS = frozenset({"review_requested", "re_review", "re_review_dismissed
 _REF_URL_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:pull|issues)/(\d{1,9})\b")
 _REF_TEXT_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([1-9]\d{0,8})\b")
 _CODE_RE = re.compile(
-    r"^[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(`{3,}(?![^\n]*`)|~{3,})(?s:.*?)(?:^[ \t>]*\1[`~]*[ \t]*\r?$|\Z)"
+    r"^[ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(`{3,}(?!`)(?![^\n]*`)|~{3,})(?s:.*?)(?:^[ \t>]*\1[`~]*[ \t]*\r?$|\Z)"
     r"|(?<!`)(`+)(?!`)[^\n]+?(?<!`)\2(?!`)",
     re.MULTILINE,
 )
@@ -2027,11 +2027,12 @@ def _union_references(
     """Union the reference pairs: closing pairs first, while their group stays within MAX_GROUP_SIZE units,
     then the others, skipping every edge of a hub item (see ``_stack_groups``)."""
     pairs = _reference_pairs(items, identities)
-    units = [find(index) for index in range(len(items))]
+    units = dict.fromkeys(map(find, range(len(items))), 1)
     for first, second, direct in pairs:
-        roots = {find(first), find(second)}
-        if direct and len({unit for unit in units if find(unit) in roots}) <= MAX_GROUP_SIZE:
-            union(first, second)
+        root, joining = find(first), find(second)
+        if direct and root != joining and units[root] + units[joining] <= MAX_GROUP_SIZE:
+            union(root, joining)
+            units[root] += units[joining]
     for first, second, direct in pairs:
         if not (direct or _is_capped(items, first) or _is_capped(items, second)):
             union(first, second)
