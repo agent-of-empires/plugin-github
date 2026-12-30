@@ -1,6 +1,6 @@
 name: PR Title Check
 
-# Squash-merge makes the PR title the commit subject used by Release Please.
+# Use the linted PR title as the squash commit subject; Release Please reads it.
 
 on:
   # GitHub blocks pull_request_target in public repos by default since 2026-12-02.
