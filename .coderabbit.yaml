@@ -8,6 +8,7 @@
 # gates at `warning` until real PR traffic justifies `error`. Linters that CI
 # already runs (ruff, mypy) are left to CI to avoid duplicate signal.
 
+inheritance: true
 language: en-US
 
 tone_instructions: "Review code like a calm, friendly senior engineer. Be clear, constructive, and encouraging. Explain the reasoning behind suggestions, assume good intentions, and occasionally use light, friendly humor when appropriate."
@@ -88,8 +89,10 @@ reviews:
     title:
       mode: warning
       requirements: |
-        PR titles should start with a Conventional Commit prefix: `feat:`, `fix:`, `docs:`, `refactor:`, `chore:`, `test:`, `perf:`, `ci:`, `build:`, `style:`, `security:`, or `revert:`.
-        Use imperative mood, lowercase subject. Keep the title under ~70 chars and let the body carry the detail.
+        PR titles should start with a Conventional Commit prefix: `feat:`, `fix:`,
+        `docs:`, `refactor:`, `chore:`, `test:`, `perf:`, `ci:`, `build:`,
+        `style:`, `security:`, or `revert:`. Use imperative mood, lowercase
+        subject, under ~70 chars.
     description:
       mode: warning
 
@@ -109,7 +112,6 @@ reviews:
       enabled: true
     github-checks:
       enabled: true
-      timeout_ms: 90000
     shellcheck:
       enabled: false
     languagetool:
