@@ -4,14 +4,15 @@ GitHub integration for [Agent of Empires](https://github.com/agent-of-empires/ag
 Surface pull request state alongside your agent sessions, and (later) drive the
 common git/GitHub operations from #658 without dropping into a terminal.
 
-> Status: **read operations**. This release ports the GitHub client + token-auth
+> Status: **read operations + explicit Fix CI request**. This release ports the GitHub client + token-auth
 > layer from AoE core (PR #1681 / issue #1667) into a Tier 1 plugin worker, with
 > structured `github.status` (open PRs for the branch, each with its URL) and
 > `github.open` (open-in-GitHub). The per-session pane shows rich PR state
 > (state incl. merged, review state, merge conflicts, merge queue position and
 > state, CI checks, and unresolved comments) when a token is present, degrading
-> to open PRs only without one. The write operations (create/merge PR, push, pull,
-> fix-CI) land in follow-ups.
+> to open PRs only without one. The explicit Fix CI pane action requests an
+> agent pass in the current session; GitHub writes (create/merge PR, push, pull)
+> remain follow-ups.
 
 ## Layout
 
@@ -23,6 +24,7 @@ src/aoe_github_plugin/
   client.py          GitHubClient + header-driven error classification
   errors.py          error taxonomy, each variant with an actionable hint
   handlers.py        the plugin's features (github.status)
+  fix_ci.py          checkout-bound, draft-only agent requests
   utils/             gitctx (remote/branch introspection), rpc (response builders)
 tests/               pytest suite (no network, no real gh)
 ```
@@ -36,8 +38,10 @@ aoe plugin install agent-of-empires/plugin-github
 ```
 
 Installing prompts for the plugin's declared capabilities (`net`,
-`runtime.worker`, `session.read`, `notifications`, `browser_open`) before
-anything is written.
+`runtime.worker`, `session.read`, `notifications`, `browser_open`, `session.message`) before
+anything is written. The `session.message` grant is used only for the explicit
+**Fix CI in session** action in the GitHub pane. It does not create sessions,
+request unattended permissions, or grant GitHub writes.
 
 ## What it contributes
 
@@ -53,6 +57,27 @@ anything is written.
 The CLI nests those commands under the manifest's `github` group (SDK API 27):
 `aoe github status`, `aoe github refresh`, `aoe github open`, and
 `aoe github open_pr`.
+
+### Fix CI in the current session
+
+When the selected open PR matches a checkout's exact head repository and branch
+and at least one check run is failing, the web GitHub pane offers **Fix CI in
+session**. The worker binds each displayed action to a single-use token for
+that session and PR. A click forces a fresh read of that session's PR and checks; stale,
+closed, mismatched, passing or unavailable results send nothing. The action
+uses `github.fixCi` and the host's `sessions.message.send` RPC (API 15), so the
+worker needs the `session.message` capability but no session creation or
+unattended approval grant. It asks the current agent to verify the checkout and
+logs, prepare draft local fixes and tests, and show the plan and diff before any
+GitHub writes. Check names and logs are not interpolated into the request.
+The plugin itself does not perform GitHub writes. The message asks the agent
+not to write; it does not change the agent’s existing approval mode. For terminal
+sessions the host delivers plain input. The host may queue or steer the message
+when the agent is busy. The worker allows 30 seconds for the host's bounded
+message delivery, reports known refusals separately, and never automatically
+retries an uncertain delivery. After an uncertain response, check the session
+before clicking again. Background refreshes and suggestions do not
+invoke this action. Existing pane buttons are read-only in the terminal.
 
 ### GitHub suggestions
 
@@ -93,9 +118,7 @@ per group instead of one per source. A stack is a run of suggested PRs in one
 repository where one PR's base branch is another's head branch in that same
 repository, or PRs that share a GitHub native stack. Native stack membership
 keeps one card together when an intermediate PR is missing from the suggestion
-items; the stack fields on the PR search and on the state read cover it, and a
-small REST stack lookup (cached, and skipped on failure) is only the fallback for
-a stack the GraphQL read returned without entries. Several PRs on one base branch are a branching stack when they share the base
+items; the stack fields on the PR search and on the state read cover it. Several PRs on one base branch are a branching stack when they share the base
 PR's author; a child by another author (`develop`, a release branch, or a
 colleague's PR on your stack branch) is an unrelated sibling and does not join the
 base PR, while the same-author children still do. The author check reads
@@ -103,8 +126,10 @@ the current candidates, so it is not remembered after a sibling drops out. A low
 branch of the same name is not it; the upper PR may come from a fork, because
 its base names a branch the repository really has. Issues and PRs that reference
 each other also join one card: a PR's closing issue links, a body or comment
-reference (`#12` or `owner/repo#12`), and timeline cross-references are the
-edges, and only between items that are themselves suggestions in the same
+reference (`#12` or `owner/repo#12`, but not inside code or a Markdown link, and
+not a number that starts with 0, such as `#001122`), and timeline
+cross-references are the edges, and only between items that are themselves
+suggestions in the same
 repository (a cross-repository reference never merges, since a session works in
 one checkout): two items that merely cite the same third reference stay separate,
 but two PRs that both close the same issue share one card. A group of more than 6
@@ -113,7 +138,9 @@ for one task: the item that pushes it over (the one with the most references, su
 as a tracking issue many items cite) loses all its reference edges and the rest
 regroup, so a direct pair such as a PR and the issue it closes still shares a card
 (even when that issue is the hub) while the items that only cite the hub become
-separate cards. A stack has no size
+separate cards. Closing links join in suggestion order, and one that would take
+the group past 6 units is skipped, so some of the PRs that close one issue, or some
+of the issues one PR closes, can end up on other cards. A stack has no size
 cap. Grouping crosses the
 own-PR and review sides, so one card's prompt keeps the boundary for every member
 it covers. The card is one displayed member, the anchor, in every displayed
@@ -143,8 +170,11 @@ and its draft prompt carries every member's URL and requirement in that order,
 shortening the URL list rather than the draft-only boundary if the group is too
 large to name in full. A group costs one slot of `suggestion_limit`. Unread mentions are read before
 the limit is applied (their lineage and stack data come from that read, and a
-closed one holds no slot), and the later revalidation reuses that read. Every
-member is revalidated before the card is assembled, so a member that merged or
+closed one holds no slot), and the later revalidation reuses that read. Only the
+initial timeline page participates in the cut; the worker reads continuation
+pages once per node ID for retained, open candidates. Later timeline links can
+join or separate retained candidates, but do not recover an item already cut.
+Every member is revalidated before the card is assembled, so a member that merged or
 closed meanwhile drops out alone and the rest still publish. Only items that
 matched an enabled criterion are grouped, so a missing intermediate PR splits a
 branch-lineage stack (a native stack keeps it together). Draft PRs are not suggested, so they never join a card.
@@ -517,8 +547,18 @@ batched GraphQL queries/hr. The realistic steady state is far cheaper: most tick
 are a `304`, so the REST cost is ~0 and GraphQL spends ~1 point per repo per
 ceiling expiry on the digest (a large multi-repo workspace holds around a couple
 hundred points/hr where the pre-digest design burned its way through the entire
-5000/hr budget). The fast local session tick (a couple seconds, no network) is
-separate and unaffected by `ui_refresh_secs`.
+5000/hr budget). Local session reconciliation is separate from network polling:
+`session.lifecycle.changed` notifications coalesce into an authoritative
+`sessions.list` read (also on changes to `include_snoozed_sessions`). A 30-second
+fallback catches missed notifications, snoozes, and host-reported workspace
+topology changes, which may not emit lifecycle events. Only a changed topology
+triggers a refresh; live checkout-only branch changes that leave the host's
+metadata unchanged are detected by the next network refresh (configured via
+`ui_refresh_secs`, 120 seconds by default plus jitter and processing time) or by
+a manual Refresh.
+A failed list leaves existing UI intact and retries after five seconds. With
+background polling enabled, the local reconciliation cadence is independent of
+`ui_refresh_secs`; setting it to `0` disables both automatic paths.
 
 When a user-initiated refresh (the pane's Refresh action) hits an active backoff,
 the worker raises one in-app `ui.notify` (a warning, "GitHub rate limited") via
@@ -623,9 +663,9 @@ The host replies on stdin; the worker ignores the reply (a push is best-effort).
 The network poll interval comes from the `ui_refresh_secs` setting, which the
 worker reads at startup via the `config.get` host RPC (`agent-of-empires#2399`).
 Precedence: the setting, else the `AOE_GITHUB_UI_REFRESH_SECS` env override,
-else 120s (sized for the rate-limit budget above); `0` disables the background
-poll (startup and refresh pushes still happen). Unlike a push, the startup `config.get` blocks for its reply, which is
-safe: the host always answers a worker call (an unknown method comes back as an
+else 120s (sized for the rate-limit budget above); `0` disables periodic and
+lifecycle-triggered background refreshes (startup and manual refresh pushes still
+happen). Unlike a push, the startup `config.get` blocks for its reply, which is safe: the host always answers a worker call (an unknown method comes back as an
 error, not silence).
 
 `ignore_submodules` defaults on. It removes initialized child submodules from
@@ -780,7 +820,7 @@ other owner's private repos. GitHub answers 404, which reads as "no PR".
 
 Map each owner to the account that can see it:
 
-1. Run `gh auth login` once for each account.
+1. Use [GitHub CLI 2.40.0 or newer](https://github.com/cli/cli/releases/tag/v2.40.0), which supports `gh auth token --user`. Run `gh auth login` once for each account.
 2. Open the advanced setting **Per-owner GitHub accounts**.
 3. Add a row per owner. Fill in the owner (`acme-corp`) and the `gh` account
    exactly as `gh auth status` spells it.
@@ -790,30 +830,89 @@ an empty list changes nothing. Rows apply to github.com only. A GHES server
 keeps its own token.
 
 If you edit the raw settings JSON in the TUI, give every row a unique `"id"`.
-The web settings UI fills it in.
+The web settings UI fills it in. If the mapping cannot yet be read from the
+host, session and checkout lookups do not use the default token in its place;
+refresh and retry instead. A running worker uses the latest acknowledged mapping.
+Startup snapshots replay only if their recorded mapping matches the current one;
+older snapshots without that metadata wait for a live refresh.
 
 When an account is not signed in, its owner's rows show an error that names the
 account and the login command. The plugin never falls back to the default token
-for that owner, since that would bring the 404 back. In `github.status`, a failed
-account on an upstream is skipped like any other upstream failure. `github.open`
+for that owner, since that would bring the 404 back. The pane retains any
+last-known pulls for that same account and marks them stale with the token error.
+In `github.status`, a failed account on an upstream is skipped like any other upstream failure. `github.open`
 falls back to the compare URL.
 
-Limits: GitHub suggestions, the setup checks, and the `gh pr view` upstream
-discovery still run as the active `gh` account.
+With owner mappings configured, optional `gh pr view` discovery only uses an
+unambiguous explicitly configured GitHub base repository (`gh repo set-default`),
+constraining both the repository and branch and selecting the base owner's token
+without switching the active CLI account. Ambiguous parent/default inference is
+skipped; configured remotes still use their own mapped API credentials. The
+optional cache is scoped by target and account. When a session refresh uses the
+same token for both mapped and default scopes, it shares newly observed rate
+limits between those live clients, not historical gates of unverified provenance.
+Cached pull records remain separate. A mixed fresh/cached row retains the last
+successful session stamp when a distinct stale pull is still displayed.
+
+Limits: GitHub suggestions and their setup checks still use the default
+token; the owner mapping currently only routes session and checkout lookups.
 
 ## Releases
 
-Tagging `vX.Y.Z` runs the checks and publishes a GitHub Release with a source
-archive and its content hash (`.github/workflows/release.yml`). On a successful
-publish the `featured-pr` job then opens a PR on `agent-of-empires/agent-of-empires`
-that pins the release's source tree hash in `plugins/featured.toml`, marking it
-trusted. It no-ops if the version is already pinned.
+Before enabling releases, a repository administrator must:
 
-That job needs an `AOE_FEATURED_PR_TOKEN` secret (a fine-scoped PAT or App token
-with contents and pull-request write on `agent-of-empires/agent-of-empires`); it
-is skipped with a warning if the secret is unset. It runs behind the
-required-reviewer `release` environment, so it waits for maintainer approval
-before the cross-repo PR opens.
+1. Configure the `release` environment with required maintainer reviewers,
+   prevent self-review, and disable administrator bypass. Store
+   `AOE_FEATURED_PR_TOKEN` only as a secret in that environment, if used.
+2. Activate a tag ruleset covering `refs/tags/v*` without exclusions. Restrict
+   updates and deletions, allow creation, and do not give any actor bypass.
+   This protects the tag from creation through publication; a final tag check
+   alone cannot make the publish request conditional on an existing tag's SHA.
+3. Set the squash merge commit subject default to the PR title, or copy the
+   exact linted PR title into the squash subject at merge time. This also
+   applies to one-commit PRs.
+4. Set the repository Actions variable `RELEASE_POLICY_READY=true` after
+   checking the protections. Unset it before relaxing either protection.
+   The workflow checks visible rules; GitHub may hide bypass settings from
+   the workflow token, so the variable records the administrator's check.
+
+Release Please opens a PR with the next version and changelog. If GitHub
+requests approval to run the bot's checks, select **Approve workflows to run**
+on the latest commit. Review the versions and changelog and merge after CI passes.
+
+The merge tags the release commit and creates a draft. The `release` environment
+applies before publication. GitHub Actions checks that exact commit, then
+uploads the release assets and publishes. If checks or upload fail, retry the
+unpublished draft with `gh workflow run release.yml --ref main -f tag=vX.Y.Z`.
+Do not move release tags.
+
+The workflow keeps existing assets only if their names and digests match.
+If it finds unexpected or invalid assets, a maintainer must inspect the draft
+before retrying. Older stable drafts can publish without taking over Latest.
+
+If Release Please fails before creating a draft, fix the failure and rerun
+**Release Please** from `main` (`gh workflow run release-please.yml --ref main`).
+Use `release.yml` only after a draft exists. If a tag exists but the draft
+cannot be recovered, leave the tag unchanged and ask a maintainer to recover
+the draft for that exact commit.
+
+If workflow files changed after the draft was cut, the built-in token cannot
+publish it. Leave the draft and its assets unchanged. A release maintainer must:
+
+1. Confirm the draft and its tag identify the same commit on protected `main`.
+2. Re-run the release checks against that exact commit in a read-only job. Verify
+   the expected asset names and SHA-256 digests against those build outputs.
+3. After the required approval, publish the existing draft in GitHub with an
+   identity authorized to update releases for that commit. Do not move the tag
+   or mark an older release as Latest.
+
+The post-release job uses the `release` environment secret
+`AOE_FEATURED_PR_TOKEN` to open a PR in Agent of Empires pinning this version
+in `plugins/featured.toml`. If the secret is unset, pin the release by hand
+only after checking the published tag still resolves to the commit in the
+release notes. Installation requires an AoE build that includes the merged pin.
+
+The release includes the source archive, wheel and source distribution.
 
 ## Discovery
 

@@ -1,0 +1,60 @@
+name: Release Please
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-please-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Update release PR or draft a release
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
+      release_id: ${{ steps.release.outputs.id }}
+      release_sha: ${{ steps.release.outputs.sha }}
+    steps:
+      - name: Checkout trusted workflow source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          path: trusted
+
+      - name: Check release safeguards
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_POLICY_READY: ${{ vars.RELEASE_POLICY_READY }}
+        run: bash trusted/scripts/check_release_policy.sh
+
+      # GitHub queues CI on bot-created PRs until a maintainer approves the run.
+      - id: release
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          target-branch: main
+
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.release_created == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    secrets:
+      AOE_FEATURED_PR_TOKEN: ${{ secrets.AOE_FEATURED_PR_TOKEN }}
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+      release_id: ${{ needs.prepare.outputs.release_id }}
+      release_sha: ${{ needs.prepare.outputs.release_sha }}

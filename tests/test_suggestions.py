@@ -25,13 +25,14 @@ STATE_ALIAS_RE = re.compile(
 )
 
 
-def _state_answers(query, states):
+def _state_answers(query, states, details=None):
     """One ``(repository, item)`` node per alias in a state query; absent means open.
 
     A ``DROPPED`` entry answers the way GitHub does for a deleted target: a null node and a
     path-specific error next to valid siblings.
     """
     answers, errors = {}, []
+    details = details or {}
     for index, (owner, name, number) in enumerate(STATE_ALIAS_RE.findall(query)):
         target = f"{owner}/{name}#{number}"
         state = states.get(target, "OPEN")
@@ -41,6 +42,8 @@ def _state_answers(query, states):
         node = None if state is None else {"issueState": state}
         if state == "DRAFT":
             node = {"pullState": "OPEN", "pullDraft": True}
+        if node is not None:
+            node.update(details.get(target, {}))
         answers[f"s{index}"] = {"issueOrPullRequest": node}
     return answers, errors
 
@@ -61,11 +64,12 @@ class FakeClient:
         context_pages=None,
         timeline_pages=None,
         states=None,
-        stacks=None,
+        state_details=None,
     ):
         self.searches = searches or {}
         # "owner/repo#12" -> "OPEN"/"CLOSED"/"MERGED", or None for an item GitHub no longer returns.
         self.states = states or {}
+        self.state_details = state_details or {}
         self.login = login
         self.notifications = notifications if notifications is not None else []
         self.comments = comments or {}
@@ -73,7 +77,6 @@ class FakeClient:
         self.thread_pages = list(thread_pages or [])
         self.context_pages = list(context_pages or [])
         self.timeline_pages = list(timeline_pages or [])
-        self.stacks = stacks if stacks is not None else []
         self.queries = []
         self.node_ids = []
         self.rest = []
@@ -103,7 +106,7 @@ class FakeClient:
             # selection across both fragments has to fail here the way it does on GitHub.
             if "{ state }" in query:
                 return {"errors": [{"message": "Fields 'state' conflict: the halves have different types"}]}
-            answers, errors = _state_answers(query, self.states)
+            answers, errors = _state_answers(query, self.states, self.state_details)
             return {
                 "data": {
                     "rateLimit": {"cost": 1, "remaining": 4000},
@@ -135,8 +138,6 @@ class FakeClient:
         self.rest.append((path, dict(params or {}), None))
         if path.startswith("/notifications"):
             return []
-        if path.endswith("/stacks"):
-            return self.stacks
         return self.comments[path]
 
 
@@ -185,6 +186,21 @@ def _discover(client, enabled, **kwargs):
     return suggestions._discover(client, enabled=set(enabled), repos=set(), orgs=set(), project_repos=set(), **kwargs)
 
 
+def _native_stack(*numbers):
+    return {
+        "id": "STACK_1",
+        "entries": {
+            "nodes": [
+                {
+                    "position": position,
+                    "pullRequest": {"number": number, "url": f"https://github.com/acme/widgets/pull/{number}"},
+                }
+                for position, number in enumerate(numbers, 1)
+            ]
+        },
+    }
+
+
 def _check_run(name, conclusion, status="COMPLETED"):
     return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion}
 
@@ -197,8 +213,6 @@ def _authored_pr(**overrides):
 def _reset_caches(monkeypatch):
     monkeypatch.setattr(suggestions, "_notifications_cache", {"etag": None, "items": []})
     monkeypatch.setattr(suggestions, "_comment_cache", {})
-    monkeypatch.setattr(suggestions, "_native_stack_cache", {})
-    monkeypatch.setattr(suggestions, "_native_stack_backoff", {})
     monkeypatch.setattr(refresh, "backoff_until", lambda _api: 0.0)
 
 
@@ -1556,21 +1570,15 @@ def test_two_prs_closing_the_same_issue_share_one_card(monkeypatch):
     assert len(items) == 1
 
 
-def test_a_pr_outside_every_native_stack_skips_the_rest_stack_lookup(monkeypatch):
-    first = _pr(number=42, url="https://github.com/acme/widgets/pull/42", stack=None)
-    second = _pr(number=43, url="https://github.com/acme/widgets/pull/43", stack=None)
-    client = FakeClient({" review-requested:@me": [first, second]})
-    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
-    assert len(items) == 2
-    assert [path for path, _, _ in client.rest if path.endswith("/stacks")] == []
-
-
 def test_a_not_found_timeline_continuation_drops_the_item(monkeypatch):
     issue = _issue(number=7, body="")
     issue["id"] = "ISSUE_7"
     issue["timelineItems"] = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}
     pr = _pr(body="")
-    client = FakeClient({" review-requested:@me": [pr], "assignee:@me": [issue]})
+    client = FakeClient(
+        {" review-requested:@me": [pr], "assignee:@me": [issue]},
+        state_details={"acme/widgets#7": {"id": issue["id"], "timelineItems": issue["timelineItems"]}},
+    )
     client.timeline_pages = [
         {
             "data": {"rateLimit": {"cost": 1, "remaining": 4000}, "node": None},
@@ -1669,6 +1677,7 @@ def test_a_long_stack_and_its_issue_still_merge_above_the_size_cap(monkeypatch):
         )
         for index in range(count)
     ]
+    prs[0]["closingIssuesReferences"] = {"nodes": [{"number": 7, "url": "https://github.com/acme/widgets/issues/7"}]}
     client = FakeClient({" review-requested:@me": prs, "assignee:@me": [_issue(number=7, body="")]})
     items = _fetch_items(
         monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
@@ -1956,7 +1965,10 @@ def test_any_timeline_continuation_error_drops_only_that_item(monkeypatch):
     issue["id"] = "ISSUE_7"
     issue["timelineItems"] = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}
     pr = _pr(body="")
-    client = FakeClient({" review-requested:@me": [pr], "assignee:@me": [issue]})
+    client = FakeClient(
+        {" review-requested:@me": [pr], "assignee:@me": [issue]},
+        state_details={"acme/widgets#7": {"id": issue["id"], "timelineItems": issue["timelineItems"]}},
+    )
     client.timeline_pages = [{"errors": [{"type": "INTERNAL", "message": "boom"}], "data": {"node": None}}]
     items = _fetch_items(
         monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
@@ -2024,12 +2036,149 @@ def test_grouping_queries_select_timeline_cross_references():
     assert "createdAt" not in suggestions._TIMELINE_EVENT_FIELDS
 
 
+def _paged_timeline_node(node_id):
+    return {"id": node_id, "timelineItems": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}}
+
+
+def _timeline_page(*events):
+    return {
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4000},
+            "node": {"timelineItems": {"nodes": list(events), "pageInfo": PAGE_DONE}},
+        }
+    }
+
+
+def test_timeline_only_pages_open_candidates_after_cut_and_deduplication(monkeypatch):
+    # Forty distinct nodes match two criteria. The initial result pages and
+    # revalidation both advertise continuation. Only three survive the cut.
+    count, limit = 40, 3
+    issues = [
+        _issue(number=n, url=f"https://github.com/acme/widgets/issues/{n}", **_paged_timeline_node(f"I{n}"))
+        for n in range(1, count + 1)
+    ]
+    client = FakeClient(
+        {"assignee:@me": issues, "created:>=": issues},
+        state_details={f"acme/widgets#{n}": _paged_timeline_node(f"I{n}") for n in range(1, count + 1)},
+        timeline_pages=[_timeline_page()] * (count * 2 + limit),
+    )
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"assigned_issues", "new_issues"},
+        repos_raw="acme/widgets",
+        orgs_raw="",
+        limit_raw=limit,
+    )
+    assert len(items) == limit
+    assert client.queries.count("timeline") == limit
+    assert client.node_ids == [f"I{n}" for n in range(1, limit + 1)]
+
+
+def test_timeline_pagination_is_deduplicated_by_node_id_even_if_aliases_differ(monkeypatch):
+    lower = _issue(number=7, **_paged_timeline_node("I7"))
+    upper = _issue(
+        number=7,
+        url="https://github.com/Acme/Widgets/issues/7",
+        repository={"nameWithOwner": "Acme/Widgets"},
+        **_paged_timeline_node("I7"),
+    )
+    client = FakeClient(
+        {"assignee:@me": [lower, upper]},
+        state_details={"acme/widgets#7": _paged_timeline_node("I7"), "Acme/Widgets#7": _paged_timeline_node("I7")},
+        timeline_pages=[_timeline_page()] * 4,
+    )
+    _fetch_items(monkeypatch, client, enabled={"assigned_issues"}, repos_raw="", orgs_raw="")
+    assert client.queries.count("timeline") == 1
+    assert client.node_ids == ["I7"]
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_mention_enrichment_defers_continuation_until_after_cut(monkeypatch, limit):
+    review = _pr(number=43, url="https://github.com/acme/widgets/pull/43")
+    client = FakeClient(
+        {"review-requested:@me": [review]},
+        notifications=[
+            _notification(
+                subject={
+                    "type": "PullRequest",
+                    "title": "Mention",
+                    "url": "https://api.github.com/repos/acme/widgets/pulls/42",
+                }
+            )
+        ],
+        state_details={"acme/widgets#42": _paged_timeline_node("PR42")},
+        timeline_pages=[_timeline_page()],
+    )
+    items = _fetch_items(
+        monkeypatch,
+        client,
+        enabled={"review_requested", "mentioned"},
+        repos_raw="",
+        orgs_raw="",
+        limit_raw=limit,
+    )
+    assert len(items) == limit
+    assert client.queries.count("states") == 2  # one mention lookup, one remaining candidate query
+    assert client.queries.count("timeline") == limit - 1
+    if limit == 2:
+        assert client.node_ids == ["PR42"]
+        assert client.queries.index("timeline") > max(
+            i for i, method in enumerate(client.queries) if method == "states"
+        )
+
+
+def test_closed_candidate_does_not_spend_timeline_budget(monkeypatch):
+    issue = _issue(**_paged_timeline_node("I7"))
+    client = FakeClient(
+        {"assignee:@me": [issue]},
+        states={"acme/widgets#7": "CLOSED"},
+        state_details={"acme/widgets#7": _paged_timeline_node("I7")},
+    )
+    assert _fetch_items(monkeypatch, client, enabled={"assigned_issues"}, repos_raw="", orgs_raw="") == []
+    assert "timeline" not in client.queries
+
+
+def test_unavailable_timeline_is_not_retried_for_duplicate_node(monkeypatch):
+    lower = _issue(number=7, **_paged_timeline_node("I7"))
+    upper = _issue(
+        number=7,
+        url="https://github.com/Acme/Widgets/issues/7",
+        repository={"nameWithOwner": "Acme/Widgets"},
+        **_paged_timeline_node("I7"),
+    )
+    client = FakeClient(
+        {"assignee:@me": [lower, upper]},
+        state_details={"acme/widgets#7": _paged_timeline_node("I7"), "Acme/Widgets#7": _paged_timeline_node("I7")},
+        timeline_pages=[{"data": {"node": None}}],
+    )
+    assert _fetch_items(monkeypatch, client, enabled={"assigned_issues"}, repos_raw="", orgs_raw="") == []
+    assert client.node_ids == ["I7"]
+
+
+def test_rate_limited_timeline_stops_refresh_and_arms_graphql_gate(monkeypatch):
+    issue = _issue(**_paged_timeline_node("I7"))
+    client = FakeClient(
+        {"assignee:@me": [issue]},
+        state_details={"acme/widgets#7": _paged_timeline_node("I7")},
+        timeline_pages=[{"data": {"rateLimit": {"remaining": 0}, "node": None}}],
+    )
+    armed = []
+    monkeypatch.setattr(refresh, "arm_backoff", lambda api, _reset_at=None: armed.append(api))
+    with pytest.raises(RuntimeError, match="rate limit"):
+        _fetch_items(monkeypatch, client, enabled={"assigned_issues"}, repos_raw="", orgs_raw="")
+    assert set(armed) == {"graphql"}
+
+
 def test_a_timeline_link_on_a_later_page_groups_the_items(monkeypatch):
     issue = _issue(number=7, body="")
     issue["id"] = "ISSUE_7"
     issue["timelineItems"] = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}
     pr = _pr(body="")
-    client = FakeClient({" review-requested:@me": [pr], "assignee:@me": [issue]})
+    client = FakeClient(
+        {" review-requested:@me": [pr], "assignee:@me": [issue]},
+        state_details={"acme/widgets#7": {"id": issue["id"], "timelineItems": issue["timelineItems"]}},
+    )
     client.timeline_pages = [
         {
             "data": {
@@ -2072,7 +2221,10 @@ def test_a_timeline_continuation_that_returns_null_drops_the_item(monkeypatch):
     issue["id"] = "ISSUE_7"
     issue["timelineItems"] = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}
     pr = _pr(body="")
-    client = FakeClient({" review-requested:@me": [pr], "assignee:@me": [issue]})
+    client = FakeClient(
+        {" review-requested:@me": [pr], "assignee:@me": [issue]},
+        state_details={"acme/widgets#7": {"id": issue["id"], "timelineItems": issue["timelineItems"]}},
+    )
     # The first (and only) timeline continuation page returns no node (deleted target).
     client.timeline_pages = [{"data": {"rateLimit": {"cost": 1, "remaining": 4000}, "node": None}}]
     items = _fetch_items(
@@ -2188,7 +2340,7 @@ def test_a_mentioned_pr_joins_the_stack_card(monkeypatch):
     client = FakeClient(
         {" review-requested:@me": [bottom]},
         notifications=[notification],
-        stacks=[{"pull_requests": [{"number": 42}, {"number": 43}]}],
+        state_details={f"acme/widgets#{number}": {"stack": _native_stack(42, 43)} for number in (42, 43)},
     )
     items = _fetch_items(
         monkeypatch,
@@ -2303,7 +2455,6 @@ def test_revalidation_clears_a_stack_or_head_that_is_no_longer_reported():
     )
     assert "stack_key" not in item["stack"]
     assert "stack_members" not in item["stack"]
-    assert "stack_order" not in item["stack"]
     assert "position" not in item["stack"]
     assert item["stack"]["head_repo"] == ""
 
@@ -2355,33 +2506,6 @@ def test_a_linked_pr_outside_the_stack_uses_the_linked_reason(monkeypatch):
     assert reason.startswith("Linked 3 items: ")
     assert "#44" in reason
     assert "Stack of" not in reason
-
-
-def test_optional_stack_requests_stop_after_a_rate_limit(monkeypatch):
-    bottom, top = _stacked_pair()
-    calls = []
-
-    class Client(FakeClient):
-        def get_json(self, path, params=None, api_version=None):
-            if path.endswith("/stacks"):
-                calls.append(path)
-                raise RateLimitedError
-            return super().get_json(path, params, api_version)
-
-    armed = []
-    monkeypatch.setattr(refresh, "arm_backoff", lambda api, *_, **__: armed.append(api))
-    client = Client({" review-requested:@me": [bottom, top]})
-    _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
-    assert len(calls) == 1
-    assert armed == []
-
-
-def test_optional_stack_requests_skip_while_the_rest_backoff_is_armed(monkeypatch):
-    bottom, top = _stacked_pair()
-    client = FakeClient({" review-requested:@me": [bottom, top]})
-    monkeypatch.setattr(refresh, "backoff_until", lambda api: float("inf") if api == "rest" else 0.0)
-    _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
-    assert [path for path, _, _ in client.rest if path.endswith("/stacks")] == []
 
 
 def test_a_mixed_stack_prompt_keeps_the_authored_action(monkeypatch):
@@ -2448,7 +2572,7 @@ def test_a_stack_joined_by_native_data_survives_a_one_card_limit(monkeypatch):
     client = FakeClient(
         {" review-requested:@me": [bottom]},
         notifications=[notification],
-        stacks=[{"pull_requests": [{"number": 42}, {"number": 43}]}],
+        state_details={f"acme/widgets#{number}": {"stack": _native_stack(42, 43)} for number in (42, 43)},
     )
     items = _fetch_items(
         monkeypatch,
@@ -2468,14 +2592,6 @@ def test_oversized_reference_numbers_are_ignored():
     assert suggestions._body_links(f"https://github.com/acme/widgets/pull/{digits}", "acme/widgets") == set()
     assert suggestions._github_identity(f"https://github.com/acme/widgets/pull/{digits}") is None
     assert suggestions._body_links("See #7", "acme/widgets") == {("acme/widgets", 7)}
-
-
-def test_a_negative_stack_answer_is_reused_between_attachment_passes(monkeypatch):
-    bottom, top = _stacked_pair()
-    client = FakeClient({" review-requested:@me": [bottom, top]})
-    _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
-    stack_calls = [path for path, _, _ in client.rest if path.endswith("/stacks")]
-    assert len(stack_calls) == 2
 
 
 def test_a_stack_too_large_to_name_in_full_keeps_its_boundary():
@@ -4109,3 +4225,80 @@ def test_fetch_keeps_everything_with_a_mine_cap_and_an_unknown_viewer(monkeypatc
     )
     assert [item["source_ref"] for item in items] == ["acme/widgets#42", "acme/widgets#43"]
     assert client.queries.count("viewer") == 1
+
+
+@pytest.mark.parametrize("closers", [5, 6, 7, 14])
+def test_prs_closing_one_issue_stay_within_the_size_cap(monkeypatch, closers):
+    closing = {"nodes": [{"number": 7, "url": "https://github.com/acme/widgets/issues/7"}]}
+    prs = [
+        _pr(
+            number=42 + index,
+            url=f"https://github.com/acme/widgets/pull/{42 + index}",
+            body="Fixes #7",
+            closingIssuesReferences=closing,
+        )
+        for index in range(closers)
+    ]
+    client = FakeClient({" review-requested:@me": prs, "assignee:@me": [_issue(number=7, body="")]})
+    items = _fetch_items(
+        monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
+    )
+    assert len(items) == 1 + max(0, closers + 1 - suggestions.MAX_GROUP_SIZE)
+
+
+@pytest.mark.parametrize(
+    ("body", "numbers"),
+    [
+        ("```\nsee #7\n```\nand #8", {8}),
+        ("~~~sh\n#7\n~~~", set()),
+        ("```\n#7 never closed", set()),
+        ("`#7` and #8", {8}),
+        ("``a ` #7`` #8", {8}),
+        ("colour #001122 or #7", {7}),
+        ("[#7](https://example.com) and [anchor](#8), #9", {9}),
+        ("[fix](https://github.com/acme/widgets/pull/7)", {7}),
+        ("a stray ` tick, then #7", {7}),
+        ("a stray ` tick\n\nFixes #7\n\nrun `make`", {7}),
+        ("```make test``` passes.\n\nFixes #7", {7}),
+        ("```\n#8\n````\nFixes #7, see `x`", {7}),
+        ("- step:\n\n  ```\n  #7\n  ```", set()),
+        ("`https://github.com/acme/widgets/pull/7`", set()),
+        ("- ```sh\n  see #8\n  ```\n\nRefs #7", {7}),
+        ("1. ```\r\n   #8\r\n   ```\r\n\r\nRefs #7", {7}),
+        ("> ```\n> #8\n> ```\n\nRefs #7", {7}),
+        ("```md\n```python\n#8\n```\n\nRefs #7", {7}),
+        ("[x](see #7) and [#8](https://example.com 'title')", {7}),
+    ],
+)
+def test_a_number_that_github_does_not_link_is_no_reference(body, numbers):
+    assert suggestions._body_links(body, "acme/widgets") == {("acme/widgets", number) for number in numbers}
+
+
+def test_prs_closing_a_suggested_issue_of_another_repository_share_one_card(monkeypatch):
+    closing = {"nodes": [{"number": 1, "url": "https://github.com/acme/tracker/issues/1"}]}
+    prs = [
+        _pr(number=number, url=f"https://github.com/acme/widgets/pull/{number}", closingIssuesReferences=closing)
+        for number in (42, 43)
+    ]
+    issue = _issue(
+        number=1, url="https://github.com/acme/tracker/issues/1", body="", repository={"nameWithOwner": "acme/tracker"}
+    )
+    client = FakeClient({" review-requested:@me": prs, "assignee:@me": [issue]})
+    items = _fetch_items(
+        monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
+    )
+    assert len(items) == 2
+
+
+def test_a_closing_link_joins_before_the_mentions_that_fill_a_group(monkeypatch):
+    bodies = {42: "see #47", **dict.fromkeys(range(43, 47), "Part of #42"), 47: ""}
+    prs = [
+        _pr(number=number, url=f"https://github.com/acme/widgets/pull/{number}", body=body)
+        for number, body in bodies.items()
+    ]
+    prs[-1]["closingIssuesReferences"] = {"nodes": [{"number": 7, "url": "https://github.com/acme/widgets/issues/7"}]}
+    client = FakeClient({" review-requested:@me": prs, "assignee:@me": [_issue(number=7, body="")]})
+    items = _fetch_items(
+        monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
+    )
+    assert any(item["reason"].startswith("Linked 2 items") for item in items)

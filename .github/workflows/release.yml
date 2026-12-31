@@ -1,31 +1,135 @@
 name: Release
 
-# Triggered by the tag that Prepare Release pushes. Runs the checks, builds the
-# distributable, and publishes a GitHub Release whose notes are the git-cliff
-# section for this tag. The release archive sha256 is the interim integrity pin
-# for the featured index until the host's tree_hash lands (#2364).
-#
-# After a successful publish, the `featured-pr` job opens a PR on
-# agent-of-empires/agent-of-empires that pins this version's source tree hash in
-# plugins/featured.toml, closing the manual gap (#35). It needs the
-# AOE_FEATURED_PR_TOKEN secret (cross-repo PR write) and runs behind the
-# required-reviewer `release` environment.
-
 on:
-  push:
-    tags: ["v*"]
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      release_id:
+        type: string
+        required: true
+      release_sha:
+        type: string
+        required: true
+    secrets:
+      AOE_FEATURED_PR_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the draft release to retry
+        type: string
+        required: true
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: publish-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag }}
+  # Pin the AoE binary and its digest together when the tree hash algorithm changes.
+  AOE_HASH_TOOL: v1.20.0
+  AOE_HASH_TOOL_SHA256: 09bc9dfa13381ede062b71c439315c1eba37ee23d404c34ed147ddd69162a7db
 
 jobs:
-  release:
-    name: Publish release
+  resolve:
+    name: Verify the draft, tag and main ancestry
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    # Draft lookup requires push access. Never check out or execute project code here.
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.draft.outputs.sha }}
+      id: ${{ steps.draft.outputs.id }}
+    steps:
+      - name: Resolve verified release identity
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREPARED_ID: ${{ inputs.release_id }}
+          PREPARED_SHA: ${{ inputs.release_sha }}
+        run: |
+          set -euo pipefail
+          number='(0|[1-9][0-9]*)'
+          if [[ ! "$RELEASE_TAG" =~ ^v${number}\.${number}\.${number}$ ]]; then
+            echo 'Expected a stable tag in the form vX.Y.Z.' >&2
+            exit 1
+          fi
+          repo="repos/$GITHUB_REPOSITORY"
+          id="$PREPARED_ID"
+          sha="$PREPARED_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch &&
+                "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/main" ]]; then
+            fields=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --json apiUrl,isDraft,isPrerelease,targetCommitish \
+              --jq 'select(.isDraft and (.isPrerelease | not)) | [(.apiUrl | split("/") | last), .targetCommitish] | @tsv')
+            read -r id sha <<< "$fields"
+          fi
+          if [[ ! "$id" =~ ^[1-9][0-9]*$ || ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'Expected a stable draft ID and a full release commit SHA.' >&2
+            exit 1
+          fi
+          gh api "$repo/releases/$id" | jq -e --argjson id "$id" --arg tag "$RELEASE_TAG" --arg sha "$sha" '
+            .id == $id and .draft == true and .prerelease == false and
+            .tag_name == $tag and .target_commitish == $sha
+          ' >/dev/null
+          remote=$(gh api -H 'Accept: application/vnd.github.sha' "$repo/commits/refs/tags/$RELEASE_TAG")
+          [[ "$remote" == "$sha" ]] || { echo 'Release tag moved or does not match the draft commit.' >&2; exit 1; }
+          gh api "$repo/compare/$sha...main" --jq '.status' | grep -Ex 'ahead|identical'
+          printf 'id=%s\nsha=%s\n' "$id" "$sha" >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: Check release versions and build
+    needs: resolve
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      distributions_id: ${{ steps.distributions.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: refs/heads/main
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select the verified main commit
+        env:
+          PINNED_SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$PINNED_SHA" HEAD
+          git checkout --detach "$PINNED_SHA"
+
+      - name: Validate release versions
+        run: |
+          python3 - "$RELEASE_TAG" <<'PY'
+          import sys
+          import tomllib
+
+          with open("aoe-plugin.toml", "rb") as manifest:
+              manifest_version = tomllib.load(manifest)["version"]
+          import ast
+          from pathlib import Path
+
+          source = Path("src/aoe_github_plugin/__init__.py").read_text()
+          package_version = next(
+              ast.literal_eval(stmt.value)
+              for stmt in ast.parse(source).body
+              if isinstance(stmt, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == "__version__" for target in stmt.targets)
+          )
+          versions = (manifest_version, package_version)
+          tag = sys.argv[1]
+          if any(f"v{version}" != tag for version in versions):
+              raise SystemExit(f"Release tag {tag} does not match package and manifest versions: {versions!r}")
+          PY
+
 
       - name: Install uv
         uses: astral-sh/setup-uv@v10.4.2
@@ -47,55 +151,154 @@ jobs:
       - name: Pytest
         run: uv run pytest
 
-      - name: Install git-cliff
-        uses: taiki-e/install-action@v2.90.16
-        with:
-          tool: git-cliff
-
-      - name: Build distributable + release notes
-        id: build
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+      - name: Build wheel and source distribution
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
-          uv build
-          git cliff --config cliff.toml --current --output RELEASE_NOTES.md
-          archive="aoe-github-plugin-${tag}.tar.gz"
-          git archive --format=tar.gz --prefix="aoe-github-plugin-${tag}/" -o "$archive" HEAD
-          sha="$(sha256sum "$archive" | cut -d' ' -f1)"
-          {
-            echo ""
-            echo "---"
-            echo "Featured-index pin (issue #2364):"
-            echo "- commit: ${GITHUB_SHA}"
-            echo "- archive sha256: ${sha}"
-          } >> RELEASE_NOTES.md
-          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          export SOURCE_DATE_EPOCH
+          SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
+          uv build --out-dir "$RUNNER_TEMP/distributions"
 
-      - name: Create GitHub Release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: distributions
+        with:
+          name: python-distributions-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/distributions/
+          if-no-files-found: error
+
+
+  release:
+    name: Publish release
+    needs: [resolve, verify]
+    environment: release
+    concurrency:
+      group: publish-stable-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+      RELEASE_ID: ${{ needs.resolve.outputs.id }}
+    runs-on: ubuntu-latest
+    outputs:
+      tree_hash: ${{ steps.archive.outputs.tree_hash }}
+    steps:
+      - name: Checkout trusted workflow source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          path: trusted
+
+      - name: Check release safeguards
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_POLICY_READY: ${{ vars.RELEASE_POLICY_READY }}
+        run: bash trusted/scripts/check_release_policy.sh
+
+      - name: Checkout verified release source without running it
+        uses: actions/checkout@v7
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+          path: release-source
+
+      - name: Reject stale workflow files before touching draft assets
+        run: |
+          set -euo pipefail
+          git -C release-source merge-base --is-ancestor "$RELEASE_SHA" refs/remotes/origin/main
+          git -C release-source diff --quiet "$RELEASE_SHA" refs/remotes/origin/main -- .github/workflows || {
+            echo 'The draft workflow files differ from main. Do not retry with the built-in token.' >&2
+            exit 1
+          }
+          git -C release-source checkout --detach "$RELEASE_SHA"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify.outputs.distributions_id }}
+          path: ${{ runner.temp }}/distributions
+          digest-mismatch: error
+
+      - name: Archive and hash the verified source
+        id: archive
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          asset=aoe-linux-amd64
+          bin=$(mktemp -d)
+          curl --fail --silent --show-error --location --output "$bin/$asset.tar.gz" \
+            "https://github.com/agent-of-empires/agent-of-empires/releases/download/$AOE_HASH_TOOL/$asset.tar.gz"
+          (cd "$bin"; echo "$AOE_HASH_TOOL_SHA256  $asset.tar.gz" | sha256sum -c -; tar -xzf "$asset.tar.gz")
+          work=$(mktemp -d)
+          project="$GITHUB_WORKSPACE/release-source"
+          git -C "$project" archive --format=tar "$RELEASE_SHA" | tar -x -C "$work"
+          tree_hash=$("$bin/$asset" plugin hash "$work")
+          [[ "$tree_hash" =~ ^sha256:[0-9a-f]{64}$ ]]
+          name="aoe-github-plugin-${RELEASE_TAG}"
+          git -C "$project" archive --format=tar.gz --prefix="${name}/" -o "$PWD/${name}.tar.gz" "$RELEASE_SHA"
+          sha=$(sha256sum "${name}.tar.gz" | cut -d' ' -f1)
+          {
+            printf '\n---\n'
+            printf -- "- Source commit: \`%s\`\n" "$RELEASE_SHA"
+            printf -- "- Archive sha256: \`%s\`\n" "$sha"
+            printf -- "- Tree hash (\`aoe plugin hash\`, AoE %s): \`%s\`\n" "$AOE_HASH_TOOL" "$tree_hash"
+          } > RELEASE_METADATA.md
+          echo "tree_hash=$tree_hash" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified assets and publish draft
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
-          gh release create "$tag" \
-            "${{ steps.build.outputs.archive }}" dist/* \
-            --title "$tag" \
-            --notes-file RELEASE_NOTES.md
+          cd "$RUNNER_TEMP"
+          archive="aoe-github-plugin-${RELEASE_TAG}.tar.gz"
+          version=${RELEASE_TAG#v}
+          wheel="distributions/aoe_github_plugin-${version}-py3-none-any.whl"
+          sdist="distributions/aoe_github_plugin-${version}.tar.gz"
+          shopt -s nullglob dotglob
+          files=(distributions/*)
+          [[ ${#files[@]} == 2 && -f "$wheel" && -f "$sdist" ]]
+          bash "$GITHUB_WORKSPACE/trusted/scripts/publish_release.sh" RELEASE_METADATA.md "$archive" "$wheel" "$sdist"
 
   featured-pr:
     name: Open AoE featured-index PR
-    needs: release
+    needs: [resolve, release]
     runs-on: ubuntu-latest
-    # The required-reviewer `release` environment guards AOE_FEATURED_PR_TOKEN
-    # (a cross-repo write credential) the same way it guards the release PR.
     environment: release
-    # The default GITHUB_TOKEN only needs to read this repo; the cross-repo
-    # write goes through the PAT below, not GITHUB_TOKEN.
     permissions:
       contents: read
     steps:
+      - name: Verify the published release and tag before indexing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.resolve.outputs.id }}
+          RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          gh api "$repo/releases/$RELEASE_ID" | jq -e --argjson id "$RELEASE_ID" \
+            --arg tag "$RELEASE_TAG" --arg sha "$RELEASE_SHA" '
+              .id == $id and .draft == false and .prerelease == false and
+              .tag_name == $tag and .target_commitish == $sha
+            ' >/dev/null
+          remote=$(gh api -H 'Accept: application/vnd.github.sha' "$repo/commits/refs/tags/$RELEASE_TAG")
+          [[ "$remote" == "$RELEASE_SHA" ]]
+          echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+        id: published
+
+      - name: Checkout trusted workflow source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          path: trusted
+
+      - name: Check release safeguards
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_POLICY_READY: ${{ vars.RELEASE_POLICY_READY }}
+        run: bash trusted/scripts/check_release_policy.sh
+
       - name: Skip when cross-repo token is unset
         id: gate
         env:
@@ -108,70 +311,21 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Checkout plugin-github at the released tag
+      - uses: actions/setup-python@v7
         if: steps.gate.outputs.skip == 'false'
-        uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          python-version: "3.12"
 
-      - name: Install uv
+      - name: Install featured updater dependency
         if: steps.gate.outputs.skip == 'false'
-        uses: astral-sh/setup-uv@v10.4.2
-        with:
-          version: "latest"
-
-      - name: Set up Python
-        if: steps.gate.outputs.skip == 'false'
-        run: uv python install 3.10
-
-      - name: Sync dependencies
-        if: steps.gate.outputs.skip == 'false'
-        run: uv sync
-
-      - name: Compute released tree hash
-        id: hash
-        if: steps.gate.outputs.skip == 'false'
-        env:
-          # The aoe binary lives in the AoE release; the token reads it.
-          GH_TOKEN: ${{ secrets.AOE_FEATURED_PR_TOKEN }}
-        run: |
-          set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
-          if ! echo "$tag" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$'; then
-            echo "::error::Unexpected release tag: $tag"
-            exit 1
-          fi
-
-          # Canonical hash: download the latest agent-of-empires release binary
-          # and run `aoe plugin hash`, so this never has to track the host's
-          # hashing algorithm.
-          asset="aoe-linux-amd64"
-          bindir="$(mktemp -d)"
-          gh release download --repo agent-of-empires/agent-of-empires \
-            --pattern "${asset}.tar.gz" --dir "$bindir"
-          tar -xzf "${bindir}/${asset}.tar.gz" -C "$bindir"
-          chmod +x "${bindir}/${asset}"
-
-          # Hash the released commit's tracked tree (git archive strips .git and
-          # untracked build output), matching the host's clone-then-strip fetch.
-          work="$(mktemp -d)"
-          git archive --format=tar HEAD | tar -x -C "$work"
-          tree_hash="$("${bindir}/${asset}" plugin hash "$work")"
-          if ! echo "$tree_hash" | grep -qE '^sha256:[0-9a-f]{64}$'; then
-            echo "::error::Bad tree hash: $tree_hash"
-            exit 1
-          fi
-          {
-            echo "version=${tag#v}"
-            echo "commit=$(git rev-parse HEAD)"
-            echo "tree_hash=$tree_hash"
-          } >> "$GITHUB_OUTPUT"
+        run: python3 -m pip install tomlkit==0.15.2
 
       - name: Checkout agent-of-empires
         if: steps.gate.outputs.skip == 'false'
         uses: actions/checkout@v7
         with:
           repository: agent-of-empires/agent-of-empires
+          ref: main
           token: ${{ secrets.AOE_FEATURED_PR_TOKEN }}
           path: aoe
           fetch-depth: 0
@@ -180,10 +334,10 @@ jobs:
         if: steps.gate.outputs.skip == 'false'
         env:
           GH_TOKEN: ${{ secrets.AOE_FEATURED_PR_TOKEN }}
-          VERSION: ${{ steps.hash.outputs.version }}
-          COMMIT: ${{ steps.hash.outputs.commit }}
-          TREE_HASH: ${{ steps.hash.outputs.tree_hash }}
-          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.published.outputs.version }}
+          COMMIT: ${{ needs.resolve.outputs.sha }}
+          TREE_HASH: ${{ needs.release.outputs.tree_hash }}
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           plugin_id="agent-of-empires.github"
@@ -194,7 +348,7 @@ jobs:
           # Edit AoE's trust root through the tomlkit-based updater. It exits
           # nonzero (changing nothing) if this version is already pinned to a
           # different hash, which would signal a retag, tamper, or algo drift.
-          status="$(uv run python scripts/featured_index.py update \
+          status="$(python3 trusted/scripts/featured_index.py update \
             "aoe/${featured}" "$plugin_id" "$VERSION" "$TREE_HASH")"
 
           if [ "$status" = "unchanged" ]; then
