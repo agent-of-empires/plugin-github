@@ -53,11 +53,12 @@ GRAPHQL_ERROR_BYTES = 1024
 # rejects the whole `suggestions.set` batch over one item carrying the field, and hosts
 # released before it refuse the field outright (`Suggestion` denies unknown fields).
 AUTHOR_API_VERSION = 33
-# Mirrors `api_version` in aoe-plugin.toml (a test keeps the two in step). Declaring 33 makes
-# a host below it refuse the manifest outright, which is the intent, and lets the field
-# publish; the gate in `_item` keeps the payload safe if the declared level ever drops below
-# the one that accepts it.
-DECLARED_API_VERSION = 33
+# Previous IDs are a write-on-ingest migration hint, not a persisted field (#7427).
+# The host rejects a nonempty hint unless the plugin manifest declares API 75.
+PREVIOUS_IDS_API_VERSION = 75
+# Mirrors `api_version` in aoe-plugin.toml (a test keeps the two in step). Keep
+# the payload gates so a lower declared level omits unsupported fields.
+DECLARED_API_VERSION = 75
 # Default per-category cap used when the setting is missing or invalid.
 DEFAULT_CATEGORY_LIMIT = 500
 # Allowlist grammar, so a setting can never smuggle extra search qualifiers.
@@ -961,6 +962,11 @@ def _issue_variables(issue: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def _identity_family(criterion: str) -> str:
+    """The review phases are distinct occurrences; the other criteria share a source ID."""
+    return criterion if criterion in {"review_requested", "re_review"} else ""
+
+
 def _item_id(criterion: str, url: str) -> str:
     """Hash of the canonical URL, so one source keeps one id as it moves between criteria.
 
@@ -968,8 +974,27 @@ def _item_id(criterion: str, url: str) -> str:
     work on a PR the viewer already reviewed, so its first occurrence must not reuse the id the
     host's once-only auto-start ledger saw for the review request.
     """
-    key = f"{criterion}:{url}" if criterion in {"review_requested", "re_review"} else url
+    key = f"{criterion}:{url}" if _identity_family(criterion) else url
     return hashlib.sha256(key.encode()).hexdigest()[:24]
+
+
+def _legacy_previous_ids(criterion: str, kind: str, url: str) -> list[str]:
+    """Old criterion-based hashes for this source before #184.
+
+    All non-review criteria for the same source now intentionally share a URL
+    ID, so a state recorded under a different old criterion also follows it.
+    Review requests and re-reviews never changed their hash and must be kept
+    separate from each other as well as from ordinary PR suggestions. Each
+    list has at most five distinct hashes (three for issues), below the host's
+    limit of 32. Ranking deduplicates by source URL and grouping preserves
+    only the anchor's own aliases.
+    """
+    if DECLARED_API_VERSION < PREVIOUS_IDS_API_VERSION or _identity_family(criterion):
+        return []
+    legacy_criteria = (
+        (*AUTHORED_CRITERIA, "mentioned") if kind == "pr" else ("mentioned", "assigned_issues", "new_issues")
+    )
+    return [hashlib.sha256(f"{old}:{url}".encode()).hexdigest()[:24] for old in legacy_criteria]
 
 
 def _item(  # noqa: PLR0913 - one call site per criterion, keyword-only
@@ -1020,6 +1045,9 @@ def _item(  # noqa: PLR0913 - one call site per criterion, keyword-only
     author = variables.get("author", "") if DECLARED_API_VERSION >= AUTHOR_API_VERSION else ""
     if author:
         item["author"] = clamp(author, STRING_BYTES)
+    previous_ids = _legacy_previous_ids(criterion, kind, url)
+    if previous_ids:
+        item["previous_ids"] = previous_ids
     # Branch lineage and prompt kinds for stack grouping, held privately: the host rejects a
     # key it does not know, so this is dropped before the item is published.
     if stack is not None:
@@ -2402,11 +2430,10 @@ def _merge_stacks(items: list[dict[str, Any]], viewer_login: str | None = None) 
     own-work member (an authored PR criterion or an assigned issue), else the best-ranked one, so a
     review-side PR anchors a card only when the group holds no own work. A session
     started from it binds to the member it shows, and its id hashes that member's URL. Its reason
-    and draft prompt name every PR or issue in the group. A ranking swap inside a group, or the best
-    member leaving, therefore re-keys the card once. An id hashes the canonical URL (plus the
-    criterion for ``review_requested`` and ``re_review``), so the first refresh after the change from
-    criterion-based ids re-keys every existing suggestion except those two kinds once. It runs after
-    revalidation, so the members it merges are the ones GitHub still reports as open.
+    and draft prompt name every PR or issue in the group. Only the displayed member's own legacy
+    IDs are carried forward. Other members' IDs are distinct identities: grouping can change via
+    untrusted references, and the host's rename permanently consumes their state. Membership
+    (including an apparent rank swap) cannot prove that state belongs to this card.
     """
     groups = _stack_groups(items)
     if not groups:

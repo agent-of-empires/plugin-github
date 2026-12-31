@@ -81,13 +81,12 @@ invoke this action. Existing pane buttons are read-only in the terminal.
 
 ### GitHub suggestions
 
-On an Agent of Empires host with SDK API 33 or later, this plugin publishes
-host-managed suggested sessions, independent of AoE sessions. API 33 is not in a
-stable host release yet: it ships in the `1.26.1-nightly.*` preflight, which the
-host matches as the `1.26.0` it builds on, so the `>=1.26.0` floor admits it and
-the plugin can be released in the same window as that host build instead of
-waiting for a later stable release to follow it. A stable 1.26.0 host is below
-33 and refuses this manifest. Each source below is
+On an Agent of Empires host with SDK API 75 or later, this plugin publishes
+host-managed suggested sessions, independent of AoE sessions. API 75 is not in
+stable AoE 1.31.0 (API 74), which refuses this manifest. The `>=1.31.0` version
+floor admits a `1.31.1-nightly.*` preflight carrying API 75 because the host
+matches nightlies as the stable version they build on; the separate hard API
+check still rejects hosts that do not support 75. Each source below is
 one criterion declared in the manifest's `[suggestions]` block. The host owns the
 per-profile on/off switch for every criterion. Before each discovery the worker
 asks the host which are on and makes no GitHub request for one that is off; if
@@ -150,16 +149,23 @@ own PR, else the best-ranked assigned issue, else the best-ranked member (a
 session binds to a pull request URL, so an own PR anchors before an issue), so a review request anchors a card only
 when it carries none. The card sits at the group's best-ranked position. So
 a session started from it binds to the item it shows, and its `id` hashes that
-member's URL. A change of anchor inside the group (a ranking swap, or the anchor merging
-or closing) therefore re-keys the card once. A suggestion's `id` hashes its
-canonical URL, so one PR keeps one id as its criterion changes, except that
-`review_requested` and `re_review` also hash their criterion so a re-review still
-auto-starts, but a review request grouped under an own-work anchor shares that
-anchor's id, so the anchor's dismissal or auto-start state covers it. Upgrading from the older criterion-based ids re-keys every existing
-suggestion except `review_requested` and `re_review` (whose ids do not change)
-once: the host keys its once-only auto-start ledger, dismissals and session links
-by `id`, so the backlog counts as new a single time (no `previous_ids` until the
-host supports them). Its `reason` lists the group's members (a stack base upward)
+member's URL. A suggestion's `id` hashes its canonical URL, so one PR keeps one
+id as its criterion changes, except that `review_requested` and `re_review`
+also hash their criterion so a re-review still auto-starts. An own-work anchor
+still represents the whole grouped card. For ordinary PRs and issues, including
+mentions, assigned and new issues, the URL remains the identity, so dismissals
+continue following the same source across criteria. The worker emits
+`previous_ids` (API 75) with the old criterion-based hashes that existed before
+#184 for the displayed source only. The host moves dismissals, stale times,
+auto-start state and session links, deleting the previous IDs' state. Initial
+reviews and re-reviews do not alias each other: a fresh review must not inherit
+a prior phase's once-only state. An ordinary PR carries five legacy hashes and
+an issue carries three, below the host's 32-alias limit. A group can form or split through ordinary body references, so co-membership
+is not proof of shared identity, even within a stack. Rank changes that select
+a different anchor do not migrate state between members; that needs a distinct,
+persistent group identity or a host contract that distinguishes group and member
+state. Its `reason` lists
+the group's members (a stack base upward)
 and its draft prompt carries every member's URL and requirement in that order,
 shortening the URL list rather than the draft-only boundary if the group is too
 large to name in full. A group costs one slot of `suggestion_limit`. Unread mentions are read before
@@ -232,11 +238,12 @@ its parts (`widgets#123` without the owner); with all three off it stays whole.
 Each item also carries `author`, the plain GitHub login of the pull request's or
 issue's author (the same login its `author` variable holds), so AoE can show who
 the item belongs to; a source with no author, such as a mention notification,
-omits the field instead of sending an empty string. The manifest declares
-`api_version` 33, the first level whose host accepts the field: a host below it
-refuses the manifest, and the payload still withholds the login if the declared
-level is ever lower, because one item carrying `author` fails the whole
-`suggestions.set` batch below 33.
+omits the field instead of sending an empty string. The author field requires
+`api_version` 33. The manifest declares
+`api_version` 75 for the `previous_ids` migration hints: a host below API 75
+rejects this manifest (stable AoE 1.31.0 only supports 74).
+The payload withholds either field if the declared level is too low, because
+one item carrying an unsupported field fails the whole `suggestions.set` batch.
 A Session started from one of these suggestions carries the pull request it was
 started for in the Session list: AoE stamps the item's source on the Session
 (`suggestion.source_url` in `sessions.list`), and the plugin resolves that PR by
