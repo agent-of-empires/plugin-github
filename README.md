@@ -119,9 +119,7 @@ per group instead of one per source. A stack is a run of suggested PRs in one
 repository where one PR's base branch is another's head branch in that same
 repository, or PRs that share a GitHub native stack. Native stack membership
 keeps one card together when an intermediate PR is missing from the suggestion
-items; the stack fields on the PR search and on the state read cover it, and a
-small REST stack lookup (cached, and skipped on failure) is only the fallback for
-a stack the GraphQL read returned without entries. Several PRs on one base branch are a branching stack when they share the base
+items; the stack fields on the PR search and on the state read cover it. Several PRs on one base branch are a branching stack when they share the base
 PR's author; a child by another author (`develop`, a release branch, or a
 colleague's PR on your stack branch) is an unrelated sibling and does not join the
 base PR, while the same-author children still do. The author check reads

@@ -65,7 +65,6 @@ class FakeClient:
         timeline_pages=None,
         states=None,
         state_details=None,
-        stacks=None,
     ):
         self.searches = searches or {}
         # "owner/repo#12" -> "OPEN"/"CLOSED"/"MERGED", or None for an item GitHub no longer returns.
@@ -78,7 +77,6 @@ class FakeClient:
         self.thread_pages = list(thread_pages or [])
         self.context_pages = list(context_pages or [])
         self.timeline_pages = list(timeline_pages or [])
-        self.stacks = stacks if stacks is not None else []
         self.queries = []
         self.node_ids = []
         self.rest = []
@@ -140,8 +138,6 @@ class FakeClient:
         self.rest.append((path, dict(params or {}), None))
         if path.startswith("/notifications"):
             return []
-        if path.endswith("/stacks"):
-            return self.stacks
         return self.comments[path]
 
 
@@ -190,6 +186,21 @@ def _discover(client, enabled, **kwargs):
     return suggestions._discover(client, enabled=set(enabled), repos=set(), orgs=set(), project_repos=set(), **kwargs)
 
 
+def _native_stack(*numbers):
+    return {
+        "id": "STACK_1",
+        "entries": {
+            "nodes": [
+                {
+                    "position": position,
+                    "pullRequest": {"number": number, "url": f"https://github.com/acme/widgets/pull/{number}"},
+                }
+                for position, number in enumerate(numbers, 1)
+            ]
+        },
+    }
+
+
 def _check_run(name, conclusion, status="COMPLETED"):
     return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion}
 
@@ -202,8 +213,6 @@ def _authored_pr(**overrides):
 def _reset_caches(monkeypatch):
     monkeypatch.setattr(suggestions, "_notifications_cache", {"etag": None, "items": []})
     monkeypatch.setattr(suggestions, "_comment_cache", {})
-    monkeypatch.setattr(suggestions, "_native_stack_cache", {})
-    monkeypatch.setattr(suggestions, "_native_stack_backoff", {})
     monkeypatch.setattr(refresh, "backoff_until", lambda _api: 0.0)
 
 
@@ -1540,15 +1549,6 @@ def test_two_prs_closing_the_same_issue_share_one_card(monkeypatch):
     assert len(items) == 1
 
 
-def test_a_pr_outside_every_native_stack_skips_the_rest_stack_lookup(monkeypatch):
-    first = _pr(number=42, url="https://github.com/acme/widgets/pull/42", stack=None)
-    second = _pr(number=43, url="https://github.com/acme/widgets/pull/43", stack=None)
-    client = FakeClient({" review-requested:@me": [first, second]})
-    items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
-    assert len(items) == 2
-    assert [path for path, _, _ in client.rest if path.endswith("/stacks")] == []
-
-
 def test_a_not_found_timeline_continuation_drops_the_item(monkeypatch):
     issue = _issue(number=7, body="")
     issue["id"] = "ISSUE_7"
@@ -2319,7 +2319,7 @@ def test_a_mentioned_pr_joins_the_stack_card(monkeypatch):
     client = FakeClient(
         {" review-requested:@me": [bottom]},
         notifications=[notification],
-        stacks=[{"pull_requests": [{"number": 42}, {"number": 43}]}],
+        state_details={f"acme/widgets#{number}": {"stack": _native_stack(42, 43)} for number in (42, 43)},
     )
     items = _fetch_items(
         monkeypatch,
@@ -2434,7 +2434,6 @@ def test_revalidation_clears_a_stack_or_head_that_is_no_longer_reported():
     )
     assert "stack_key" not in item["stack"]
     assert "stack_members" not in item["stack"]
-    assert "stack_order" not in item["stack"]
     assert "position" not in item["stack"]
     assert item["stack"]["head_repo"] == ""
 
@@ -2486,33 +2485,6 @@ def test_a_linked_pr_outside_the_stack_uses_the_linked_reason(monkeypatch):
     assert reason.startswith("Linked 3 items: ")
     assert "#44" in reason
     assert "Stack of" not in reason
-
-
-def test_optional_stack_requests_stop_after_a_rate_limit(monkeypatch):
-    bottom, top = _stacked_pair()
-    calls = []
-
-    class Client(FakeClient):
-        def get_json(self, path, params=None, api_version=None):
-            if path.endswith("/stacks"):
-                calls.append(path)
-                raise RateLimitedError
-            return super().get_json(path, params, api_version)
-
-    armed = []
-    monkeypatch.setattr(refresh, "arm_backoff", lambda api, *_, **__: armed.append(api))
-    client = Client({" review-requested:@me": [bottom, top]})
-    _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
-    assert len(calls) == 1
-    assert armed == []
-
-
-def test_optional_stack_requests_skip_while_the_rest_backoff_is_armed(monkeypatch):
-    bottom, top = _stacked_pair()
-    client = FakeClient({" review-requested:@me": [bottom, top]})
-    monkeypatch.setattr(refresh, "backoff_until", lambda api: float("inf") if api == "rest" else 0.0)
-    _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
-    assert [path for path, _, _ in client.rest if path.endswith("/stacks")] == []
 
 
 def test_a_mixed_stack_prompt_keeps_the_authored_action(monkeypatch):
@@ -2579,7 +2551,7 @@ def test_a_stack_joined_by_native_data_survives_a_one_card_limit(monkeypatch):
     client = FakeClient(
         {" review-requested:@me": [bottom]},
         notifications=[notification],
-        stacks=[{"pull_requests": [{"number": 42}, {"number": 43}]}],
+        state_details={f"acme/widgets#{number}": {"stack": _native_stack(42, 43)} for number in (42, 43)},
     )
     items = _fetch_items(
         monkeypatch,
@@ -2599,14 +2571,6 @@ def test_oversized_reference_numbers_are_ignored():
     assert suggestions._body_links(f"https://github.com/acme/widgets/pull/{digits}", "acme/widgets") == set()
     assert suggestions._github_identity(f"https://github.com/acme/widgets/pull/{digits}") is None
     assert suggestions._body_links("See #7", "acme/widgets") == {("acme/widgets", 7)}
-
-
-def test_a_negative_stack_answer_is_reused_between_attachment_passes(monkeypatch):
-    bottom, top = _stacked_pair()
-    client = FakeClient({" review-requested:@me": [bottom, top]})
-    _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
-    stack_calls = [path for path, _, _ in client.rest if path.endswith("/stacks")]
-    assert len(stack_calls) == 2
 
 
 def test_a_stack_too_large_to_name_in_full_keeps_its_boundary():
