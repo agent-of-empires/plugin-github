@@ -37,7 +37,7 @@ repos:
         args: [--verbose, --force-scope, feat, fix, perf,
                security, revert, chore, build, ci, docs, style, refactor, test]
   - repo: https://github.com/astral-sh/uv-pre-commit
-    rev: 0.11.24
+    rev: 0.14.0
     hooks:
       - id: uv-sync
       - id: uv-lock
