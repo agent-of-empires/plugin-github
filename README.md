@@ -540,8 +540,18 @@ batched GraphQL queries/hr. The realistic steady state is far cheaper: most tick
 are a `304`, so the REST cost is ~0 and GraphQL spends ~1 point per repo per
 ceiling expiry on the digest (a large multi-repo workspace holds around a couple
 hundred points/hr where the pre-digest design burned its way through the entire
-5000/hr budget). The fast local session tick (a couple seconds, no network) is
-separate and unaffected by `ui_refresh_secs`.
+5000/hr budget). Local session reconciliation is separate from network polling:
+`session.lifecycle.changed` notifications coalesce into an authoritative
+`sessions.list` read (also on changes to `include_snoozed_sessions`). A 30-second
+fallback catches missed notifications, snoozes, and host-reported workspace
+topology changes, which may not emit lifecycle events. Only a changed topology
+triggers a refresh; live checkout-only branch changes that leave the host's
+metadata unchanged are detected by the next network refresh (configured via
+`ui_refresh_secs`, 120 seconds by default plus jitter and processing time) or by
+a manual Refresh.
+A failed list leaves existing UI intact and retries after five seconds. With
+background polling enabled, the local reconciliation cadence is independent of
+`ui_refresh_secs`; setting it to `0` disables both automatic paths.
 
 When a user-initiated refresh (the pane's Refresh action) hits an active backoff,
 the worker raises one in-app `ui.notify` (a warning, "GitHub rate limited") via
@@ -646,9 +656,9 @@ The host replies on stdin; the worker ignores the reply (a push is best-effort).
 The network poll interval comes from the `ui_refresh_secs` setting, which the
 worker reads at startup via the `config.get` host RPC (`agent-of-empires#2399`).
 Precedence: the setting, else the `AOE_GITHUB_UI_REFRESH_SECS` env override,
-else 120s (sized for the rate-limit budget above); `0` disables the background
-poll (startup and refresh pushes still happen). Unlike a push, the startup `config.get` blocks for its reply, which is
-safe: the host always answers a worker call (an unknown method comes back as an
+else 120s (sized for the rate-limit budget above); `0` disables periodic and
+lifecycle-triggered background refreshes (startup and manual refresh pushes still
+happen). Unlike a push, the startup `config.get` blocks for its reply, which is safe: the host always answers a worker call (an unknown method comes back as an
 error, not silence).
 
 `ignore_submodules` defaults on. It removes initialized child submodules from

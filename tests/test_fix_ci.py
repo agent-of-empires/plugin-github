@@ -348,6 +348,42 @@ def test_worker_distinguishes_definite_refusal_from_unknown_delivery(monkeypatch
         assert error["data"]["kind"] in notice["body"]
 
 
+def test_lifecycle_and_manual_refresh_remain_due_after_fix_ci_delivery(monkeypatch):
+    sent = []
+    rt = main.Runtime(send=sent.append)
+    request = _request(rt, sent)
+    monkeypatch.setattr(rt, "run_refresh", lambda **_kwargs: _snapshot())
+    now = 100.0
+    monkeypatch.setattr(main.time, "monotonic", lambda: now)
+    rt._next_poll = now + main.SESSION_RECONCILE_SECS
+    arrivals = iter(
+        [
+            {"method": main.SESSION_LIFECYCLE_CHANGED, "params": {"kind": "created", "session_id": "new"}},
+            {"method": "github.refresh", "params": {"session_id": SID}},
+        ]
+    )
+
+    def next_reply(timeout):
+        assert timeout == main.MESSAGE_RPC_TIMEOUT
+        arrival = next(arrivals, None)
+        if arrival is not None:
+            return arrival
+        [rpc] = [message for message in sent if message["method"] == fix_ci.MESSAGE_METHOD]
+        return {"jsonrpc": "2.0", "id": rpc["id"], "result": {"disposition": "sent"}}
+
+    monkeypatch.setattr(rt.inbox, "get", next_reply)
+    rt.handle_inbound(request)
+    assert rt._wait_timeout() == 0
+    rt._run_fix_ci()
+    assert rt.refresh_due
+    assert rt._session_event_due == now + main.SESSION_EVENT_COALESCE_SECS
+    assert rt._wait_timeout() == 0
+    assert not rt._fix_ci_pending
+    rt.handle_inbound(request)
+    assert not rt._fix_ci_pending
+    assert len([message for message in sent if message["method"] == fix_ci.MESSAGE_METHOD]) == 1
+
+
 def test_fix_ci_cannot_refresh_or_deliver_until_owner_mapping_is_known(monkeypatch):
     sent = []
     rt = main.Runtime(send=sent.append)

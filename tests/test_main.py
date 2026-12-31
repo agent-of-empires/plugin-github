@@ -3,6 +3,7 @@
 import os
 import sys
 import json
+import queue
 import threading
 import subprocess
 
@@ -292,7 +293,7 @@ def test_include_snoozed_is_re_resolved_on_every_list_sessions():
 
 def test_failed_config_get_keeps_snoozed_sessions_when_opted_in():
     # A transient host failure must not read as "the user turned the opt-in off":
-    # dropping the snoozed ids changes the session topology, so the fast tick would
+    # dropping the snoozed ids changes the session topology, so reconciliation would
     # run a full refresh and prune the parked rows' slots only to repaint them next
     # tick. The last value wins, and the host is still asked to keep them.
     replies = {"value": True}
@@ -313,7 +314,7 @@ def test_failed_config_get_keeps_snoozed_sessions_when_opted_in():
 
 
 def test_list_sessions_passes_its_timeout_to_the_setting_read():
-    # The fast tick's 0.5s deadline must cover the per-call config.get too, or a
+    # The reconciliation list's 0.5s deadline must cover the per-call config.get too, or a
     # wedged host stalls the tick for the 10s default and then for the list call.
     timeouts = []
 
@@ -451,10 +452,11 @@ def test_run_refresh_passes_ignore_submodules_setting(monkeypatch):
 
 
 def test_default_network_interval_is_120():
-    # Network tick default sized for the rate-limit budget (#22). The fast local
-    # session tick is a separate, smaller constant.
+    # Network tick default sized for the rate-limit budget (#22). The local
+    # reconciliation tick is a separate, smaller constant.
     assert main.DEFAULT_REFRESH_SECS == 120
-    assert main.SESSION_POLL_SECS < main.DEFAULT_REFRESH_SECS
+    assert main.SESSION_RECONCILE_SECS == 30
+    assert main.SESSION_RECONCILE_SECS < main.DEFAULT_REFRESH_SECS
 
 
 def test_network_jitter_is_positive_and_bounded():
@@ -856,7 +858,7 @@ def test_stack_navigation_repoints_pane_without_host_checkout_rpc():
     )
 
 
-def test_fast_poll_refreshes_changed_workspace_repos_without_new_session(tmp_path, monkeypatch):
+def test_reconciliation_refreshes_changed_workspace_repos_without_new_session(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     source = tmp_path / "source"
     subprocess.run(["git", "init", "-q", str(source)], check=True, capture_output=True)
@@ -888,6 +890,281 @@ def test_fast_poll_refreshes_changed_workspace_repos_without_new_session(tmp_pat
     rt._next_poll = 0
     rt._service_ticks()
     assert refreshed == [True]
+
+
+def _reconciliation_runtime(monkeypatch, sessions):
+    now = [100.0]
+    sent = []
+    lists = []
+    monkeypatch.setattr(main.time, "monotonic", lambda: now[0])
+    rt = main.Runtime(send=sent.append)
+    rt.call_host = lambda _method, params, **_kw: {
+        "value": None if params.get("key") == main.OWNER_ACCOUNTS_SETTING_KEY else False
+    }
+    _fake_per_session_params(monkeypatch)
+    monkeypatch.setattr(main.refresh, "save_snapshot", lambda _snapshot: None)
+    rt.run_refresh(sessions=[{"id": "old"}])
+    sent.clear()
+    rt._next_poll = now[0] + main.SESSION_RECONCILE_SECS
+
+    def list_sessions(timeout):
+        assert timeout == main.SESSION_LIST_TIMEOUT
+        lists.append(now[0])
+        return sessions
+
+    rt.list_sessions = list_sessions
+    return rt, now, sent, lists
+
+
+def _lifecycle_event(kind, session_id="old", **params):
+    return {
+        "jsonrpc": "2.0",
+        "method": main.SESSION_LIFECYCLE_CHANGED,
+        "params": {"kind": kind, "session_id": session_id, **params},
+    }
+
+
+def test_lifecycle_burst_reconciles_once_without_trusting_summaries(monkeypatch):
+    rt, now, sent, lists = _reconciliation_runtime(monkeypatch, [{"id": "new"}])
+    rt.handle_inbound(_lifecycle_event("deleted"))
+    first_deadline = now[0] + main.SESSION_EVENT_COALESCE_SECS
+    now[0] += 0.1
+    rt.handle_inbound(_lifecycle_event("created", "new", summary={"id": "not-authoritative"}))
+    rt.handle_inbound(_lifecycle_event("archived"))
+    assert rt._session_event_due == first_deadline
+    assert rt._wait_timeout() == pytest.approx(first_deadline - now[0])
+    rt._service_ticks()
+    assert lists == []
+    assert sent == []  # notifications have no response and do not mutate UI directly
+    now[0] = first_deadline
+    rt._service_ticks()
+    assert lists == [first_deadline]
+    assert rt.pushed_session_ids == {"new"}
+    assert {m["params"]["session_id"] for m in sent if m["method"] == main.UI_STATE_REMOVE} == {"old"}
+    assert rt._session_event_due is None
+    assert rt._next_poll == first_deadline + main.SESSION_RECONCILE_SECS
+
+
+def test_idle_reconciliation_does_not_refresh_unchanged_topology(monkeypatch):
+    rt, now, sent, lists = _reconciliation_runtime(monkeypatch, [{"id": "old"}])
+    # No sessions.list RPCs during the 2s ticks of the former implementation.
+    for _ in range(14):
+        now[0] += 2
+        rt._service_ticks()
+    assert lists == []
+    now[0] += 2
+    rt._service_ticks()
+    assert lists == [130.0]
+    assert sent == []
+    assert rt._next_poll == 160.0
+
+
+def test_lifecycle_event_during_list_is_not_lost(monkeypatch):
+    rt, now, sent, lists = _reconciliation_runtime(monkeypatch, [{"id": "old"}])
+    first_list = rt.list_sessions
+
+    def list_with_event(timeout):
+        result = first_list(timeout)
+        rt.handle_inbound(_lifecycle_event("created", "new"))
+        return result
+
+    rt.list_sessions = list_with_event
+    rt.handle_inbound(_lifecycle_event("renamed"))
+    now[0] += main.SESSION_EVENT_COALESCE_SECS
+    rt._service_ticks()
+    assert sent == []
+    assert rt._session_event_due == now[0] + main.SESSION_EVENT_COALESCE_SECS
+    rt.list_sessions = first_list
+    now[0] += main.SESSION_EVENT_COALESCE_SECS
+    rt._service_ticks()
+    assert len(lists) == 2
+    assert rt._session_event_due is None
+
+
+@pytest.mark.parametrize("background_enabled", [True, False])
+def test_refresh_requested_during_host_rpc_wakes_loop_immediately(monkeypatch, background_enabled):
+    now = 100.0
+    monkeypatch.setattr(main.time, "monotonic", lambda: now)
+    refreshes = []
+    sent = []
+
+    def host(message):
+        sent.append(message)
+        if message.get("method") == main.CONFIG_GET:
+            rt.inbox.put({"jsonrpc": "2.0", "id": 2, "method": "github.refresh", "params": {"session_id": "second"}})
+            rt.inbox.put({"jsonrpc": "2.0", "id": message["id"], "result": {"value": False}})
+
+    rt = main.Runtime(send=host)
+    if background_enabled:
+        rt._interval = 120
+        rt._next_network = rt._next_suggestions = now + 120
+        rt._next_poll = now + main.SESSION_RECONCILE_SECS
+
+    def refresh(_sessions=None, *, force=False, only_session=None):
+        refreshes.append((force, only_session))
+        if only_session == "first":
+            assert rt.call_host(main.CONFIG_GET, {"key": main.INCLUDE_SNOOZED_SETTING_KEY}) == {"value": False}
+
+    monkeypatch.setattr(rt, "run_refresh", refresh)
+    rt.handle_inbound({"jsonrpc": "2.0", "id": 1, "method": "github.refresh", "params": {"session_id": "first"}})
+    rt._service_ticks()
+    # The second click was acknowledged and consumed by the first refresh's RPC.
+    # No queued message can wake the loop; even with all background ticks off,
+    # its pending manual refresh must be serviced without waiting.
+    assert refreshes == [(True, "first")]
+    assert any(msg.get("id") == 2 and "result" in msg for msg in sent)
+    assert rt.inbox.empty()
+    assert rt.refresh_due
+    assert rt._wait_timeout() == 0.0
+    rt._service_ticks()
+    assert refreshes == [(True, "first"), (True, "second")]
+    assert not rt.refresh_due
+    assert rt._wait_timeout() == (main.SESSION_RECONCILE_SECS if background_enabled else None)
+
+
+def test_failed_reconciliation_keeps_ui_and_retries(monkeypatch):
+    rt, now, sent, lists = _reconciliation_runtime(monkeypatch, None)
+    rt.handle_inbound(_lifecycle_event("deleted"))
+    now[0] += main.SESSION_EVENT_COALESCE_SECS
+    rt._service_ticks()
+    assert len(lists) == 1
+    assert rt.pushed_session_ids == {"old"}
+    assert sent == []
+    assert rt._next_poll == now[0] + main.SESSION_RETRY_SECS
+    now[0] += main.SESSION_RETRY_SECS
+    rt.list_sessions = lambda _timeout: []
+    rt._service_ticks()
+    assert rt.pushed_session_ids == set()
+    assert len(sent) == 3
+    assert rt._next_poll == now[0] + main.SESSION_RECONCILE_SECS
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        _lifecycle_event("deleted"),
+        {"method": main.PLUGIN_SETTINGS_CHANGED, "params": {"changed_keys": [main.INCLUDE_SNOOZED_SETTING_KEY]}},
+    ],
+)
+def test_lifecycle_events_do_not_enable_disabled_background_polling(monkeypatch, event):
+    rt, now, sent, lists = _reconciliation_runtime(monkeypatch, [])
+    rt._next_poll = None
+    rt.handle_inbound(event)
+    now[0] += main.SESSION_EVENT_COALESCE_SECS
+    rt._service_ticks()
+    assert rt._wait_timeout() is None
+    assert lists == []
+    assert sent == []
+    assert rt._session_event_due is None
+    # If background polling is ever enabled on this worker, it must not
+    # immediately reconcile a stale event received while it was disabled.
+    rt._next_poll = now[0] + main.SESSION_RECONCILE_SECS
+    rt._service_ticks()
+    assert lists == []
+    assert rt._wait_timeout() == main.SESSION_RECONCILE_SECS
+
+
+def test_include_snoozed_setting_change_invalidates_session_list(monkeypatch):
+    rt, now, sent, lists = _reconciliation_runtime(monkeypatch, [])
+    rt.handle_inbound({"method": main.PLUGIN_SETTINGS_CHANGED, "params": {"changed_keys": ["unrelated"]}})
+    assert rt._session_event_due is None
+    rt.handle_inbound(
+        {"method": main.PLUGIN_SETTINGS_CHANGED, "params": {"changed_keys": [main.INCLUDE_SNOOZED_SETTING_KEY]}}
+    )
+    now[0] += main.SESSION_EVENT_COALESCE_SECS
+    rt._service_ticks()
+    assert len(lists) == 1
+    assert rt.pushed_session_ids == set()
+    assert len(sent) == 3
+
+
+class _StartupLifecycleHost:
+    def __init__(self, interval, mapping_known):
+        self.interval = interval
+        self.mapping_known = mapping_known
+        self.stdin = queue.Queue()
+        self.sent = []
+        self.lists = []
+        self.mapping_reads = []
+
+    def _reply(self, message, result):
+        self.stdin.put(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}))
+
+    def _config(self, message):
+        key = message["params"]["key"]
+        result = None
+        if key == main.OWNER_ACCOUNTS_SETTING_KEY:
+            self.mapping_reads.append(message)
+            result = {"value": None} if self.mapping_known else None
+        elif key == main.REFRESH_SETTING_KEY:
+            result = {"value": self.interval}
+            # Queue the event while the startup interval RPC is awaiting its
+            # answer: it must wake the loop only if polling is enabled.
+            self.stdin.put(json.dumps(_lifecycle_event("deleted")))
+            self.stdin.put(json.dumps(_lifecycle_event("created", "new")))
+        self._reply(message, result)
+        if key == main.REFRESH_SETTING_KEY and not self.interval:
+            self.stdin.put(None)
+        elif key == main.OWNER_ACCOUNTS_SETTING_KEY and not self.mapping_known and len(self.mapping_reads) == 3:
+            # Unknown mapping forbids a UI push. End after the ordinary mapping read.
+            self.stdin.put(None)
+
+    def __call__(self, message):
+        self.sent.append(message)
+        method = message.get("method")
+        if method == main.CONFIG_GET:
+            self._config(message)
+        elif method == main.SESSIONS_LIST:
+            self.lists.append(message)
+            self._reply(message, {"sessions": [{"id": "old" if len(self.lists) == 1 else "new"}]})
+        elif method == main.UI_STATE_REMOVE:
+            if (message["params"]["slot"], message["params"]["id"]) == main.uistate.PANE_SLOT:
+                self.stdin.put(None)
+        elif method != main.UI_STATE_SET:
+            self._reply(message, None)
+
+
+def _startup_lifecycle_run(monkeypatch, interval, mapping_known):
+    """Exercise the stdio queue, actual host RPCs and the normal worker loop."""
+    host = _StartupLifecycleHost(interval, mapping_known)
+    _fake_per_session_params(monkeypatch)
+    if not mapping_known:
+        monkeypatch.setattr(main.refresh, "build_snapshot", lambda *_a, **_kw: pytest.fail("unknown account routing"))
+    monkeypatch.setattr(main.refresh, "load_snapshot", lambda: None)
+    monkeypatch.setattr(main.refresh, "save_snapshot", lambda _snapshot: None)
+    monkeypatch.setattr(main.Runtime, "_refresh_suggestions", lambda _self: None)
+    monkeypatch.setattr(main.Runtime, "_publish_checks", lambda _self: None)
+    monkeypatch.setattr(main, "SESSION_EVENT_COALESCE_SECS", 0.01)
+
+    rt = main.Runtime(send=host, stdin=iter(host.stdin.get, None))
+    # Terminate even when an implementation loses the event and would otherwise
+    # wait for the 30s reconciliation deadline.
+    watchdog = threading.Timer(3.0, lambda: host.stdin.put(None))
+    watchdog.start()
+    try:
+        rt.run()
+    finally:
+        watchdog.cancel()
+    return rt, host.sent, host.lists, host.mapping_reads
+
+
+@pytest.mark.parametrize("interval", [120, 0])
+@pytest.mark.parametrize("mapping_known", [True, False])
+def test_worker_loop_handles_startup_lifecycle_notifications(monkeypatch, interval, mapping_known):
+    rt, sent, lists, mapping_reads = _startup_lifecycle_run(monkeypatch, interval, mapping_known)
+    assert rt._session_event_due is None
+    assert len(lists) == (2 if interval else 1)
+    assert len(mapping_reads) == (3 if interval else 2)
+    if not mapping_known:
+        assert rt._owner_accounts is None
+        assert rt.pushed_session_ids == set()
+        assert not any(m["method"] in {main.UI_STATE_SET, main.UI_STATE_REMOVE} for m in sent)
+    elif interval:
+        assert rt.pushed_session_ids == {"new"}
+        assert {m["params"]["session_id"] for m in sent if m["method"] == main.UI_STATE_REMOVE} == {"old"}
+    else:
+        assert rt.pushed_session_ids == {"old"}
+        assert not any(m["method"] == main.UI_STATE_REMOVE for m in sent)
 
 
 def test_session_topology_changes_with_worktree_path():
@@ -1018,7 +1295,7 @@ def test_mapping_timeout_never_replays_private_repository_requests_with_default_
     assert sent[1]["error"]["data"]["kind"] == "owner_accounts_unavailable"
 
 
-def test_mapping_timeout_does_not_repeat_config_reads_on_fast_poll(monkeypatch):
+def test_mapping_timeout_does_not_repeat_config_reads_on_reconciliation(monkeypatch):
     calls = []
     rt = main.Runtime(send=lambda _m: None)
     sessions = [{"id": "s1", "project_path": "/repo"}]
@@ -1224,7 +1501,7 @@ def test_startup_reads_owner_accounts_before_the_first_refresh(monkeypatch):
     rows = [{"id": "a", "owner": "hobby-org", "gh_account": "home-acct"}]
     rt, _ = _accounts_runtime(rows)
     rt.stdin = iter([])
-    rt.list_sessions = lambda *_a, **_kw: None
+    rt.list_sessions = lambda *_a, **_kw: []
     seen = []
     monkeypatch.setattr(rt, "run_refresh", lambda *_a, **_kw: seen.append(rt._owner_accounts))
     monkeypatch.setattr(rt, "_refresh_suggestions", lambda *_a, **_kw: None)
@@ -1233,3 +1510,48 @@ def test_startup_reads_owner_accounts_before_the_first_refresh(monkeypatch):
     rt.run()
 
     assert seen == [(("hobby-org", "home-acct"),)]
+
+
+@pytest.mark.parametrize(
+    ("startup_lists", "interval", "delay"),
+    [
+        ([None, None], 120, main.SESSION_RETRY_SECS),
+        ([None, []], 120, main.SESSION_RECONCILE_SECS),
+        ([[]], 120, main.SESSION_RECONCILE_SECS),
+        ([None, None], 0, None),
+    ],
+)
+def test_startup_reconciliation_deadline_matches_session_list_outcome(monkeypatch, startup_lists, interval, delay):
+    # Drive the actual startup and initial host RPCs, without sleeping or
+    # contacting GitHub. Exit at the first event-loop wait.
+    now = 100.0
+    sent = []
+    rt = main.Runtime(send=sent.append)
+    replies = iter(startup_lists)
+    lists = []
+    monkeypatch.setattr(rt, "_read_stdin", lambda: None)
+    monkeypatch.setattr(main.time, "monotonic", lambda: now)
+    monkeypatch.setattr(
+        rt,
+        "call_host",
+        lambda _method, params, **_kw: {
+            "value": None if params.get("key") == main.OWNER_ACCOUNTS_SETTING_KEY else False
+        },
+    )
+    monkeypatch.setattr(rt, "_refresh_suggestions", lambda: None)
+    monkeypatch.setattr(rt, "_publish_checks", lambda: None)
+    monkeypatch.setattr(rt, "resolve_interval", lambda: interval)
+    monkeypatch.setattr(main.refresh, "load_snapshot", lambda: None)
+    monkeypatch.setattr(main.refresh, "save_snapshot", lambda _snapshot: None)
+    _fake_per_session_params(monkeypatch)
+
+    def list_sessions(*_args):
+        reply = next(replies)
+        lists.append(reply)
+        return reply
+
+    monkeypatch.setattr(rt, "list_sessions", list_sessions)
+    monkeypatch.setattr(rt.inbox, "get", lambda **_kwargs: main._EOF)
+    rt.run()
+    assert lists == startup_lists
+    assert rt._next_poll == (now + delay if delay is not None else None)
