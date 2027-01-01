@@ -1034,6 +1034,19 @@ class Runtime:
                 repos.add(repo.lower())
         return repos
 
+    def _new_issue_projects(self, enabled: set[str], settings: dict[str, Any]) -> set[str]:
+        if "new_issues" not in enabled or any(
+            suggestions.parse_csv(settings.get(key), grammar)
+            for key, grammar in (
+                ("suggestion_repositories", suggestions.REPO_RE),
+                ("suggestion_organizations", suggestions.ORG_RE),
+                ("suggestion_new_issue_repositories", suggestions.REPO_RE),
+                ("suggestion_new_issue_organizations", suggestions.ORG_RE),
+            )
+        ):
+            return set()
+        return self._project_repos()
+
     def _suggestion_settings(self, keys: tuple[str, ...] = SUGGESTION_SETTING_KEYS) -> dict[str, Any]:
         settings: dict[str, Any] = {}
         for key in keys:
@@ -1093,7 +1106,7 @@ class Runtime:
                         settings["suggestion_ref_repo"],
                         settings["suggestion_ref_number"],
                     ),
-                    project_repos=self._project_repos() if "new_issues" in enabled else set(),
+                    project_repos=self._new_issue_projects(enabled, settings),
                     env=self.env,
                 )
         except Exception as exc:  # noqa: BLE001 - report failure, keep the host's last good snapshot
@@ -1128,18 +1141,9 @@ class Runtime:
                     routing.update(
                         new_repos_raw=extra["suggestion_new_issue_repositories"],
                         new_orgs_raw=extra["suggestion_new_issue_organizations"],
-                        project_repos=self._project_repos(),
+                        project_repos=self._new_issue_projects(enabled, {**settings, **extra}),
+                        ignore_raw=self._suggestion_settings(("suggestion_ignore",))["suggestion_ignore"],
                     )
-                    if not any(
-                        suggestions.parse_csv(value, grammar)
-                        for value, grammar in (
-                            (settings["suggestion_repositories"], suggestions.REPO_RE),
-                            (settings["suggestion_organizations"], suggestions.ORG_RE),
-                            (extra["suggestion_new_issue_repositories"], suggestions.REPO_RE),
-                            (extra["suggestion_new_issue_organizations"], suggestions.ORG_RE),
-                        )
-                    ):
-                        routing["ignore_raw"] = self._suggestion_settings(("suggestion_ignore",))["suggestion_ignore"]
             report = checks.run_checks(
                 **routing,
                 mentioned_enabled=None if enabled is None else "mentioned" in enabled,

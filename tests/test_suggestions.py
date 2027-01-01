@@ -3147,7 +3147,8 @@ def test_runtime_passes_host_enabled_criteria_and_project_repos(monkeypatch, tmp
     monkeypatch.setattr(main.suggestions, "fetch_suggestions", fetch)
     runtime._refresh_suggestions()
     assert captured["enabled"] == {"mentioned", "new_issues"}
-    assert captured["project_repos"] == {"acme/widgets"}
+    assert captured["project_repos"] == set()
+    assert main.PROJECTS_LIST not in [method for method, _ in calls]
     assert captured["limit_raw"] == 5
     assert captured["suppress_decided_reviews_raw"] is True
     assert captured["new_repos_raw"] == "acme/tracker"
@@ -4414,7 +4415,8 @@ def test_owner_new_issues_do_not_widen_personal_search(monkeypatch):
 
 @pytest.mark.parametrize("mapped_ignore", ["acme", "acme/widgets"])
 @pytest.mark.parametrize("keep_default", [True, False])
-def test_new_issue_project_fallback_skips_ignored_routes(monkeypatch, mapped_ignore, keep_default):
+@pytest.mark.parametrize("scope", ["projects", "general", "new"])
+def test_new_issue_scope_skips_ignored_routes(monkeypatch, mapped_ignore, keep_default, scope):
     env = _SuggestionEnv()
     env.available = False
     issue = _issue(
@@ -4436,18 +4438,24 @@ def test_new_issue_project_fallback_skips_ignored_routes(monkeypatch, mapped_ign
     monkeypatch.setattr(main.checks, "GitHubClient", client)
     monkeypatch.setattr(main.checks, "_lookup", lookup)
     runtime = main.Runtime(send=sent.append, env=env)
-    runtime.call_host = _host(
-        sources={"sources": [{"criterion": "new_issues", "enabled": True}]},
-        settings={
-            "owner_accounts": [{"owner": "acme", "gh_account": "Team"}],
-            "suggestion_ignore": f"{mapped_ignore},other/ignored",
-        },
-        calls=calls,
-    )
     projects = {"acme/widgets", "other/ignored"}
     if keep_default:
         projects.add("other/demo")
-    monkeypatch.setattr(runtime, "_project_repos", lambda: projects)
+    settings = {
+        "owner_accounts": [{"owner": "acme", "gh_account": "Team"}],
+        "suggestion_ignore": f"{mapped_ignore},other/ignored",
+    }
+    if scope != "projects":
+        key = "suggestion_repositories" if scope == "general" else "suggestion_new_issue_repositories"
+        settings[key] = ",".join(sorted(projects))
+    runtime.call_host = _host(
+        sources={"sources": [{"criterion": "new_issues", "enabled": True}]}, settings=settings, calls=calls
+    )
+    monkeypatch.setattr(
+        runtime,
+        "_project_repos",
+        lambda: projects if scope == "projects" else pytest.fail("projects read for allowlist"),
+    )
     runtime._refresh_suggestions()
     runtime._publish_checks()
     assert sent == []
@@ -4645,6 +4653,43 @@ def test_broad_default_requires_only_mapped_exclusions_to_fit(monkeypatch, count
         with pytest.raises(RuntimeError, match="Mapped owner exclusions exceed"):
             suggestions.fetch_suggestions(**kwargs)
         assert not default.queries
+
+
+def test_broad_personal_exclusions_do_not_consume_new_issue_query_budget(monkeypatch):
+    accounts = tuple((f"owner-{i:02}-{'x' * 25}", "Team") for i in range(5))
+    team, default = _RoutedClient(), _RoutedClient()
+    monkeypatch.setattr(suggestions, "GitHubClient", {"mapped-fixture": team, "public-fixture": default}.__getitem__)
+    assert (
+        suggestions.fetch_suggestions(
+            enabled={"assigned_issues", "new_issues"},
+            accounts=accounts,
+            repos_raw="",
+            orgs_raw="",
+            new_repos_raw="other/demo",
+            env=_SuggestionEnv(),
+        )
+        == []
+    )
+    personal = next(query for query in default.queries if "assignee:@me" in query)
+    dated = next(query for query in default.queries if "created:>=" in query)
+    assert {f"-org:{owner}" for owner, _ in accounts} <= set(personal.split())
+    assert "repo:other/demo" in dated.split()
+    assert not any(token.startswith("-org:") for token in dated.split())
+    assert max(map(len, (personal, dated))) <= suggestions.MAX_QUERY_CHARS
+
+
+def test_new_issue_org_allowlist_drops_only_ignored_owner_routes():
+    accounts = (("acme", "Team"),)
+    parts = suggestions.routes(
+        accounts,
+        set(),
+        set(),
+        {"new_issues"},
+        issue_repos=set(),
+        issue_orgs={"acme", "other"},
+        ignored={"acme", "other/ignored"},
+    )
+    assert [(part.login, part.issue_orgs, part.ignored) for part in parts] == [(None, {"other"}, {"other/ignored"})]
 
 
 def test_category_viewer_error_does_not_replace_complete_mapped_snapshot(monkeypatch):

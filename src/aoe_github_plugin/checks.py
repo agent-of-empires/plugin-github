@@ -213,7 +213,7 @@ def _combine(rows: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
 
 def _no_project_checks(ignored: int) -> list[dict[str, Any]]:
     """No login or GitHub request is needed, but invalid allowlist entries still matter."""
-    detail = "Not needed: no eligible projects for new issues."
+    detail = "Not needed: no eligible repositories for new issues."
     readable = check("read_repositories", "Can read repositories", "ok", detail)
     if ignored:
         readable = check(
@@ -261,9 +261,15 @@ def run_checks(  # noqa: PLR0913
     elif not (issue_repos or issue_orgs):
         issue_repos, issue_orgs = repos, orgs
     parts = suggestions.routes(
-        accounts, repos, orgs, enabled or {"mentioned"}, issue_repos=issue_repos, issue_orgs=issue_orgs, ignored=set()
+        accounts,
+        repos,
+        orgs,
+        enabled or {"mentioned"},
+        issue_repos=issue_repos,
+        issue_orgs=issue_orgs,
+        ignored=suggestions.parse_csv(ignore_raw, suggestions.IGNORE_RE),
     )
-    if accounts and enabled == {"new_issues"} and project_fallback and not parts:
+    if accounts and enabled == {"new_issues"} and not parts:
         return _no_project_checks(ignored)
     if not parts or not accounts:
         parts = [suggestions.Route(None, (), repos, orgs, enabled={"mentioned"})]

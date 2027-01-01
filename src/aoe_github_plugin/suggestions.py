@@ -461,7 +461,7 @@ def _in_scope(repo: str, repos: set[str], orgs: set[str], ignored: set[str] | No
 
 
 def eligible_project_repos(project_repos: set[str], ignored: set[str]) -> set[str]:
-    """Only registered projects eligible for the new-issue fallback."""
+    """Repositories eligible for new issues after local ignore filtering."""
     return {repo for repo in project_repos if REPO_RE.fullmatch(repo) and _in_scope(repo, set(), set(), ignored)}
 
 
@@ -615,10 +615,10 @@ def routes(  # noqa: PLR0913, C901 - keep the two independent allowlists togethe
         for part in grouped.values():
             part.enabled = enabled - {"new_issues"}
     if "new_issues" in enabled:
-        for repo in issue_repos:
+        for repo in eligible_project_repos(issue_repos, ignored):
             route(repo).issue_repos.add(repo)
             route(repo).enabled.add("new_issues")
-        for org in issue_orgs:
+        for org in issue_orgs - ignored:
             route(org).issue_orgs.add(org)
             route(org).enabled.add("new_issues")
     for part in grouped.values():
@@ -643,8 +643,8 @@ def _search_scoped(
     if route and route.broad:
         scopes = [[term] for term in terms] if terms else [[]]
         queries = [query for scope in scopes for query in _queries(base, scope, excludes)]
-        if route.login is None:
-            # Only routing exclusions are mandatory; suggestion_ignore can be truncated.
+        if route.login is None and not terms:
+            # Only a broad default search requires routing exclusions.
             mandatory = {f"-{term}" for term in route.owner_terms.values()}
             if any(not mandatory <= set(query.split()) for query in queries):
                 raise RuntimeError("Mapped owner exclusions exceed the GitHub search query limit")
@@ -1553,7 +1553,8 @@ def _discover(  # noqa: PLR0913 - keyword-only scope plumbing
     # discovery query @me per identity, then filter before any follow-up reads.
     route = _active_route.get()
     terms = _scope_terms(repos, orgs)
-    excludes = _exclusion_terms(ignored or set())
+    new_issue_excludes = _exclusion_terms(ignored or set())
+    excludes = new_issue_excludes
     if route and route.broad and enabled - {"mentioned", "new_issues"}:
         # Owner type is authoritative; never infer organization vs user from its name.
         if route.login is not None:
@@ -1591,7 +1592,7 @@ def _discover(  # noqa: PLR0913 - keyword-only scope plumbing
             if REPO_RE.match(repo) and _in_scope(repo, set(), set(), ignored)
         ]
         if new_terms:
-            items += _new_issues(client, new_terms, excludes)
+            items += _new_issues(client, new_terms, new_issue_excludes)
     return items
 
 
