@@ -854,8 +854,15 @@ limits between those live clients, not historical gates of unverified provenance
 Cached pull records remain separate. A mixed fresh/cached row retains the last
 successful session stamp when a distinct stale pull is still displayed.
 
-Limits: GitHub suggestions and their setup checks still use the default
-token; the owner mapping currently only routes session and checkout lookups.
+Suggestions and setup checks also use these mappings. A broad personal
+search runs with owner-specific qualifiers for each configured account and
+excludes those owners from the default account before pagination.
+Each result belongs to its repository owner's account. New issue searches
+keep their separate allowlist. With mappings enabled, notification previews
+are local to each refresh; linked cards cannot span accounts. The global
+card limit applies across accounts. If a required account cannot sign in,
+the host keeps the last complete suggestion snapshot instead of replacing
+it with partial results. The setup checks identify the failing account.
 
 ## Releases
 

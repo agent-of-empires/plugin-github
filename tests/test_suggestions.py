@@ -3,6 +3,7 @@ import json
 import time
 import queue
 import hashlib
+import contextlib
 import subprocess
 from pathlib import Path
 
@@ -3725,7 +3726,7 @@ def test_rate_limited_gate_skips_settings_and_project_reads(monkeypatch):
     )
     monkeypatch.setattr(refresh, "backoff_until", lambda _api: time.monotonic() + 60)
     runtime._refresh_suggestions()
-    assert [method for method, _ in calls] == [main.SUGGESTIONS_SOURCES]
+    assert [method for method, _ in calls] == [main.SUGGESTIONS_SOURCES, main.CONFIG_GET]
     assert sent[-1]["method"] == "suggestions.error"
 
 
@@ -4302,3 +4303,330 @@ def test_a_closing_link_joins_before_the_mentions_that_fill_a_group(monkeypatch)
         monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
     )
     assert any(item["reason"].startswith("Linked 2 items") for item in items)
+
+
+def test_unknown_owner_mapping_blocks_suggestions_and_checks_until_acknowledged(monkeypatch):
+    sent, calls, fetched, checked = [], [], [], []
+    runtime = main.Runtime(send=sent.append)
+    state = {"mapping": None}
+    host = _host(
+        sources={"sources": [{"criterion": "mentioned", "enabled": True}]},
+        settings={},
+        calls=calls,
+    )
+
+    def call_host(method, params, timeout=None):
+        if method == main.CONFIG_GET and params["key"] == "owner_accounts":
+            return state["mapping"]
+        return host(method, params, timeout)
+
+    runtime.call_host = call_host
+    monkeypatch.setattr(suggestions, "fetch_suggestions", lambda **kw: fetched.append(kw) or [])
+    monkeypatch.setattr(main.checks, "run_checks", lambda **kw: checked.append(kw) or [])
+    runtime._refresh_suggestions()
+    runtime._publish_checks()
+    assert fetched == checked == []
+    assert runtime._owner_accounts is None
+    assert sent[-1]["method"] == main.SUGGESTIONS_ERROR
+    assert not any(method == main.SUGGESTIONS_SET for method, _ in calls)
+    assert calls[-1][0] == main.SUGGESTIONS_CHECKS_SET
+    assert calls[-1][1]["checks"][0]["id"] == "checks_error"
+
+    state["mapping"] = {"value": None}
+    runtime._refresh_suggestions()
+    runtime._publish_checks()
+    assert runtime._owner_accounts == ()
+    assert len(fetched) == len(checked) == 1
+    assert any(method == main.SUGGESTIONS_SET for method, _ in calls)
+
+
+class _SuggestionEnv(TokenEnvironment):
+    available = True
+
+    def env_var(self, key):
+        return "public-fixture" if key == "GH_TOKEN" else None
+
+    def gh_available(self):
+        return True
+
+    def gh_auth_token(self, hostname="github.com", user=None):
+        assert hostname == "github.com"
+        assert user == "Team"
+        return self.available, "mapped-fixture" if self.available else "", ""
+
+
+class _RoutedClient(FakeClient):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return None
+
+    def post_graphql(self, query, variables):
+        if "repositoryOwner(login: $owner)" in query:
+            return {"data": {"repositoryOwner": {"__typename": "Organization"}}}
+        return super().post_graphql(query, variables)
+
+    def shares_credentials_with(self, other):
+        return self is other
+
+
+def test_owner_routes_share_one_cut_and_isolate_revalidation_and_previews(monkeypatch):
+    mapped = _issue(title="Mapped", updatedAt="2026-10-25T11:00:00Z")
+    other = _issue(url="https://github.com/other/demo/issues/7", repository={"nameWithOwner": "other/demo"})
+    public = _RoutedClient({"assignee:@me": [mapped, other]}, notifications=[_notification()])
+    team = _RoutedClient({"assignee:@me": [mapped, other]})
+    clients = {"public-fixture": public, "mapped-fixture": team}
+    monkeypatch.setattr(suggestions, "GitHubClient", clients.__getitem__)
+    monkeypatch.setattr(suggestions, "_notifications_cache", {"etag": "old", "items": [_notification()]})
+    items = suggestions.fetch_suggestions(
+        enabled={"assigned_issues", "mentioned"},
+        repos_raw="",
+        orgs_raw="",
+        env=_SuggestionEnv(),
+        accounts=(("ACME", "Team"),),
+        limit_raw=1,
+    )
+    assert [item["source_url"] for item in items] == [mapped["url"]]
+    assert all("_scope" not in item and "_viewer" not in item for item in items)
+    assert "states" in team.queries
+    assert "states" not in public.queries
+    assert len(public.rest) == len(team.rest) == 1
+    assert public.rest[0][-1] is team.rest[0][-1] is None
+    assert suggestions._notifications_cache["etag"] == "old"
+
+
+def test_owner_new_issues_do_not_widen_personal_search(monkeypatch):
+    team, public = _RoutedClient(), _RoutedClient()
+    monkeypatch.setattr(suggestions, "GitHubClient", {"public-fixture": public, "mapped-fixture": team}.__getitem__)
+    suggestions.fetch_suggestions(
+        enabled={"assigned_issues", "new_issues"},
+        repos_raw="other/demo",
+        orgs_raw="",
+        new_repos_raw="ACME/Widgets",
+        env=_SuggestionEnv(),
+        accounts=(("acme", "Team"),),
+    )
+    assert public.queries == ["is:open is:issue assignee:@me repo:other/demo"]
+    assert len(team.queries) == 1
+    assert team.queries[0].endswith(" repo:acme/widgets")
+
+
+def test_owner_failure_preserves_snapshot_and_reports_target(monkeypatch):
+    seen, sent, calls = [], [], []
+    env = _SuggestionEnv()
+    env.available = False
+    runtime = main.Runtime(send=sent.append, env=env)
+    runtime.call_host = _host(
+        sources={"sources": [{"criterion": "mentioned", "enabled": True}]},
+        settings={
+            "owner_accounts": [{"owner": "acme", "gh_account": "Team"}],
+            "suggestion_repositories": "acme/widgets",
+        },
+        calls=calls,
+    )
+    monkeypatch.setattr(suggestions, "GitHubClient", seen.append)
+    monkeypatch.setattr(main.checks, "GitHubClient", seen.append)
+    runtime._refresh_suggestions()
+    runtime._publish_checks()
+    assert seen == []
+    assert sent[-1]["method"] == main.SUGGESTIONS_ERROR
+    assert not any(method == main.SUGGESTIONS_SET for method, _ in calls)
+    assert calls[-1][0] == main.SUGGESTIONS_CHECKS_SET
+    login = calls[-1][1]["checks"][1]
+    assert login["status"] == "fail"
+    assert "Team" in login["detail"]
+
+
+def test_owner_checks_probe_only_the_matching_repositories(monkeypatch):
+    probes = []
+    team, public = _RoutedClient(), _RoutedClient()
+    monkeypatch.setattr(main.checks, "GitHubClient", {"public-fixture": public, "mapped-fixture": team}.__getitem__)
+
+    def lookup(client, entries):
+        probes.append((client, entries))
+        return "viewer", []
+
+    monkeypatch.setattr(main.checks, "_lookup", lookup)
+    report = main.checks.run_checks(
+        mentioned_enabled=True,
+        repos_raw="other/demo, acme/widgets",
+        orgs_raw="",
+        env=_SuggestionEnv(),
+        accounts=(("acme", "Team"),),
+    )
+    assert probes == [(public, [("repo", "other/demo")]), (team, [("repo", "acme/widgets")])]
+    assert all(item["status"] == "ok" for item in report)
+    assert len(public.rest) == len(team.rest) == 1
+
+
+def test_budget_sharing_stays_with_same_live_identity_and_new_gate(monkeypatch):
+    first = suggestions.Route(None, ())
+    second = suggestions.Route("Team", ())
+    independent = suggestions.Route("Separate", ())
+    with (
+        GitHubClient("fixture-one") as left,
+        GitHubClient("fixture-one") as right,
+        GitHubClient("fixture-two") as other,
+    ):
+        clients = {first.scope: left, second.scope: right, independent.scope: other}
+        peers = suggestions.budget_peers(second, clients)
+        assert set(peers) == {first.scope, second.scope}
+        monkeypatch.setattr(refresh, "_backoff", type(refresh._backoff)(refresh._backoff.default_factory))
+        with refresh.suggestion_budget("Team", []):
+            refresh.arm_backoff("rest")
+        with refresh.suggestion_budget("Team", peers):
+            refresh.arm_backoff("graphql")
+        assert refresh._backoff[first.scope]["graphql"]["until"] > 0
+        assert refresh._backoff[first.scope]["rest"]["until"] == 0
+        assert refresh._backoff[independent.scope]["graphql"]["until"] == 0
+
+
+def test_manual_pair_refresh_observes_changed_and_failed_mapping(monkeypatch):
+    captured = []
+    runtime = main.Runtime(send=lambda _: None)
+    state = {"value": [{"owner": "acme", "gh_account": "A"}]}
+    calls = []
+    host = _host(sources={"sources": [{"criterion": "assigned_issues", "enabled": True}]}, settings={})
+
+    def call(method, params, timeout=None):
+        if method == main.CONFIG_GET and params["key"] == "owner_accounts":
+            calls.append(state["value"])
+            return state["value"]
+        return host(method, params, timeout)
+
+    runtime.call_host = call
+    monkeypatch.setattr(suggestions, "fetch_suggestions", lambda **kw: captured.append(kw["accounts"]) or [])
+    monkeypatch.setattr(main.checks, "run_checks", lambda **kw: captured.append(kw.get("accounts", ())) or [])
+    for reply, expected in [
+        ({"value": [{"owner": "acme", "gh_account": "A"}]}, (("acme", "A"),)),
+        ({"value": [{"owner": "acme", "gh_account": "B"}]}, (("acme", "B"),)),
+        (None, (("acme", "B"),)),
+        ({"value": []}, ()),
+    ]:
+        state["value"] = reply
+        runtime._suggestions_refresh_due = True
+        runtime._service_ticks()
+        assert captured[-2:] == [expected, expected]
+    assert len(calls) == 4
+
+
+def test_mapped_broad_search_scopes_at_server_before_saturated_pages(monkeypatch):
+    # The mock only returns the mapped result when owner restrictions reach GitHub.
+    target = _issue()
+    unrelated = _issue(url="https://github.com/other/demo/issues/7", repository={"nameWithOwner": "other/demo"})
+    team = _RoutedClient({"org:acme": [target], "assignee:@me": [unrelated] * 100})
+    default = _RoutedClient({"-org:acme": [unrelated], "assignee:@me": [target] * 100})
+    monkeypatch.setattr(suggestions, "GitHubClient", {"mapped-fixture": team, "public-fixture": default}.__getitem__)
+    cards = suggestions.fetch_suggestions(
+        enabled={"assigned_issues"}, accounts=(("acme", "Team"),), repos_raw="", orgs_raw="", env=_SuggestionEnv()
+    )
+    assert {card["source_url"] for card in cards} == {target["url"], unrelated["url"]}
+    assert "is:open is:issue assignee:@me org:acme" in team.queries
+    assert "is:open is:issue assignee:@me -org:acme" in default.queries
+
+
+def test_category_viewer_error_does_not_replace_complete_mapped_snapshot(monkeypatch):
+    team, default = _RoutedClient(login=""), _RoutedClient()
+    monkeypatch.setattr(suggestions, "GitHubClient", {"mapped-fixture": team, "public-fixture": default}.__getitem__)
+    with pytest.raises(TypeError, match="invalid viewer"):
+        suggestions.fetch_suggestions(
+            enabled={"assigned_issues"},
+            accounts=(("acme", "Team"),),
+            repos_raw="",
+            orgs_raw="",
+            env=_SuggestionEnv(),
+            limit_mine=1,
+        )
+
+
+def test_mapped_notifications_denial_is_not_a_complete_snapshot(monkeypatch):
+    class Denied(_RoutedClient):
+        def get_json_conditional(self, *args, **kwargs):
+            raise InsufficientScopeError("fixtures")
+
+    team, default = Denied(), _RoutedClient()
+    monkeypatch.setattr(suggestions, "GitHubClient", {"mapped-fixture": team, "public-fixture": default}.__getitem__)
+    with pytest.raises(RuntimeError, match=r"Team.*setup checks"):
+        suggestions.fetch_suggestions(
+            enabled={"mentioned"},
+            accounts=(("acme", "Team"),),
+            repos_raw="acme/widgets",
+            orgs_raw="",
+            env=_SuggestionEnv(),
+        )
+
+
+def test_mapped_only_budget_can_gate_current_default_without_discovering_it(monkeypatch):
+    class SharedEnv(_SuggestionEnv):
+        def env_var(self, key):
+            return "mapped-fixture" if key == "GH_TOKEN" else None
+
+    with GitHubClient("mapped-fixture") as team, contextlib.ExitStack() as stack:
+        matching = suggestions.budget_clients({"github.com#Team": team}, SharedEnv(), stack)
+        assert set(suggestions.budget_peers(suggestions.Route("Team", ()), matching)) == {
+            "github.com",
+            "github.com#Team",
+        }
+        distinct = suggestions.budget_clients({"github.com#Team": team}, _SuggestionEnv(), stack)
+        assert suggestions.budget_peers(suggestions.Route("Team", ()), distinct) == ["github.com#Team"]
+
+
+def test_default_only_budget_observations_reach_equal_mapped_peer(monkeypatch):
+    class SharedEnv(_SuggestionEnv):
+        def env_var(self, key):
+            return "mapped-fixture" if key == "GH_TOKEN" else None
+
+    accounts = (("acme", "Team"),)
+    monkeypatch.setattr(refresh, "_backoff", type(refresh._backoff)(refresh._backoff.default_factory))
+    default = suggestions.Route(None, accounts)
+    with GitHubClient("mapped-fixture") as live, contextlib.ExitStack() as stack:
+        peers = suggestions.budget_clients({"github.com": live}, SharedEnv(), stack, accounts=accounts)
+        assert set(suggestions.budget_peers(default, peers)) == {"github.com", "github.com#Team"}
+        with refresh.suggestion_budget(None, suggestions.budget_peers(default, peers)):
+            refresh.arm_backoff("graphql")
+        assert refresh._backoff["github.com#Team"]["graphql"]["until"] > 0
+    monkeypatch.setattr(refresh, "_backoff", type(refresh._backoff)(refresh._backoff.default_factory))
+    with GitHubClient("public-fixture") as live, contextlib.ExitStack() as stack:
+        peers = suggestions.budget_clients({"github.com": live}, _SuggestionEnv(), stack, accounts=accounts)
+        assert suggestions.budget_peers(default, peers) == ["github.com"]
+        with refresh.suggestion_budget(None, suggestions.budget_peers(default, peers)):
+            refresh.arm_backoff("graphql")
+        assert refresh._backoff["github.com#Team"]["graphql"]["until"] == 0
+    env = _SuggestionEnv()
+    env.available = False
+    with GitHubClient("public-fixture") as live, contextlib.ExitStack() as stack:
+        peers = suggestions.budget_clients({"github.com": live}, env, stack, accounts=accounts)
+        assert peers == {"github.com": live}
+
+
+def test_broad_default_uses_owner_type_from_authorized_mapped_client(monkeypatch):
+    class OwnerAware(_RoutedClient):
+        def __init__(self, *args, can_classify=False, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.can_classify = can_classify
+            self.owner_calls = []
+
+        def post_graphql(self, query, variables):
+            if "repositoryOwner(login: $owner)" in query:
+                self.owner_calls.append(variables["owner"])
+                return {"data": {"repositoryOwner": {"__typename": "User"} if self.can_classify else None}}
+            return super().post_graphql(query, variables)
+
+    own = _issue()
+    other = _issue(url="https://github.com/other/demo/issues/7", repository={"nameWithOwner": "other/demo"})
+    team = OwnerAware({"user:acme": [own]}, can_classify=True)
+    public = OwnerAware({"-user:acme": [other]})
+    monkeypatch.setattr(suggestions, "GitHubClient", {"mapped-fixture": team, "public-fixture": public}.__getitem__)
+    cards = suggestions.fetch_suggestions(
+        enabled={"assigned_issues"},
+        accounts=(("ACME", "Team"),),
+        repos_raw="",
+        orgs_raw="",
+        env=_SuggestionEnv(),
+    )
+    assert {card["source_url"] for card in cards} == {own["url"], other["url"]}
+    assert team.owner_calls == ["acme"]
+    assert public.owner_calls == []
+    assert "is:open is:issue assignee:@me -user:acme" in public.queries
+    assert "is:open is:issue assignee:@me user:acme" in team.queries

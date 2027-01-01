@@ -41,6 +41,7 @@ import tempfile
 import threading
 import contextlib
 import subprocess
+import contextvars
 from typing import Any
 from typing import TypeVar
 from pathlib import Path
@@ -51,6 +52,7 @@ from dataclasses import field
 from dataclasses import dataclass
 from collections.abc import Callable
 from collections.abc import Iterable
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
@@ -836,22 +838,39 @@ def _set_backoff(api: str, reset_at: Any = None, *, host: str) -> None:
             gate["reset_known"] = gate["reset_known"] or new_known
 
 
+_suggestion_scope = contextvars.ContextVar("suggestion_scope", default="github.com")
+
+
+@contextlib.contextmanager
+def suggestion_budget(login: str | None, peers: list[str]) -> Iterator[None]:
+    """Route nested checks and discovery through this account's live gates."""
+    scope = GitHubHost.dotcom().for_login(login).name
+    before = _budget_observation(scope)
+    handle = _suggestion_scope.set(scope)
+    try:
+        yield
+    finally:
+        _suggestion_scope.reset(handle)
+        if peers:
+            _sync_new_budget_observations([peers], scope, before)
+
+
 def backoff_until(api: str) -> float:
     """Monotonic deadline of one budget's backoff gate on github.com (0 when idle). Shared
     with the suggestions provider so one rate-limit hit pauses every GitHub caller."""
     with _cache_lock:
-        return float(_backoff["github.com"][api]["until"])
+        return float(_backoff[_suggestion_scope.get()][api]["until"])
 
 
 def arm_backoff(api: str, reset_at: Any = None) -> None:
     """Public face of ``_set_backoff`` for callers outside this module (github.com only)."""
-    _set_backoff(api, reset_at, host="github.com")
+    _set_backoff(api, reset_at, host=_suggestion_scope.get())
 
 
 def note_graphql_rate_limit(rate_info: dict[str, Any]) -> None:
     """Record a ``rateLimit`` payload from a query that is not per-repo (the
     suggestions searches), so budget-pressure pacing sees that spend too."""
-    _observe_rate_limit(rate_info, host="github.com", kind="suggestions", repo="-", aliases=1)
+    _observe_rate_limit(rate_info, host=_suggestion_scope.get(), kind="suggestions", repo="-", aliases=1)
 
 
 def arm_if_graphql_rate_limited(envelope: dict[str, Any]) -> bool:
@@ -859,7 +878,9 @@ def arm_if_graphql_rate_limited(envelope: dict[str, Any]) -> bool:
     using its ``resetAt``; ``True`` when it was rate limited."""
     if not _graphql_rate_limited(envelope):
         return False
-    _set_backoff("graphql", ((envelope.get("data") or {}).get("rateLimit") or {}).get("resetAt"), host="github.com")
+    _set_backoff(
+        "graphql", ((envelope.get("data") or {}).get("rateLimit") or {}).get("resetAt"), host=_suggestion_scope.get()
+    )
     return True
 
 
