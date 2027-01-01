@@ -4878,7 +4878,8 @@ def test_ignored_broad_mapped_owner_does_not_require_credentials_or_setup(monkey
     assert all(item["status"] == "ok" for item in report)
     assert opened == ["public-fixture", "public-fixture"]
     assert probes == ([[("repo", "other/demo")]] if include_new else [[]])
-    assert all("acme" not in query for query in default.queries)
+    assert "is:open is:issue assignee:@me -org:acme" in default.queries
+    assert all("acme" not in query for query in default.queries if "assignee:@me" not in query)
     assert all(path == "/notifications" for path, _, _ in default.rest)
 
 
@@ -4914,9 +4915,9 @@ def test_broad_shared_account_does_not_classify_or_read_ignored_owner(monkeypatc
     assert {card["source_url"] for card in cards} == {own["url"], other["url"]}
     assert team.owner_calls == ["beta"]
     assert public.owner_calls == []
-    assert f"is:open is:issue assignee:@me -{qualifier}:beta" in public.queries
+    assert f"is:open is:issue assignee:@me -{qualifier}:beta -org:acme" in public.queries
     assert f"is:open is:issue assignee:@me {qualifier}:beta" in team.queries
-    assert all("acme" not in query for query in team.queries + public.queries)
+    assert all("acme" not in query for query in team.queries)
     assert all(path == "/notifications" for path, _, _ in team.rest)
 
     probes = []
@@ -4938,6 +4939,38 @@ def test_broad_shared_account_does_not_classify_or_read_ignored_owner(monkeypatc
     )
     assert probes == [(public, []), (team, [("owner", "beta")])]
     assert all(item["status"] == "ok" for item in report)
+
+
+def test_broad_ignored_mapping_excludes_before_pagination_with_account_signed_out(monkeypatch):
+    env = _SuggestionEnv()
+    env.available = False
+    allowed = _issue(url="https://github.com/other/demo/issues/7", repository={"nameWithOwner": "other/demo"})
+    cursors = []
+
+    def pages(variables):
+        cursors.append(variables["after"])
+        if "-org:acme" in variables["query"].split():
+            return {"data": {"search": {"nodes": [allowed], "pageInfo": PAGE_DONE}}}
+        more = {"hasNextPage": True, "endCursor": str(len(cursors))}
+        return {"data": {"search": {"nodes": [_issue()] * 100, "pageInfo": more}}}
+
+    class NoOwnerLookup(_RoutedClient):
+        def post_graphql(self, query, variables):
+            assert "repositoryOwner(login: $owner)" not in query
+            return super().post_graphql(query, variables)
+
+    public = NoOwnerLookup({"assignee:@me": pages})
+    monkeypatch.setattr(suggestions, "GitHubClient", {"public-fixture": public}.__getitem__)
+    cards = suggestions.fetch_suggestions(
+        enabled={"assigned_issues"},
+        accounts=(("acme", "Team"),),
+        repos_raw="",
+        orgs_raw="",
+        ignore_raw="AcMe",
+        env=env,
+    )
+    assert [card["source_url"] for card in cards] == [allowed["url"]]
+    assert cursors == [None]
 
 
 def test_broad_repository_ignore_does_not_drop_the_whole_owner_route():

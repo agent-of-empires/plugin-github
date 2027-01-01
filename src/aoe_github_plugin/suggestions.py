@@ -628,7 +628,11 @@ def routes(  # noqa: PLR0913, C901 - keep the two independent allowlists togethe
             route(org).issue_orgs.add(org)
             route(org).enabled.add("new_issues")
     for part in grouped.values():
-        part.ignored = {entry for entry in ignored if part.owns(entry)}
+        # A broad default search can see ignored organizations even when their mapped
+        # account is unavailable. Keep their optional search terms, not their routes.
+        part.ignored = {
+            entry for entry in ignored if part.owns(entry) or (part.broad and part.login is None and "/" not in entry)
+        }
     return sorted(grouped.values(), key=lambda part: part.login or "")
 
 
@@ -1567,7 +1571,9 @@ def _discover(  # noqa: PLR0913 - keyword-only scope plumbing
             terms = [route.owner_terms[owner] for owner in sorted(route.orgs)]
         else:
             mandatory = tuple(f"-{term}" for term in route.owner_terms.values())
-            excludes = mandatory + excludes
+            # Apply the configured organization ignores after mandatory routing exclusions.
+            # Scoped new-issue searches keep their own query budget.
+            excludes = mandatory + _exclusion_terms(ignored or set())
     items = _authored(client, enabled, terms, excludes)
     items += _review_side(
         client, enabled, terms, excludes, suppress_decided_reviews=suppress_decided_reviews, viewer=viewer
