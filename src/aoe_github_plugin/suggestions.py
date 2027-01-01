@@ -1161,7 +1161,7 @@ def _review_side(  # noqa: PLR0913 - keyword-only viewer plumbing
     viewer = viewer or _ViewerLogin(client)
     if "review_requested" in enabled:
         for pr in _non_draft(
-            _search_scoped(client, _REVIEW_PR_QUERY, "is:open is:pr review-requested:@me", terms, excludes)
+            _search_scoped(client, _REVIEW_PR_QUERY, "is:open is:pr draft:false review-requested:@me", terms, excludes)
         ):
             identity = _identity(pr)
             if identity is None:
@@ -1186,7 +1186,7 @@ def _review_side(  # noqa: PLR0913 - keyword-only viewer plumbing
             )
     if "re_review" in enabled:
         login = viewer()
-        query = "is:open is:pr reviewed-by:@me -author:@me -review-requested:@me"
+        query = "is:open is:pr draft:false reviewed-by:@me -author:@me -review-requested:@me"
         for pr in _non_draft(_search_scoped(client, _REVIEW_PR_QUERY, query, terms, excludes)):
             identity = _identity(pr)
             if identity is None or pr["url"] in items:
@@ -1276,7 +1276,9 @@ def _authored(
     if not wanted:
         return []
     items: list[dict[str, Any]] = []
-    for pr in _non_draft(_search_scoped(client, _AUTHORED_PR_QUERY, "is:open is:pr author:@me", terms, excludes)):
+    for pr in _non_draft(
+        _search_scoped(client, _AUTHORED_PR_QUERY, "is:open is:pr draft:false author:@me", terms, excludes)
+    ):
         identity = _identity(pr)
         if identity is None:
             continue

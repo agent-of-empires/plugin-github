@@ -225,7 +225,7 @@ def _reset_caches(monkeypatch):
 def test_review_requested_builds_item_with_variables_and_untrusted_prompt():
     client = FakeClient({" review-requested:@me": [_pr()]})
     items = _discover(client, {"review_requested"})
-    assert client.queries == ["is:open is:pr review-requested:@me"]
+    assert client.queries == ["is:open is:pr draft:false review-requested:@me"]
     assert len(items) == 1
     item = items[0]
     assert item["criterion"] == "review_requested"
@@ -523,7 +523,7 @@ def test_disabled_criterion_never_queries_github(off, needle):
 def test_authored_search_runs_once_for_its_four_criteria_and_not_at_all_when_all_off():
     client = FakeClient({" author:@me": [_authored_pr(mergeable="CONFLICTING")]})
     _discover(client, set(suggestions.AUTHORED_CRITERIA))
-    assert client.queries == ["is:open is:pr author:@me"]
+    assert client.queries == ["is:open is:pr draft:false author:@me"]
     off = FakeClient({" author:@me": [_authored_pr(mergeable="CONFLICTING")]})
     _discover(off, ALL - set(suggestions.AUTHORED_CRITERIA) - {"new_issues"})
     assert not any(" author:@me" in query for query in off.queries)
@@ -646,7 +646,7 @@ def test_re_review_needs_new_commits_since_my_last_review(reviews, head, expecte
     client = FakeClient({"reviewed-by:@me": [pr]})
     items = _discover(client, {"re_review"})
     assert client.queries[0] == "viewer"
-    assert client.queries[1] == "is:open is:pr reviewed-by:@me -author:@me -review-requested:@me"
+    assert client.queries[1] == "is:open is:pr draft:false reviewed-by:@me -author:@me -review-requested:@me"
     assert [item["criterion"] for item in items] == expected
     if expected:
         assert items[0]["variables"]["reviewed_commit_sha"] == "old"
@@ -1065,7 +1065,7 @@ def test_new_issue_scope_leaves_the_personal_searches_unscoped():
     )
     review = next(query for query in client.queries if "review-requested:@me" in query)
     new = next(query for query in client.queries if "created:>=" in query)
-    assert review == "is:open is:pr review-requested:@me"
+    assert review == "is:open is:pr draft:false review-requested:@me"
     assert new.endswith(" repo:acme/widgets")
     assert {item["criterion"] for item in items} == {"review_requested", "new_issues"}
 
@@ -3587,7 +3587,7 @@ def test_each_authored_criterion_alone_runs_only_its_own_requests(criterion):
     items = _discover(client, {criterion})
     assert [item["criterion"] for item in items] == [criterion]
     searches = [query for query in client.queries if query.startswith("is:")]
-    assert searches == ["is:open is:pr author:@me"]
+    assert searches == ["is:open is:pr draft:false author:@me"]
     extra = [query for query in client.queries if not query.startswith("is:")]
     # Only changes_requested reads review verdicts, so only it may page the review history.
     assert extra == (["reviews"] if criterion == "changes_requested" else [])
@@ -3953,7 +3953,14 @@ def test_fetch_drops_ignored_orgs_and_repos(monkeypatch, ignore, repos, orgs, ke
 
 
 @pytest.mark.parametrize(
-    "base", ["is:pr author:@me", "is:pr reviewed-by:@me", "is:pr review-requested:@me", "assignee:@me", "created:>="]
+    "base",
+    [
+        "draft:false author:@me",
+        "draft:false reviewed-by:@me",
+        "draft:false review-requested:@me",
+        "assignee:@me",
+        "created:>=",
+    ],
 )
 def test_search_queries_carry_ignore_qualifiers(base):
     client = FakeClient()
