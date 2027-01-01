@@ -608,9 +608,9 @@ def routes(  # noqa: PLR0913, C901 - keep the two independent allowlists togethe
                 route(owner).orgs.add(owner.lower())
                 route(owner).broad = True
             route("").broad = True
-        for repo in repos:
+        for repo in eligible_project_repos(repos, ignored):
             route(repo).repos.add(repo)
-        for org in orgs:
+        for org in orgs - ignored:
             route(org).orgs.add(org)
         for part in grouped.values():
             part.enabled = enabled - {"new_issues"}

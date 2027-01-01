@@ -4491,6 +4491,62 @@ def test_project_fallback_keeps_invalid_scope_warning_without_a_probe(monkeypatc
     assert opened == []
 
 
+@pytest.mark.parametrize(
+    "enabled",
+    [{"assigned_issues"}, {"mentioned"}, {"assigned_issues", "new_issues"}],
+    ids=["assigned", "mentioned", "mixed"],
+)
+@pytest.mark.parametrize("keep_default", [True, False])
+@pytest.mark.parametrize("scope_key", ["suggestion_repositories", "suggestion_organizations"])
+def test_explicit_personal_scope_skips_ignored_routes(monkeypatch, enabled, keep_default, scope_key):
+    env = _SuggestionEnv()
+    env.available = False
+    issue = _issue(url="https://github.com/other/demo/issues/7", repository={"nameWithOwner": "other/demo"})
+    default = _RoutedClient({"assignee:@me": [issue]})
+    opened, probes, sent, calls = [], [], [], []
+
+    def client(token):
+        opened.append(token)
+        return default
+
+    def lookup(_client, entries):
+        probes.append(entries)
+        return "viewer", []
+
+    monkeypatch.setattr(suggestions, "GitHubClient", client)
+    monkeypatch.setattr(main.checks, "GitHubClient", client)
+    monkeypatch.setattr(main.checks, "_lookup", lookup)
+    entries = ["acme/widgets"] if scope_key == "suggestion_repositories" else ["acme"]
+    if keep_default:
+        entries.append("other/demo" if scope_key == "suggestion_repositories" else "other")
+    runtime = main.Runtime(send=sent.append, env=env)
+    runtime.call_host = _host(
+        sources={"sources": [{"criterion": criterion, "enabled": True} for criterion in enabled]},
+        settings={
+            "owner_accounts": [{"owner": "acme", "gh_account": "Team"}],
+            "suggestion_ignore": "acme",
+            scope_key: ",".join(entries),
+        },
+        calls=calls,
+    )
+    runtime._suggestions_refresh_due = True
+    runtime._service_ticks()
+    assert sent == []
+    cards = next(params["items"] for method, params in calls if method == main.SUGGESTIONS_SET)
+    expected = [issue["url"]] if keep_default and "assigned_issues" in enabled else []
+    assert [card["source_url"] for card in cards] == expected
+    report = next(params["checks"] for method, params in calls if method == main.SUGGESTIONS_CHECKS_SET)
+    assert all(item["status"] == "ok" for item in report)
+    assert all("acme" not in query for query in default.queries)
+    if keep_default:
+        assert opened == ["public-fixture", "public-fixture"]
+        assert probes == (
+            [[("repo", "other/demo")]] if scope_key == "suggestion_repositories" else [[("owner", "other")]]
+        )
+    else:
+        assert opened == probes == default.queries == default.rest == []
+
+
 def test_owner_failure_preserves_snapshot_and_reports_target(monkeypatch):
     seen, sent, calls = [], [], []
     env = _SuggestionEnv()

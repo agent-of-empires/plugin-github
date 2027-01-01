@@ -211,9 +211,9 @@ def _combine(rows: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
     return check(worst["id"], worst["label"], worst["status"], detail, worst.get("fix", ""))
 
 
-def _no_project_checks(ignored: int) -> list[dict[str, Any]]:
+def _no_project_checks(ignored: int, *, mentioned_enabled: bool = False) -> list[dict[str, Any]]:
     """No login or GitHub request is needed, but invalid allowlist entries still matter."""
-    detail = "Not needed: no eligible repositories for new issues."
+    detail = "Not needed: no eligible repositories."
     readable = check("read_repositories", "Can read repositories", "ok", detail)
     if ignored:
         readable = check(
@@ -227,7 +227,12 @@ def _no_project_checks(ignored: int) -> list[dict[str, Any]]:
         check("gh_installed", "GitHub CLI installed", "ok", detail),
         check("logged_in", "Signed in to GitHub", "ok", detail),
         readable,
-        check("notifications_scope", "Notifications scope", "ok", "Not needed: mentions are off."),
+        check(
+            "notifications_scope",
+            "Notifications scope",
+            "ok",
+            detail if mentioned_enabled else "Not needed: mentions are off.",
+        ),
     ]
 
 
@@ -269,8 +274,8 @@ def run_checks(  # noqa: PLR0913
         issue_orgs=issue_orgs,
         ignored=suggestions.parse_csv(ignore_raw, suggestions.IGNORE_RE),
     )
-    if accounts and enabled == {"new_issues"} and not parts:
-        return _no_project_checks(ignored)
+    if accounts and enabled and not parts:
+        return _no_project_checks(ignored, mentioned_enabled="mentioned" in enabled)
     if not parts or not accounts:
         parts = [suggestions.Route(None, (), repos, orgs, enabled={"mentioned"})]
     clients: dict[str, GitHubClient] = {}

@@ -1134,6 +1134,8 @@ class Runtime:
             routing: dict[str, Any] = {}
             if accounts:
                 routing.update(accounts=accounts, enabled=enabled)
+                if enabled:
+                    routing["ignore_raw"] = self._suggestion_settings(("suggestion_ignore",))["suggestion_ignore"]
                 if enabled and "new_issues" in enabled:
                     extra = self._suggestion_settings(
                         ("suggestion_new_issue_repositories", "suggestion_new_issue_organizations")
@@ -1142,7 +1144,6 @@ class Runtime:
                         new_repos_raw=extra["suggestion_new_issue_repositories"],
                         new_orgs_raw=extra["suggestion_new_issue_organizations"],
                         project_repos=self._new_issue_projects(enabled, {**settings, **extra}),
-                        ignore_raw=self._suggestion_settings(("suggestion_ignore",))["suggestion_ignore"],
                     )
             report = checks.run_checks(
                 **routing,
