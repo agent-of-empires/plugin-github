@@ -1130,6 +1130,16 @@ class Runtime:
                         new_orgs_raw=extra["suggestion_new_issue_organizations"],
                         project_repos=self._project_repos(),
                     )
+                    if not any(
+                        suggestions.parse_csv(value, grammar)
+                        for value, grammar in (
+                            (settings["suggestion_repositories"], suggestions.REPO_RE),
+                            (settings["suggestion_organizations"], suggestions.ORG_RE),
+                            (extra["suggestion_new_issue_repositories"], suggestions.REPO_RE),
+                            (extra["suggestion_new_issue_organizations"], suggestions.ORG_RE),
+                        )
+                    ):
+                        routing["ignore_raw"] = self._suggestion_settings(("suggestion_ignore",))["suggestion_ignore"]
             report = checks.run_checks(
                 **routing,
                 mentioned_enabled=None if enabled is None else "mentioned" in enabled,

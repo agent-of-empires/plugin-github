@@ -4412,6 +4412,77 @@ def test_owner_new_issues_do_not_widen_personal_search(monkeypatch):
     assert team.queries[0].endswith(" repo:acme/widgets")
 
 
+@pytest.mark.parametrize("mapped_ignore", ["acme", "acme/widgets"])
+@pytest.mark.parametrize("keep_default", [True, False])
+def test_new_issue_project_fallback_skips_ignored_routes(monkeypatch, mapped_ignore, keep_default):
+    env = _SuggestionEnv()
+    env.available = False
+    issue = _issue(
+        url="https://github.com/other/demo/issues/7",
+        repository={"nameWithOwner": "other/demo", "viewerPermission": "ADMIN"},
+    )
+    default = _RoutedClient({"created:>=": [issue]})
+    opened, probes, sent, calls = [], [], [], []
+
+    def client(token):
+        opened.append(token)
+        return default
+
+    def lookup(_client, entries):
+        probes.append(entries)
+        return "viewer", []
+
+    monkeypatch.setattr(suggestions, "GitHubClient", client)
+    monkeypatch.setattr(main.checks, "GitHubClient", client)
+    monkeypatch.setattr(main.checks, "_lookup", lookup)
+    runtime = main.Runtime(send=sent.append, env=env)
+    runtime.call_host = _host(
+        sources={"sources": [{"criterion": "new_issues", "enabled": True}]},
+        settings={
+            "owner_accounts": [{"owner": "acme", "gh_account": "Team"}],
+            "suggestion_ignore": f"{mapped_ignore},other/ignored",
+        },
+        calls=calls,
+    )
+    projects = {"acme/widgets", "other/ignored"}
+    if keep_default:
+        projects.add("other/demo")
+    monkeypatch.setattr(runtime, "_project_repos", lambda: projects)
+    runtime._refresh_suggestions()
+    runtime._publish_checks()
+    assert sent == []
+    cards = next(params["items"] for method, params in calls if method == main.SUGGESTIONS_SET)
+    assert [card["source_url"] for card in cards] == ([issue["url"]] if keep_default else [])
+    checks = next(params["checks"] for method, params in calls if method == main.SUGGESTIONS_CHECKS_SET)
+    assert all(item["status"] == "ok" for item in checks)
+    assert probes == ([[("repo", "other/demo")]] if keep_default else [])
+    if keep_default:
+        assert opened == ["public-fixture", "public-fixture"]
+        assert all("repo:acme/widgets" not in query.split() for query in default.queries)
+        assert all("repo:other/ignored" not in query.split() for query in default.queries)
+    else:
+        assert opened == default.queries == []
+
+
+def test_project_fallback_keeps_invalid_scope_warning_without_a_probe(monkeypatch):
+    opened = []
+    monkeypatch.setattr(main.checks, "GitHubClient", opened.append)
+    report = main.checks.run_checks(
+        mentioned_enabled=False,
+        enabled={"new_issues"},
+        accounts=(("acme", "Team"),),
+        repos_raw="bad repository",
+        orgs_raw="",
+        ignore_raw="acme",
+        project_repos={"acme/widgets"},
+        env=_SuggestionEnv(),
+    )
+    readable = next(item for item in report if item["id"] == "read_repositories")
+    assert readable["status"] == "warn"
+    assert "1 entries ignored (invalid owner/repo)." in readable["detail"]
+    assert opened == []
+
+
 def test_owner_failure_preserves_snapshot_and_reports_target(monkeypatch):
     seen, sent, calls = [], [], []
     env = _SuggestionEnv()

@@ -460,6 +460,11 @@ def _in_scope(repo: str, repos: set[str], orgs: set[str], ignored: set[str] | No
     return repo in repos or owner in orgs
 
 
+def eligible_project_repos(project_repos: set[str], ignored: set[str]) -> set[str]:
+    """Only registered projects eligible for the new-issue fallback."""
+    return {repo for repo in project_repos if REPO_RE.fullmatch(repo) and _in_scope(repo, set(), set(), ignored)}
+
+
 def _login(actor: Any) -> str:
     return str((actor or {}).get("login") or "") if isinstance(actor, dict) else ""
 
@@ -2901,7 +2906,7 @@ def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings p
         parts = [Route(None, (), repos, orgs, new_repos, new_orgs, enabled, ignored)]
     else:
         if not (issue_repos or issue_orgs):
-            issue_repos = {repo for repo in project_repos or set() if REPO_RE.fullmatch(repo)}
+            issue_repos = eligible_project_repos(project_repos or set(), ignored)
         parts = routes(accounts, repos, orgs, enabled, issue_repos=issue_repos, issue_orgs=issue_orgs, ignored=ignored)
     needs_viewer = any(0 < cap < DEFAULT_CATEGORY_LIMIT for cap in (mine_limit, others_limit, issue_limit))
     items: list[dict[str, Any]] = []

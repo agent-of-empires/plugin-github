@@ -211,6 +211,26 @@ def _combine(rows: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
     return check(worst["id"], worst["label"], worst["status"], detail, worst.get("fix", ""))
 
 
+def _no_project_checks(ignored: int) -> list[dict[str, Any]]:
+    """No login or GitHub request is needed, but invalid allowlist entries still matter."""
+    detail = "Not needed: no eligible projects for new issues."
+    readable = check("read_repositories", "Can read repositories", "ok", detail)
+    if ignored:
+        readable = check(
+            "read_repositories",
+            "Can read repositories",
+            "warn",
+            f"No valid scope. {ignored} entries ignored (invalid owner/repo).",
+            "Use `owner/repo` for repositories and a plain name for organizations, separated by commas.",
+        )
+    return [
+        check("gh_installed", "GitHub CLI installed", "ok", detail),
+        check("logged_in", "Signed in to GitHub", "ok", detail),
+        readable,
+        check("notifications_scope", "Notifications scope", "ok", "Not needed: mentions are off."),
+    ]
+
+
 def run_checks(  # noqa: PLR0913
     *,
     mentioned_enabled: bool | None,
@@ -220,6 +240,7 @@ def run_checks(  # noqa: PLR0913
     enabled: set[str] | None = None,
     new_repos_raw: Any = None,
     new_orgs_raw: Any = None,
+    ignore_raw: Any = None,
     project_repos: set[str] | None = None,
     env: TokenEnvironment | None = None,
 ) -> list[dict[str, Any]]:
@@ -232,11 +253,18 @@ def run_checks(  # noqa: PLR0913
     ignored = _raw_count(repos_raw) - len(repos) + _raw_count(orgs_raw) - len(orgs)
     issue_repos = suggestions.parse_csv(new_repos_raw, suggestions.REPO_RE)
     issue_orgs = suggestions.parse_csv(new_orgs_raw, suggestions.ORG_RE)
-    if not (issue_repos or issue_orgs):
-        issue_repos, issue_orgs = repos or (set() if orgs else project_repos or set()), orgs
+    project_fallback = not (issue_repos or issue_orgs or repos or orgs)
+    if project_fallback:
+        issue_repos = suggestions.eligible_project_repos(
+            project_repos or set(), suggestions.parse_csv(ignore_raw, suggestions.IGNORE_RE)
+        )
+    elif not (issue_repos or issue_orgs):
+        issue_repos, issue_orgs = repos, orgs
     parts = suggestions.routes(
         accounts, repos, orgs, enabled or {"mentioned"}, issue_repos=issue_repos, issue_orgs=issue_orgs, ignored=set()
     )
+    if accounts and enabled == {"new_issues"} and project_fallback and not parts:
+        return _no_project_checks(ignored)
     if not parts or not accounts:
         parts = [suggestions.Route(None, (), repos, orgs, enabled={"mentioned"})]
     clients: dict[str, GitHubClient] = {}
