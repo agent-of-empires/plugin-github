@@ -13,7 +13,9 @@ import tomlkit
 
 from aoe_github_plugin import main
 from aoe_github_plugin import refresh
+from aoe_github_plugin import grouping
 from aoe_github_plugin import suggestions
+from aoe_github_plugin import suggestion_common
 from aoe_github_plugin.auth import TokenEnvironment
 from aoe_github_plugin.client import GitHubClient
 from aoe_github_plugin.errors import RateLimitedError
@@ -1305,7 +1307,7 @@ def test_stacked_review_requests_publish_one_item_covering_the_whole_stack(monke
     assert item["reason"] == "Stack of 2 PRs: #42 -> #43; Review requested"
     prompt = item["draft"]["prompt"]
     assert "Review the stack of 2 PRs" in prompt
-    assert suggestions.REVIEW_BOUNDARY in prompt
+    assert suggestion_common.REVIEW_BOUNDARY in prompt
 
 
 def test_a_stack_split_across_sides_keeps_one_card(monkeypatch):
@@ -1332,7 +1334,7 @@ def test_a_stack_split_across_sides_keeps_one_card(monkeypatch):
     prompt = item["draft"]["prompt"]
     assert prompt.index("pull/42") < prompt.index("pull/43")
     assert suggestions.OWN_PR_BOUNDARY in prompt
-    assert suggestions.REVIEW_BOUNDARY in prompt
+    assert suggestion_common.REVIEW_BOUNDARY in prompt
 
 
 def test_branch_names_that_match_across_repositories_do_not_form_a_stack(monkeypatch):
@@ -1526,7 +1528,7 @@ def test_a_linked_issue_and_pr_publish_one_card(monkeypatch):
     assert "the issue, the code it points at" in prompt
     assert "write your findings as" in prompt
     assert "draft review" in prompt
-    assert suggestions.REVIEW_BOUNDARY in prompt
+    assert suggestion_common.REVIEW_BOUNDARY in prompt
     assert suggestions._PROMPTS["assigned_issues"][3] in prompt
 
 
@@ -1614,19 +1616,19 @@ def _prs_citing_the_first(count):
 
 
 def test_a_group_at_the_size_cap_still_merges(monkeypatch):
-    client = FakeClient({" review-requested:@me": _prs_citing_the_first(suggestions.MAX_GROUP_SIZE)})
+    client = FakeClient({" review-requested:@me": _prs_citing_the_first(grouping.MAX_GROUP_SIZE)})
     items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
     assert len(items) == 1
 
 
 def test_a_group_above_the_size_cap_stays_separate_cards(monkeypatch):
-    client = FakeClient({" review-requested:@me": _prs_citing_the_first(suggestions.MAX_GROUP_SIZE + 1)})
+    client = FakeClient({" review-requested:@me": _prs_citing_the_first(grouping.MAX_GROUP_SIZE + 1)})
     items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
-    assert len(items) == suggestions.MAX_GROUP_SIZE + 1
+    assert len(items) == grouping.MAX_GROUP_SIZE + 1
 
 
 def test_a_long_stack_stays_one_card_above_the_size_cap(monkeypatch):
-    count = suggestions.MAX_GROUP_SIZE + 2
+    count = grouping.MAX_GROUP_SIZE + 2
     prs = [
         _pr(
             number=42 + index,
@@ -1648,11 +1650,11 @@ def test_a_stack_inside_an_over_cap_reference_group_stays_one_card(monkeypatch):
     )
     citing = [
         _pr(number=50 + index, url=f"https://github.com/acme/widgets/pull/{50 + index}", body="Part of #42")
-        for index in range(suggestions.MAX_GROUP_SIZE)
+        for index in range(grouping.MAX_GROUP_SIZE)
     ]
     client = FakeClient({" review-requested:@me": [bottom, top, *citing]})
     items = _fetch_items(monkeypatch, client, enabled={"review_requested"}, repos_raw="", orgs_raw="")
-    assert len(items) == 1 + suggestions.MAX_GROUP_SIZE
+    assert len(items) == 1 + grouping.MAX_GROUP_SIZE
 
 
 def test_two_prs_in_different_repositories_closing_one_issue_stay_separate(monkeypatch):
@@ -1667,7 +1669,7 @@ def test_two_prs_in_different_repositories_closing_one_issue_stay_separate(monke
 
 
 def test_a_long_stack_and_its_issue_still_merge_above_the_size_cap(monkeypatch):
-    count = suggestions.MAX_GROUP_SIZE + 2
+    count = grouping.MAX_GROUP_SIZE + 2
     prs = [
         _pr(
             number=42 + index,
@@ -1763,7 +1765,7 @@ def test_an_over_cap_group_drops_only_the_hubs_edges(monkeypatch):
     other_issue = _issue(number=8, url="https://github.com/acme/widgets/issues/8", body="")
     prs = [
         _pr(number=42 + index, url=f"https://github.com/acme/widgets/pull/{42 + index}", body="Part of #7")
-        for index in range(suggestions.MAX_GROUP_SIZE + 1)
+        for index in range(grouping.MAX_GROUP_SIZE + 1)
     ]
     prs[0]["closingIssuesReferences"] = closing
     client = FakeClient({" review-requested:@me": prs, "assignee:@me": [hub, other_issue]})
@@ -1774,7 +1776,7 @@ def test_an_over_cap_group_drops_only_the_hubs_edges(monkeypatch):
     # #7 cites nobody but is cited by seven PRs: it is the hub, so those seven stay separate cards,
     # while the direct pair PR #42 and issue #8 (Fixes #8) still shares one card.
     assert "acme/widgets#7" in refs
-    assert len(items) == 1 + suggestions.MAX_GROUP_SIZE + 1
+    assert len(items) == 1 + grouping.MAX_GROUP_SIZE + 1
     merged = [item for item in items if item["reason"].startswith("Linked 2 items")]
     assert len(merged) == 1
 
@@ -1811,7 +1813,7 @@ def test_references_inside_a_stack_do_not_make_it_the_hub(monkeypatch):
     stack[0]["closingIssuesReferences"] = {"nodes": [{"number": 8, "url": "https://github.com/acme/widgets/issues/8"}]}
     cited = [
         _pr(number=60 + index, url=f"https://github.com/acme/widgets/pull/{60 + index}", body="")
-        for index in range(suggestions.MAX_GROUP_SIZE + 1)
+        for index in range(grouping.MAX_GROUP_SIZE + 1)
     ]
     cites = [*(60 + index for index in range(len(cited))), 42]
     epic = _issue(number=9, url="https://github.com/acme/widgets/issues/9", body=" ".join(f"#{n}" for n in cites))
@@ -1922,7 +1924,7 @@ def test_a_cited_issue_keeps_the_pr_that_closes_it_when_it_is_the_hub(monkeypatc
     own["closingIssuesReferences"] = closing
     citing = [
         _pr(number=50 + index, url=f"https://github.com/acme/widgets/pull/{50 + index}", body="see #7")
-        for index in range(suggestions.MAX_GROUP_SIZE)
+        for index in range(grouping.MAX_GROUP_SIZE)
     ]
     client = FakeClient(
         {" author:@me": [own], " review-requested:@me": citing, "assignee:@me": [_issue(number=7, body="")]}
@@ -1935,7 +1937,7 @@ def test_a_cited_issue_keeps_the_pr_that_closes_it_when_it_is_the_hub(monkeypatc
         orgs_raw="",
     )
     # The six citing PRs stay separate; the issue and the PR that closes it stay one card.
-    assert len(items) == 1 + suggestions.MAX_GROUP_SIZE
+    assert len(items) == 1 + grouping.MAX_GROUP_SIZE
     assert any(item["reason"].startswith("Linked 2 items") for item in items)
 
 
@@ -2591,18 +2593,18 @@ def test_oversized_reference_numbers_are_ignored():
     digits = "9" * 4301
     assert suggestions._body_links(f"See #{digits}", "acme/widgets") == set()
     assert suggestions._body_links(f"https://github.com/acme/widgets/pull/{digits}", "acme/widgets") == set()
-    assert suggestions._github_identity(f"https://github.com/acme/widgets/pull/{digits}") is None
+    assert grouping._github_identity(f"https://github.com/acme/widgets/pull/{digits}") is None
     assert suggestions._body_links("See #7", "acme/widgets") == {("acme/widgets", 7)}
 
 
 def test_a_stack_too_large_to_name_in_full_keeps_its_boundary():
     urls = [f"https://github.com/acme/widgets/pull/{number}" for number in range(1, 501)]
-    subject = "Review the stack of 500 PRs, from the base upward: " + suggestions._stack_urls(urls, 2000) + "."
-    prompt = suggestions._fitted(
-        subject, "the diff", "write your findings as a draft review", suggestions.REVIEW_BOUNDARY
+    subject = "Review the stack of 500 PRs, from the base upward: " + grouping._stack_urls(urls, 2000) + "."
+    prompt = grouping._fitted(
+        subject, "the diff", "write your findings as a draft review", suggestion_common.REVIEW_BOUNDARY
     )
     assert len(prompt.encode()) <= suggestions.PROMPT_BYTES
-    assert suggestions.REVIEW_BOUNDARY in prompt
+    assert suggestion_common.REVIEW_BOUNDARY in prompt
     assert "(and " in prompt
     assert "more)" in prompt
 
@@ -2632,10 +2634,10 @@ def test_a_group_prompt_budgets_both_url_association_lists_within_the_limit():
         }
         for number in range(251, 501)
     ]
-    prompt = suggestions._stack_prompt(items, list(range(len(items))), 0, is_stack=False)
+    prompt = grouping._stack_prompt(items, list(range(len(items))), 0, is_stack=False)
     full = f"{suggestions.UNTRUSTED} {prompt}"
     assert len(full.encode()) <= suggestions.PROMPT_BYTES
-    assert suggestions.CONVENTIONS in prompt
+    assert suggestion_common.CONVENTIONS in prompt
     for criterion in ("assigned_issues", "new_issues"):
         assert suggestions._PROMPTS[criterion][2] in prompt
         assert suggestions._PROMPTS[criterion][3] in prompt
@@ -3443,8 +3445,8 @@ def _item_per_criterion():
 
 
 PART_OF_THE_TEMPLATE = {  # criterion: (deliverable, boundary)
-    "review_requested": ("draft review", suggestions.REVIEW_BOUNDARY),
-    "re_review": ("draft review", suggestions.REVIEW_BOUNDARY),
+    "review_requested": ("draft review", suggestion_common.REVIEW_BOUNDARY),
+    "re_review": ("draft review", suggestion_common.REVIEW_BOUNDARY),
     "changes_requested": ("each point the reviewer raised", suggestions.OWN_PR_BOUNDARY),
     "review_thread_reply": ("the reply each unresolved thread needs", suggestions.OWN_PR_BOUNDARY),
     "merge_conflict": ("the conflict with the base branch", suggestions.OWN_PR_BOUNDARY),
@@ -3464,7 +3466,7 @@ def test_every_prompt_names_the_deliverable_the_conventions_and_the_boundary(cri
     assert item["source_url"] in prompt
     assert prompt.count("Read ") == 1, prompt
     assert deliverable in prompt
-    assert suggestions.CONVENTIONS in prompt
+    assert suggestion_common.CONVENTIONS in prompt
     assert boundary in prompt
 
 
@@ -4245,7 +4247,7 @@ def test_prs_closing_one_issue_stay_within_the_size_cap(monkeypatch, closers):
     items = _fetch_items(
         monkeypatch, client, enabled={"review_requested", "assigned_issues"}, repos_raw="", orgs_raw=""
     )
-    assert len(items) == 1 + max(0, closers + 1 - suggestions.MAX_GROUP_SIZE)
+    assert len(items) == 1 + max(0, closers + 1 - grouping.MAX_GROUP_SIZE)
 
 
 @pytest.mark.parametrize(
