@@ -1,4 +1,4 @@
-"""Merge related suggestion items into stack, linked-issue and shared-branch groups."""
+"""Merge related suggestion items (stacked PRs, linked issues and PRs) into one card per group."""
 
 from __future__ import annotations
 
