@@ -639,7 +639,8 @@ def _search_scoped(
         scopes = [[term] for term in terms] if terms else [[]]
         queries = [query for scope in scopes for query in _queries(base, scope, excludes)]
         if route.login is None:
-            mandatory = {item for item in excludes if item.startswith(("-user:", "-org:"))}
+            # Only routing exclusions are mandatory; suggestion_ignore can be truncated.
+            mandatory = {f"-{term}" for term in route.owner_terms.values()}
             if any(not mandatory <= set(query.split()) for query in queries):
                 raise RuntimeError("Mapped owner exclusions exceed the GitHub search query limit")
     else:
@@ -1528,7 +1529,7 @@ def _owner_term(client: GitHubClient, owner: str) -> str:
     return f"{'user' if kind == 'User' else 'org'}:{owner.lower()}"
 
 
-def _discover(  # noqa: PLR0913, C901 - keyword-only scope plumbing
+def _discover(  # noqa: PLR0913 - keyword-only scope plumbing
     client: GitHubClient,
     *,
     enabled: set[str],
@@ -1555,8 +1556,6 @@ def _discover(  # noqa: PLR0913, C901 - keyword-only scope plumbing
         else:
             mandatory = tuple(f"-{route.owner_terms[owner.lower()]}" for owner, _ in route.accounts)
             excludes = mandatory + excludes
-            if len(" ".join(mandatory)) > MAX_QUERY_CHARS - 128:
-                raise RuntimeError("Too many owner mappings to exclude in a bounded personal search")
     items = _authored(client, enabled, terms, excludes)
     items += _review_side(
         client, enabled, terms, excludes, suppress_decided_reviews=suppress_decided_reviews, viewer=viewer

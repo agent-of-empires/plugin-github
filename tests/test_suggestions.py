@@ -4526,6 +4526,56 @@ def test_mapped_broad_search_scopes_at_server_before_saturated_pages(monkeypatch
     assert "is:open is:issue assignee:@me -org:acme" in default.queries
 
 
+def test_broad_default_keeps_mapped_exclusions_with_long_ignore_list(monkeypatch):
+    mapped = _issue()
+    allowed = _issue(url="https://github.com/other/demo/issues/7", repository={"nameWithOwner": "other/demo"})
+    ignored_org = _issue(url="https://github.com/zzzz-org/demo/issues/7", repository={"nameWithOwner": "zzzz-org/demo"})
+    ignored_repo = _issue(url="https://github.com/zzzz/repo/issues/7", repository={"nameWithOwner": "zzzz/repo"})
+    team = _RoutedClient({"org:acme": [mapped]})
+    default = _RoutedClient({"-org:acme": [mapped, allowed, ignored_org, ignored_repo]})
+    monkeypatch.setattr(suggestions, "GitHubClient", {"mapped-fixture": team, "public-fixture": default}.__getitem__)
+    # The mandatory mapped owner fits. These optional ignores do not all fit;
+    # GitHub can still return their items, which the local scope filter must drop.
+    ignored = ", ".join([*(f"ignored-{i:02}" for i in range(30)), "zzzz-org", "zzzz/repo"])
+    cards = suggestions.fetch_suggestions(
+        enabled={"assigned_issues"},
+        accounts=(("acme", "Team"),),
+        repos_raw="",
+        orgs_raw="",
+        ignore_raw=ignored,
+        env=_SuggestionEnv(),
+    )
+    query = next(q for q in default.queries if "assignee:@me" in q)
+    assert "-org:acme" in query.split()
+    assert "-org:zzzz-org" not in query.split()
+    assert "-repo:zzzz/repo" not in query.split()
+    assert len(query) <= suggestions.MAX_QUERY_CHARS
+    assert {card["source_url"] for card in cards} == {mapped["url"], allowed["url"]}
+
+
+@pytest.mark.parametrize(("count", "fits"), [(4, True), (7, False)])
+def test_broad_default_requires_only_mapped_exclusions_to_fit(monkeypatch, count, fits):
+    accounts = tuple((f"owner-{i:02}-{'x' * 25}", "Team") for i in range(count))
+    team, default = _RoutedClient(), _RoutedClient()
+    monkeypatch.setattr(suggestions, "GitHubClient", {"mapped-fixture": team, "public-fixture": default}.__getitem__)
+    kwargs = {
+        "enabled": {"assigned_issues"},
+        "accounts": accounts,
+        "repos_raw": "",
+        "orgs_raw": "",
+        "env": _SuggestionEnv(),
+    }
+    if fits:
+        assert suggestions.fetch_suggestions(**kwargs) == []
+        query = next(q for q in default.queries if "assignee:@me" in q)
+        assert len(query) <= suggestions.MAX_QUERY_CHARS
+        assert {f"-org:{owner}" for owner, _ in accounts} <= set(query.split())
+    else:
+        with pytest.raises(RuntimeError, match="Mapped owner exclusions exceed"):
+            suggestions.fetch_suggestions(**kwargs)
+        assert not default.queries
+
+
 def test_category_viewer_error_does_not_replace_complete_mapped_snapshot(monkeypatch):
     team, default = _RoutedClient(login=""), _RoutedClient()
     monkeypatch.setattr(suggestions, "GitHubClient", {"mapped-fixture": team, "public-fixture": default}.__getitem__)
