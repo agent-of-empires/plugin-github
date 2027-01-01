@@ -15,10 +15,13 @@ import time
 import hashlib
 import logging
 import contextlib
+import contextvars
 from typing import Any
 from datetime import datetime
 from datetime import timezone
 from datetime import timedelta
+from dataclasses import field as route_field
+from dataclasses import dataclass
 from urllib.parse import urlparse
 from collections.abc import Callable
 from collections.abc import Iterable
@@ -26,9 +29,13 @@ from collections.abc import Iterator
 
 from aoe_github_plugin import graphql
 from aoe_github_plugin import refresh
+from aoe_github_plugin.auth import OwnerAccounts
 from aoe_github_plugin.auth import TokenEnvironment
 from aoe_github_plugin.auth import SystemEnvironment
+from aoe_github_plugin.auth import account_for
 from aoe_github_plugin.auth import resolve_token
+from aoe_github_plugin.auth import resolve_account_token
+from aoe_github_plugin.hosts import GitHubHost
 from aoe_github_plugin.client import GitHubClient
 from aoe_github_plugin.errors import NotFoundError
 from aoe_github_plugin.errors import GitHubAuthError
@@ -400,8 +407,14 @@ def _scope_terms(repos: set[str], orgs: set[str]) -> list[str]:
     return [f"repo:{repo}" for repo in sorted(repos)] + [f"org:{org}" for org in sorted(orgs)]
 
 
-def _exclusion_terms(ignored: set[str]) -> tuple[str, ...]:
-    return tuple(f"-repo:{entry}" if "/" in entry else f"-org:{entry}" for entry in sorted(ignored))
+def _exclusion_terms(ignored: set[str], accounts: OwnerAccounts = ()) -> tuple[str, ...]:
+    # A wholly ignored mapped owner has no required route or known user/org qualifier.
+    # Do not guess its type. Local ownership and ignore filters still apply before follow-up.
+    return tuple(
+        f"-repo:{entry}" if "/" in entry else f"-org:{entry}"
+        for entry in sorted(ignored)
+        if "/" in entry or account_for("github.com", entry, accounts) is None
+    )
 
 
 def _queries(base: str, terms: list[str], excludes: tuple[str, ...] = ()) -> list[str]:
@@ -451,6 +464,11 @@ def _in_scope(repo: str, repos: set[str], orgs: set[str], ignored: set[str] | No
     if not repos and not orgs:
         return True
     return repo in repos or owner in orgs
+
+
+def eligible_project_repos(project_repos: set[str], ignored: set[str]) -> set[str]:
+    """Repositories eligible for new issues after local ignore filtering."""
+    return {repo for repo in project_repos if REPO_RE.fullmatch(repo) and _in_scope(repo, set(), set(), ignored)}
 
 
 def _login(actor: Any) -> str:
@@ -549,13 +567,103 @@ def _search(client: GitHubClient, document: str, query: str, *, broad: bool = Fa
     return nodes
 
 
+@dataclass
+class Route:
+    login: str | None
+    accounts: OwnerAccounts
+    broad: bool = route_field(default=False, kw_only=True)
+    owner_terms: dict[str, str] = route_field(default_factory=dict, kw_only=True)
+    repos: set[str] = route_field(default_factory=set)
+    orgs: set[str] = route_field(default_factory=set)
+    issue_repos: set[str] = route_field(default_factory=set)
+    issue_orgs: set[str] = route_field(default_factory=set)
+    enabled: set[str] = route_field(default_factory=set)
+    ignored: set[str] = route_field(default_factory=set)
+
+    def owns(self, repo: str) -> bool:
+        return account_for("github.com", repo.partition("/")[0], self.accounts) == self.login
+
+    @property
+    def scope(self) -> str:
+        return GitHubHost.dotcom().for_login(self.login).name
+
+
+def routes(  # noqa: PLR0913, C901 - keep the two independent allowlists together
+    accounts: OwnerAccounts,
+    repos: set[str],
+    orgs: set[str],
+    enabled: set[str],
+    *,
+    issue_repos: set[str],
+    issue_orgs: set[str],
+    ignored: set[str],
+) -> list[Route]:
+    """Allocate personal and new-issue sources separately; never widen an empty partition."""
+    grouped: dict[str | None, Route] = {}
+
+    def route(entry: str) -> Route:
+        login = account_for("github.com", entry.partition("/")[0], accounts) if entry else None
+        return grouped.setdefault(login, Route(login, accounts))
+
+    if enabled - {"new_issues"}:
+        if not (repos or orgs):
+            route("")
+            for owner in sorted({owner.lower() for owner, _ in accounts} - ignored):
+                if not ORG_RE.fullmatch(owner):
+                    raise ValueError("Invalid owner in GitHub account mapping")
+                route(owner).orgs.add(owner)
+                route(owner).broad = True
+            route("").broad = True
+        for repo in eligible_project_repos(repos, ignored):
+            route(repo).repos.add(repo)
+        for org in orgs - ignored:
+            route(org).orgs.add(org)
+        for part in grouped.values():
+            part.enabled = enabled - {"new_issues"}
+    if "new_issues" in enabled:
+        for repo in eligible_project_repos(issue_repos, ignored):
+            route(repo).issue_repos.add(repo)
+            route(repo).enabled.add("new_issues")
+        for org in issue_orgs - ignored:
+            route(org).issue_orgs.add(org)
+            route(org).enabled.add("new_issues")
+    for part in grouped.values():
+        # A broad default search can see ignored organizations even when their mapped
+        # account is unavailable. Keep their optional search terms, not their routes.
+        part.ignored = {
+            entry for entry in ignored if part.owns(entry) or (part.broad and part.login is None and "/" not in entry)
+        }
+    return sorted(grouped.values(), key=lambda part: part.login or "")
+
+
+_active_route: contextvars.ContextVar[Route | None] = contextvars.ContextVar("route", default=None)
+
+
+def _allowed(repo: str) -> bool:
+    route = _active_route.get()
+    return route is None or (route.owns(repo) and _in_scope(repo, set(), set(), route.ignored))
+
+
 def _search_scoped(
     client: GitHubClient, document: str, base: str, terms: list[str], excludes: tuple[str, ...] = ()
 ) -> list[dict[str, Any]]:
     """``_search`` over every length-bounded chunk of the scope, one node per URL."""
     unique: dict[str, dict[str, Any]] = {}
-    for query in _queries(base, terms, excludes):
+    route = _active_route.get()
+    if route and route.broad:
+        scopes = [[term] for term in terms] if terms else [[]]
+        queries = [query for scope in scopes for query in _queries(base, scope, excludes)]
+        if route.login is None and not terms:
+            # Only a broad default search requires routing exclusions.
+            mandatory = {f"-{term}" for term in route.owner_terms.values()}
+            if any(not mandatory <= set(query.split()) for query in queries):
+                raise RuntimeError("Mapped owner exclusions exceed the GitHub search query limit")
+    else:
+        queries = _queries(base, terms, excludes)
+    for query in queries:
         for node in _search(client, document, query, broad=not terms):
+            if not _allowed(str((node.get("repository") or {}).get("nameWithOwner") or "")):
+                continue
             unique.setdefault(node["url"], node)
     return list(unique.values())
 
@@ -1290,11 +1398,13 @@ def _authored(
 def _notifications(client: GitHubClient) -> list[dict[str, Any]]:
     """Every unread notification. A 304 validates only page one, so it replays that page and
     reads the later ones again: reading an older notification does not change page one."""
+    # Mapped snapshots are operation-local. Never replay a different identity's page.
+    cache: dict[str, Any] = _notifications_cache if _active_route.get() is None else {"etag": None, "items": []}
     params = {"per_page": str(NOTIFICATIONS_PER_PAGE), "page": "1"}
-    status, etag, page = client.get_json_conditional("/notifications", params, etag=_notifications_cache["etag"])
+    status, etag, page = client.get_json_conditional("/notifications", params, etag=cache["etag"])
     if status == 304:
-        etag = _notifications_cache["etag"]
-        page = _notifications_cache["items"][:NOTIFICATIONS_PER_PAGE]
+        etag = cache["etag"]
+        page = cache["items"][:NOTIFICATIONS_PER_PAGE]
     if not isinstance(page, list):
         raise TypeError("GitHub returned invalid notifications")
     notifications = list(page)
@@ -1307,7 +1417,7 @@ def _notifications(client: GitHubClient) -> list[dict[str, Any]]:
             raise TypeError("GitHub returned invalid notifications")
         notifications.extend(page)
         number += 1
-    _notifications_cache.update(etag=etag, items=notifications)
+    cache.update(etag=etag, items=notifications)
     return notifications
 
 
@@ -1315,6 +1425,7 @@ def _mentions(
     client: GitHubClient, repos: set[str], orgs: set[str], ignored: set[str] | None = None
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
+    comments: dict[str, tuple[str, str]] = _comment_cache if _active_route.get() is None else {}
     previews = 0
     seen: set[str] = set()
     for notification in _notifications(client):
@@ -1327,13 +1438,23 @@ def _mentions(
         repo = str((notification.get("repository") or {}).get("full_name") or "")
         api_url = str(subject.get("url") or "")
         number_text = api_url.rsplit("/", 1)[-1]
-        if not kind or not repo or not _in_scope(repo, repos, orgs, ignored) or not number_text.isdigit():
+        if (
+            not kind
+            or not repo
+            or not _allowed(repo)
+            or not _in_scope(repo, repos, orgs, ignored)
+            or not number_text.isdigit()
+        ):
             continue
         body, comment_url = "", ""
         latest = subject.get("latest_comment_url")
-        if isinstance(latest, str) and latest.startswith(API_REPOS_PREFIX):
+        if (
+            isinstance(latest, str)
+            and latest.startswith(API_REPOS_PREFIX)
+            and (_active_route.get() is None or latest.lower().startswith(f"{API_REPOS_PREFIX}{repo.lower()}/"))
+        ):
             seen.add(latest)
-            if latest not in _comment_cache and previews < MAX_MENTION_PREVIEWS:
+            if latest not in comments and previews < MAX_MENTION_PREVIEWS:
                 previews += 1
                 entry = ("", "")
                 # The preview is optional: a deleted or access-restricted comment (a 403 such as SAML
@@ -1342,8 +1463,8 @@ def _mentions(
                     comment = client.get_json(latest)
                     if isinstance(comment, dict):
                         entry = (str(comment.get("body") or ""), str(comment.get("html_url") or ""))
-                _comment_cache[latest] = entry
-            body, comment_url = _comment_cache.get(latest, ("", ""))
+                comments[latest] = entry
+            body, comment_url = comments.get(latest, ("", ""))
         number = int(number_text)
         title = str(subject.get("title") or f"{repo}#{number}")
         items.append(
@@ -1365,8 +1486,8 @@ def _mentions(
                 stack=_item_group_info(repo, number, kind, ["mentioned"], _body_links(body, repo)),
             )
         )
-    for stale in set(_comment_cache) - seen:
-        del _comment_cache[stale]
+    for stale in set(comments) - seen:
+        del comments[stale]
     return items
 
 
@@ -1410,6 +1531,19 @@ def _new_issues(client: GitHubClient, terms: list[str], excludes: tuple[str, ...
     return _issue_items("new_issues", issues, reason=f"Opened in the last {NEW_ISSUES_WINDOW_DAYS} days")
 
 
+def _owner_term(client: GitHubClient, owner: str) -> str:
+    node = _data(
+        client.post_graphql(
+            "query($owner: String!) { repositoryOwner(login: $owner) { __typename } }",
+            {"owner": owner},
+        )
+    ).get("repositoryOwner")
+    kind = node.get("__typename") if isinstance(node, dict) else None
+    if kind not in {"User", "Organization"}:
+        raise RuntimeError(f"Could not classify mapped GitHub owner {owner}")
+    return f"{'user' if kind == 'User' else 'org'}:{owner.lower()}"
+
+
 def _discover(  # noqa: PLR0913 - keyword-only scope plumbing
     client: GitHubClient,
     *,
@@ -1425,8 +1559,21 @@ def _discover(  # noqa: PLR0913 - keyword-only scope plumbing
 ) -> list[dict[str, Any]]:
     """Every enabled criterion's items. ``repos``/``orgs`` scope the personal
     criteria; ``new_repos``/``new_orgs`` scope ``new_issues`` alone."""
+    # An owner may be a user rather than an organization. For unscoped personal
+    # discovery query @me per identity, then filter before any follow-up reads.
+    route = _active_route.get()
     terms = _scope_terms(repos, orgs)
-    excludes = _exclusion_terms(ignored or set())
+    new_issue_excludes = _exclusion_terms(ignored or set(), route.accounts if route and route.broad else ())
+    excludes = new_issue_excludes
+    if route and route.broad and enabled - {"mentioned", "new_issues"}:
+        # Owner type is authoritative; never infer organization vs user from its name.
+        if route.login is not None:
+            terms = [route.owner_terms[owner] for owner in sorted(route.orgs)]
+        else:
+            mandatory = tuple(f"-{term}" for term in route.owner_terms.values())
+            # Apply the configured organization ignores after mandatory routing exclusions.
+            # Scoped new-issue searches keep their own query budget.
+            excludes = mandatory + _exclusion_terms(ignored or set())
     items = _authored(client, enabled, terms, excludes)
     items += _review_side(
         client, enabled, terms, excludes, suppress_decided_reviews=suppress_decided_reviews, viewer=viewer
@@ -1438,8 +1585,13 @@ def _discover(  # noqa: PLR0913 - keyword-only scope plumbing
             # /notifications is REST; the searches draw on the separate GraphQL budget.
             refresh.arm_backoff("rest")
             raise RuntimeError(str(exc)) from exc
-        except InsufficientScopeError:
-            # A persistent, source-specific gap: the setup checks report it; the other sources still refresh.
+        except InsufficientScopeError as exc:
+            route = _active_route.get()
+            if route is not None:
+                raise RuntimeError(
+                    f"GitHub account {route.login or 'default'} cannot read notifications; see setup checks."
+                ) from exc
+            # Preserve the legacy single-account behavior.
             logging.getLogger(__name__).warning("the token cannot read notifications; skipping mentions")
     if "assigned_issues" in enabled:
         issues = _search_scoped(client, _ISSUE_QUERY, "is:open is:issue assignee:@me", terms, excludes)
@@ -1452,7 +1604,7 @@ def _discover(  # noqa: PLR0913 - keyword-only scope plumbing
             if REPO_RE.match(repo) and _in_scope(repo, set(), set(), ignored)
         ]
         if new_terms:
-            items += _new_issues(client, new_terms, excludes)
+            items += _new_issues(client, new_terms, new_issue_excludes)
     return items
 
 
@@ -2061,6 +2213,15 @@ def _stack_groups(items: list[dict[str, Any]]) -> list[list[int]]:
     timeline cross-references). Missing intermediate stack members do not split a stack,
     and a mention or an issue joins the PRs it belongs with.
     """
+    lanes: dict[str, list[int]] = {}
+    for index, item in enumerate(items):
+        lanes.setdefault(item.get("_scope", ""), []).append(index)
+    if len(lanes) > 1:
+        return [
+            [indices[i] for i in group]
+            for indices in lanes.values()
+            for group in _stack_groups([items[i] for i in indices])
+        ]
     structural = _stack_roots(items, references=False)
     pairs = _reference_pairs(items, _item_identities(items))
     groups = _group_by_root(_stack_roots(items))
@@ -2532,6 +2693,7 @@ def _categorize_item(item: dict[str, Any], viewer_login: str | None) -> str:
     """Return a category for an item: "mine", "others", or "issue"."""
     parsed = urlparse(str(item.get("source_url") or ""))
     parts = [part for part in parsed.path.split("/") if part]
+    viewer_login = item.get("_viewer", viewer_login)
     if len(parts) >= 3 and parts[2] == "pull":
         author = item.get("author", "")
         if viewer_login is not None and author and author == viewer_login:
@@ -2568,6 +2730,139 @@ def _apply_category_limits(
     return kept
 
 
+@contextlib.contextmanager
+def _protect_errors(token: str) -> Iterator[None]:
+    try:
+        yield
+    except RateLimitedError as exc:
+        # A GraphQL rate-limit envelope already armed the gate with its exact reset; never shorten it.
+        if time.monotonic() >= refresh.backoff_until("graphql"):
+            refresh.arm_backoff("graphql")
+        raise RuntimeError(str(exc)) from exc
+    except _GraphQLSearchError as exc:
+        # The raw entries survive the inner bounded rendering so exact secrets are removed first.
+        message = _search_error_message(exc.errors, exc.query, broad=exc.broad, secrets=(token,))
+        # The query contains user settings, so redact the complete diagnostic before the host clamps it.
+        raise RuntimeError(_safe_error_text(message, secrets=(token,))) from exc
+    except _GraphQLError as exc:
+        raise RuntimeError(_graphql_error_message(exc.errors, secrets=(token,))) from exc
+    except RuntimeError as exc:
+        # Defense in depth for arbitrary token formats that a generic pattern cannot know.
+        raise RuntimeError(_safe_error_text(str(exc), secrets=(token,))) from exc
+
+
+def _try_viewer(viewer: _ViewerLogin) -> str | None:
+    try:
+        return viewer()
+    except RateLimitedError:
+        raise
+    except Exception:  # noqa: BLE001 - optional category tagging
+        return None
+
+
+def route_token(part: Route, env: TokenEnvironment) -> str:
+    if part.login is not None:
+        return resolve_account_token(env, GitHubHost.dotcom(), part.login)
+    return resolve_token(env)[0]
+
+
+def budget_clients(
+    clients: dict[str, GitHubClient],
+    env: TokenEnvironment | None,
+    stack: contextlib.ExitStack,
+    *,
+    accounts: OwnerAccounts = (),
+) -> dict[str, GitHubClient]:
+    """Open optional comparison-only peers of both kinds, never add discovery routes."""
+    if not clients:
+        return clients
+    env = env or SystemEnvironment()
+    logins = {account_for("github.com", owner, accounts) for owner, _ in accounts}
+    for login in sorted(logins | {None}, key=lambda value: value or ""):
+        part = Route(login, accounts)
+        if part.scope in clients:
+            continue
+        try:
+            token = route_token(part, env)
+        except GitHubAuthError:
+            continue
+        clients[part.scope] = stack.enter_context(GitHubClient(token))
+    return clients
+
+
+def budget_peers(part: Route, clients: dict[str, GitHubClient]) -> list[str]:
+    client = clients[part.scope]
+    if len(clients) < 2:
+        return []
+    return [scope for scope, other in clients.items() if client.shares_credentials_with(other)]
+
+
+class _Session:
+    def __init__(self, part: Route, env: TokenEnvironment | None, stack: contextlib.ExitStack) -> None:
+        self.part = part
+        try:
+            self._token = route_token(part, env or SystemEnvironment())
+        except GitHubAuthError as exc:
+            raise RuntimeError(str(exc)) from exc
+        self.client = stack.enter_context(GitHubClient(self._token))
+        self.seen: dict[tuple[str, int], tuple[str | None, dict[str, Any]]] = {}
+        self.login: str | None = None
+
+    @contextlib.contextmanager
+    def active(self, clients: dict[str, GitHubClient]) -> Iterator[None]:
+        peers = budget_peers(self.part, clients)
+        handle = _active_route.set(self.part if self.part.accounts else None)
+        try:
+            with refresh.suggestion_budget(self.part.login, peers), _protect_errors(self._token):
+                if self.part.accounts:
+                    check_backoff(self.part.enabled)
+                yield
+        finally:
+            _active_route.reset(handle)
+
+
+def _classify_mapped_owners(
+    sessions: list[_Session],
+    clients: dict[str, GitHubClient],
+    accounts: OwnerAccounts,
+) -> None:
+    """Classify each owner once, through its actual required mapped route.
+
+    Only the User/Organization qualifier is reused. No comparison-only client
+    performs I/O and no data from another identity is reused in discovery.
+    """
+    if not any(s.part.broad and s.part.enabled - {"mentioned", "new_issues"} for s in sessions):
+        return
+    by_login = {s.part.login: s for s in sessions}
+    terms: dict[str, str] = {}
+    for owner, _ in accounts:
+        name = owner.lower()
+        if name in terms:
+            continue
+        session = by_login.get(account_for("github.com", owner, accounts))
+        if session is None or not session.part.broad or name not in session.part.orgs:
+            continue
+        with session.active(clients):
+            terms[name] = _owner_term(session.client, name)
+    for session in sessions:
+        session.part.owner_terms = terms
+
+
+def _validate(
+    sessions: list[_Session], items: list[dict[str, Any]], *, mentions: bool, clients: dict[str, GitHubClient]
+) -> list[dict[str, Any]]:
+    """One global slot cut, with each state's memo and follow-up queries private to its route."""
+    retained: set[int] = set()
+    for session in sessions:
+        batch = [item for item in items if item.get("_scope", "github.com") == session.part.scope]
+        if not batch:
+            continue
+        with session.active(clients):
+            fetch = _enrich_mentioned if mentions else _drop_not_open
+            retained.update(id(item) for item in fetch(session.client, batch, session.seen))
+    return [item for item in items if id(item) in retained]
+
+
 def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings plumbing
     *,
     enabled: set[str],
@@ -2585,6 +2880,7 @@ def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings p
     new_repos_raw: Any = None,
     new_orgs_raw: Any = None,
     suppress_decided_reviews_raw: Any = None,
+    accounts: OwnerAccounts = (),
 ) -> list[dict[str, Any]]:
     """Fetch the enabled criteria only, ranked in provider order, deduplicated by source.
 
@@ -2620,73 +2916,58 @@ def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings p
         "others": others_limit,
         "issue": issue_limit,
     }
-    check_backoff(enabled)
-    try:
-        token, _ = resolve_token(env or SystemEnvironment())
-    except GitHubAuthError as exc:
-        raise RuntimeError(str(exc)) from exc
-    try:
-        needs_viewer = any(0 < limit < DEFAULT_CATEGORY_LIMIT for limit in (mine_limit, others_limit, issue_limit))
-        with GitHubClient(token) as client:
-            # One viewer lookup for both discovery and category tagging; failures fall back to None.
-            viewer = _ViewerLogin(client)
-            resolved_viewer: str | None = viewer_login
-            if resolved_viewer is None and needs_viewer:
-                try:
-                    resolved_viewer = viewer()
-                except RateLimitedError:
-                    raise
-                except Exception:  # noqa: BLE001
-                    resolved_viewer = None
-            items = _discover(
-                client,
-                enabled=enabled,
-                repos=repos,
-                orgs=orgs,
-                project_repos=project_repos or set(),
-                ignored=ignored,
-                new_repos=new_repos,
-                new_orgs=new_orgs,
-                suppress_decided_reviews=suppress_decided_reviews_raw is True,
-                viewer=viewer,
-            )
-            ranked = _rank(
-                items,
-                repos=repos,
-                orgs=orgs,
-                issue_repos=issue_repos,
-                issue_orgs=issue_orgs,
-                ignored=ignored,
-            )
-            # A mentioned item has no lineage or stack data until its node is read, so read those
-            # first: the cut then counts the groups they form, and a closed one holds no slot.
-            seen: dict[tuple[str, int], tuple[str | None, dict[str, Any]]] = {}
-            ranked = _enrich_mentioned(client, ranked, seen)
-            revalidated = _drop_not_open(client, _cut_slots(ranked, limit), seen)
-            kept = _merge_stacks(revalidated, resolved_viewer)[:limit]
-            # Only apply category limits when we have a resolved viewer; without one every
-            # PR would count as "others" and the per-category caps would be meaningless.
-            if resolved_viewer is not None:
-                kept = _apply_category_limits(kept, category_limits, resolved_viewer)
-    except RateLimitedError as exc:
-        # A GraphQL rate-limit envelope already armed the gate with its exact reset; never shorten it.
-        if time.monotonic() >= refresh.backoff_until("graphql"):
-            refresh.arm_backoff("graphql")
-        raise RuntimeError(str(exc)) from exc
-    except _GraphQLSearchError as exc:
-        # The raw entries survive the inner bounded rendering so exact secrets are removed first.
-        message = _search_error_message(exc.errors, exc.query, broad=exc.broad, secrets=(token,))
-        # The query contains user settings, so redact the complete diagnostic before the host clamps it.
-        raise RuntimeError(_safe_error_text(message, secrets=(token,))) from exc
-    except _GraphQLError as exc:
-        raise RuntimeError(_graphql_error_message(exc.errors, secrets=(token,))) from exc
-    except RuntimeError as exc:
-        # Defense in depth for arbitrary token formats that a generic pattern cannot know.
-        raise RuntimeError(_safe_error_text(str(exc), secrets=(token,))) from exc
+    if not accounts:
+        check_backoff(enabled)
+        parts = [Route(None, (), repos, orgs, new_repos, new_orgs, enabled, ignored)]
+    else:
+        if not (issue_repos or issue_orgs):
+            issue_repos = eligible_project_repos(project_repos or set(), ignored)
+        parts = routes(accounts, repos, orgs, enabled, issue_repos=issue_repos, issue_orgs=issue_orgs, ignored=ignored)
+    needs_viewer = any(0 < cap < DEFAULT_CATEGORY_LIMIT for cap in (mine_limit, others_limit, issue_limit))
+    items: list[dict[str, Any]] = []
+    with contextlib.ExitStack() as stack:
+        sessions = [_Session(part, env, stack) for part in parts]
+        clients = budget_clients({s.part.scope: s.client for s in sessions}, env, stack, accounts=accounts)
+        _classify_mapped_owners(sessions, clients, accounts)
+        for session in sessions:
+            part = session.part
+            with session.active(clients):
+                route_viewer = _ViewerLogin(session.client)
+                session.login = viewer_login if part.login is None else None
+                if session.login is None and needs_viewer:
+                    session.login = route_viewer() if accounts else _try_viewer(route_viewer)
+                discovered = _discover(
+                    session.client,
+                    enabled=part.enabled,
+                    repos=part.repos,
+                    orgs=part.orgs,
+                    project_repos=project_repos or set() if not accounts else set(),
+                    ignored=part.ignored,
+                    new_repos=part.issue_repos,
+                    new_orgs=part.issue_orgs,
+                    suppress_decided_reviews=suppress_decided_reviews_raw is True,
+                    viewer=route_viewer,
+                )
+                for item in discovered:
+                    if accounts:
+                        if not part.owns(item["variables"]["repo"]):
+                            continue
+                        item["_scope"] = part.scope
+                        item["_viewer"] = session.login
+                    items.append(item)
+        ranked = _rank(items, repos=repos, orgs=orgs, issue_repos=issue_repos, issue_orgs=issue_orgs, ignored=ignored)
+        ranked = _validate(sessions, ranked, mentions=True, clients=clients)
+        revalidated = _validate(sessions, _cut_slots(ranked, limit), mentions=False, clients=clients)
+        resolved_viewer = next((s.login for s in sessions if s.login is not None), None)
+        kept = _merge_stacks(revalidated, resolved_viewer)[:limit]
+        if resolved_viewer is not None:
+            kept = _apply_category_limits(kept, category_limits, resolved_viewer)
     for item in kept:
         # Grouping data has done its job; the host rejects a key it does not know.
         item.pop(STACK_KEY, None)
         item.pop(_MEMBER_CATEGORIES_KEY, None)
+        item.pop("_scope", None)
+        item.pop("_viewer", None)
         item["source_ref"] = short_ref(item["source_ref"], *ref_parts)
     return kept
 

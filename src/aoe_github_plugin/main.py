@@ -319,6 +319,8 @@ class Runtime:
         self._ignore_bot_approval_recommendations = False
         self._ignored_commenters = graphql.parse_ignored_commenters(DEFAULT_IGNORED_COMMENTERS)
         self._owner_accounts: OwnerAccounts | None = None
+        self._suggestion_pair = False
+        self._suggestion_mapping_read = False
         self._held_requests: list[dict[str, Any]] | None = None
         self._next_network: float | None = None
         # Own deadline: session refreshes re-arm the network tick and must not postpone discovery.
@@ -1032,6 +1034,19 @@ class Runtime:
                 repos.add(repo.lower())
         return repos
 
+    def _new_issue_projects(self, enabled: set[str], settings: dict[str, Any]) -> set[str]:
+        if "new_issues" not in enabled or any(
+            suggestions.parse_csv(settings.get(key), grammar)
+            for key, grammar in (
+                ("suggestion_repositories", suggestions.REPO_RE),
+                ("suggestion_organizations", suggestions.ORG_RE),
+                ("suggestion_new_issue_repositories", suggestions.REPO_RE),
+                ("suggestion_new_issue_organizations", suggestions.ORG_RE),
+            )
+        ):
+            return set()
+        return self._project_repos()
+
     def _suggestion_settings(self, keys: tuple[str, ...] = SUGGESTION_SETTING_KEYS) -> dict[str, Any]:
         settings: dict[str, Any] = {}
         for key in keys:
@@ -1043,6 +1058,15 @@ class Runtime:
 
     def _send_suggestions(self, method: str, params: dict[str, Any]) -> None:
         self.send({"jsonrpc": "2.0", "id": next(_outbound_ids), "method": method, "params": params})
+
+    def _suggestion_accounts(self) -> OwnerAccounts:
+        """Use the last acknowledged mapping; unknown must not mean default."""
+        if not (self._suggestion_pair and self._suggestion_mapping_read):
+            self._owner_accounts = self.resolve_owner_accounts()
+            self._suggestion_mapping_read = self._suggestion_pair
+        if self._owner_accounts is None:
+            raise OwnerAccountsUnavailableError
+        return self._owner_accounts
 
     def _refresh_suggestions(self) -> None:
         """Publish a complete snapshot of the enabled criteria; on any failure
@@ -1057,12 +1081,15 @@ class Runtime:
                 items: list[dict[str, Any]] = []
             else:
                 # Before any settings or project reads: a rate-limited budget skips the whole discovery.
-                suggestions.check_backoff(enabled & set(suggestions.CRITERIA))
+                accounts = self._suggestion_accounts()
+                if not accounts:
+                    suggestions.check_backoff(enabled & set(suggestions.CRITERIA))
                 settings = self._suggestion_settings()
                 limit_mine = settings.get("suggestion_limit_mine", suggestions.DEFAULT_CATEGORY_LIMIT)
                 limit_others = settings.get("suggestion_limit_others", suggestions.DEFAULT_CATEGORY_LIMIT)
                 limit_issue = settings.get("suggestion_limit_issue", suggestions.DEFAULT_CATEGORY_LIMIT)
                 items = suggestions.fetch_suggestions(
+                    accounts=accounts,
                     enabled=enabled,
                     repos_raw=settings["suggestion_repositories"],
                     orgs_raw=settings["suggestion_organizations"],
@@ -1079,7 +1106,7 @@ class Runtime:
                         settings["suggestion_ref_repo"],
                         settings["suggestion_ref_number"],
                     ),
-                    project_repos=self._project_repos() if "new_issues" in enabled else set(),
+                    project_repos=self._new_issue_projects(enabled, settings),
                     env=self.env,
                 )
         except Exception as exc:  # noqa: BLE001 - report failure, keep the host's last good snapshot
@@ -1103,7 +1130,23 @@ class Runtime:
             enabled = self._enabled_criteria()
             # Only the scope keys: a failed read of an unrelated setting must not hide the checks.
             settings = self._suggestion_settings(("suggestion_repositories", "suggestion_organizations"))
+            accounts = self._suggestion_accounts()
+            routing: dict[str, Any] = {}
+            if accounts:
+                routing.update(accounts=accounts, enabled=enabled)
+                if enabled:
+                    routing["ignore_raw"] = self._suggestion_settings(("suggestion_ignore",))["suggestion_ignore"]
+                if enabled and "new_issues" in enabled:
+                    extra = self._suggestion_settings(
+                        ("suggestion_new_issue_repositories", "suggestion_new_issue_organizations")
+                    )
+                    routing.update(
+                        new_repos_raw=extra["suggestion_new_issue_repositories"],
+                        new_orgs_raw=extra["suggestion_new_issue_organizations"],
+                        project_repos=self._new_issue_projects(enabled, {**settings, **extra}),
+                    )
             report = checks.run_checks(
+                **routing,
                 mentioned_enabled=None if enabled is None else "mentioned" in enabled,
                 repos_raw=settings["suggestion_repositories"],
                 orgs_raw=settings["suggestion_organizations"],
@@ -1128,11 +1171,16 @@ class Runtime:
             # A refresh or a sources change: the checks depend on both the enabled
             # sources and the scope settings, so they must not outlive them.
             self._checks_due = True
-        if self._checks_due:
-            self._checks_due = False
-            self._publish_checks()
-        if suggestions_due:
-            self._run_suggestions()
+        self._suggestion_pair = self._checks_due and suggestions_due
+        self._suggestion_mapping_read = False
+        try:
+            if self._checks_due:
+                self._checks_due = False
+                self._publish_checks()
+            if suggestions_due:
+                self._run_suggestions()
+        finally:
+            self._suggestion_pair = self._suggestion_mapping_read = False
         if self.refresh_due:
             self.refresh_due = False
             target = self._refresh_target
@@ -1193,9 +1241,14 @@ class Runtime:
         if sessions is not None:
             self.run_refresh(sessions)
         # Suggestions do not depend on AoE sessions, so they run even with none.
-        self._refresh_suggestions()
-        # Checks run here, on the host's checks.run and on suggestions.refresh; no timer repeats them.
-        self._publish_checks()
+        self._suggestion_pair = True
+        self._suggestion_mapping_read = False
+        try:
+            self._refresh_suggestions()
+            # Checks run here and on explicit refresh, not on a timer.
+            self._publish_checks()
+        finally:
+            self._suggestion_pair = self._suggestion_mapping_read = False
         self._interval = self.resolve_interval()
         # interval 0 disables all background polling (startup + on github.refresh
         # still push); otherwise lifecycle notifications and periodic local

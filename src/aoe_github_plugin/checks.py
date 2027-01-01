@@ -10,13 +10,14 @@ honored: a skipped probe reports ``warn``, never ``fail``.
 from __future__ import annotations
 
 import time
+import contextlib
 from typing import Any
 
 from aoe_github_plugin import refresh
 from aoe_github_plugin import suggestions
+from aoe_github_plugin.auth import OwnerAccounts
 from aoe_github_plugin.auth import TokenEnvironment
 from aoe_github_plugin.auth import SystemEnvironment
-from aoe_github_plugin.auth import resolve_token
 from aoe_github_plugin.client import GitHubClient
 from aoe_github_plugin.errors import ApiError
 from aoe_github_plugin.errors import GitHubError
@@ -202,24 +203,122 @@ def _notifications_check(client: GitHubClient) -> dict[str, Any]:
     return check("notifications_scope", label, "ok", "The token can read notifications.")
 
 
-def run_checks(
+def _combine(rows: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
+    severity = {"ok": 0, "warn": 1, "fail": 2}
+    ranked = sorted(rows, key=lambda row: severity[row[1]["status"]], reverse=True)
+    worst = ranked[0][1]
+    detail = "; ".join(f"{name}: {item.get('detail') or item['status']}" for name, item in ranked)
+    return check(worst["id"], worst["label"], worst["status"], detail, worst.get("fix", ""))
+
+
+def _no_project_checks(ignored: int, *, mentioned_enabled: bool = False) -> list[dict[str, Any]]:
+    """No login or GitHub request is needed, but invalid allowlist entries still matter."""
+    detail = "Not needed: no eligible repositories."
+    readable = check("read_repositories", "Can read repositories", "ok", detail)
+    if ignored:
+        readable = check(
+            "read_repositories",
+            "Can read repositories",
+            "warn",
+            f"No valid scope. {ignored} entries ignored (invalid owner/repo).",
+            "Use `owner/repo` for repositories and a plain name for organizations, separated by commas.",
+        )
+    return [
+        check("gh_installed", "GitHub CLI installed", "ok", detail),
+        check("logged_in", "Signed in to GitHub", "ok", detail),
+        readable,
+        check(
+            "notifications_scope",
+            "Notifications scope",
+            "ok",
+            detail if mentioned_enabled else "Not needed: mentions are off.",
+        ),
+    ]
+
+
+def run_checks(  # noqa: PLR0913
     *,
     mentioned_enabled: bool | None,
     repos_raw: Any,
     orgs_raw: Any,
+    accounts: OwnerAccounts = (),
+    enabled: set[str] | None = None,
+    new_repos_raw: Any = None,
+    new_orgs_raw: Any = None,
+    ignore_raw: Any = None,
+    project_repos: set[str] | None = None,
     env: TokenEnvironment | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate the four checks. ``mentioned_enabled`` says whether the host has
     the ``mentioned`` source on (``None``: the host did not say); with it off or
     unknown the notifications probe is skipped."""
     env = env or SystemEnvironment()
+    repos = suggestions.parse_csv(repos_raw, suggestions.REPO_RE)
+    orgs = suggestions.parse_csv(orgs_raw, suggestions.ORG_RE)
+    ignored = _raw_count(repos_raw) - len(repos) + _raw_count(orgs_raw) - len(orgs)
+    issue_repos = suggestions.parse_csv(new_repos_raw, suggestions.REPO_RE)
+    issue_orgs = suggestions.parse_csv(new_orgs_raw, suggestions.ORG_RE)
+    project_fallback = not (issue_repos or issue_orgs or repos or orgs)
+    if project_fallback:
+        issue_repos = suggestions.eligible_project_repos(
+            project_repos or set(), suggestions.parse_csv(ignore_raw, suggestions.IGNORE_RE)
+        )
+    elif not (issue_repos or issue_orgs):
+        issue_repos, issue_orgs = repos, orgs
+    parts = suggestions.routes(
+        accounts,
+        repos,
+        orgs,
+        enabled or {"mentioned"},
+        issue_repos=issue_repos,
+        issue_orgs=issue_orgs,
+        ignored=suggestions.parse_csv(ignore_raw, suggestions.IGNORE_RE),
+    )
+    if accounts and enabled and not parts:
+        return _no_project_checks(ignored, mentioned_enabled="mentioned" in enabled)
+    if not parts or not accounts:
+        parts = [suggestions.Route(None, (), repos, orgs, enabled={"mentioned"})]
+    clients: dict[str, GitHubClient] = {}
+    failures: dict[str, GitHubAuthError] = {}
+    reports = []
     installed = env.gh_available()
-    token: str | None = None
-    failure: GitHubAuthError | None = None
-    try:
-        token, _ = resolve_token(env)
-    except GitHubAuthError as exc:
-        failure = exc
+    with contextlib.ExitStack() as stack:
+        for part in parts:
+            try:
+                clients[part.scope] = stack.enter_context(GitHubClient(suggestions.route_token(part, env)))
+            except GitHubAuthError as exc:  # noqa: PERF203 - report each failing identity
+                failures[part.scope] = exc
+        if accounts:
+            clients = suggestions.budget_clients(clients, env, stack, accounts=accounts)
+        for part in parts:
+            client = clients.get(part.scope)
+            peers = suggestions.budget_peers(part, clients) if client is not None else []
+            with refresh.suggestion_budget(part.login, peers):
+                report = _report(
+                    installed=installed,
+                    client=client,
+                    failure=failures.get(part.scope),
+                    repos=part.repos | part.issue_repos,
+                    orgs=part.orgs | part.issue_orgs,
+                    ignored=ignored,
+                    mentioned_enabled=mentioned_enabled if "mentioned" in part.enabled else False,
+                )
+                reports.append((part.login or "default", report))
+    if not accounts:
+        return reports[0][1]
+    return [_combine([(name, report[index]) for name, report in reports]) for index in range(len(reports[0][1]))]
+
+
+def _report(  # noqa: PLR0913
+    *,
+    installed: bool,
+    client: GitHubClient | None,
+    failure: GitHubAuthError | None,
+    repos: set[str],
+    orgs: set[str],
+    ignored: int,
+    mentioned_enabled: bool | None,
+) -> list[dict[str, Any]]:
     if installed:
         cli = check("gh_installed", "GitHub CLI installed", "ok")
     else:
@@ -227,8 +326,9 @@ def run_checks(
         cli = check(
             "gh_installed",
             "GitHub CLI installed",
-            "warn" if token else "fail",
-            "The `gh` command was not found." + (" A token from the environment is in use." if token else ""),
+            "warn" if client is not None else "fail",
+            "The `gh` command was not found."
+            + (" A token from the environment is in use." if client is not None else ""),
             "Install the GitHub CLI from https://cli.github.com/.",
         )
     # What the notifications check says without probing; None means it must probe.
@@ -239,7 +339,7 @@ def run_checks(
     else:
         unprobed = None
     skipped = check("notifications_scope", "Notifications scope", "warn", SKIPPED)
-    if token is None:
+    if client is None:
         fix = (
             "Install the GitHub CLI and run `gh auth login`, or set GITHUB_TOKEN."
             if isinstance(failure, NoTokenNoGhError)
@@ -251,18 +351,14 @@ def run_checks(
             check("read_repositories", "Can read repositories", "warn", SKIPPED),
             unprobed or skipped,
         ]
-    repos = suggestions.parse_csv(repos_raw, suggestions.REPO_RE)
-    orgs = suggestions.parse_csv(orgs_raw, suggestions.ORG_RE)
-    ignored = _raw_count(repos_raw) - len(repos) + _raw_count(orgs_raw) - len(orgs)
-    with GitHubClient(token) as client:
-        if _backed_off("graphql"):
-            logged_in, readable, rejected = _unverified("GitHub rate limited; will check again later.")
-        else:
-            logged_in, readable, rejected = _graphql_checks(client, repos, orgs, ignored=ignored)
-        if unprobed:
-            notifications = unprobed
-        elif rejected:
-            notifications = skipped
-        else:
-            notifications = _notifications_check(client)
+    if _backed_off("graphql"):
+        logged_in, readable, rejected = _unverified("GitHub rate limited; will check again later.")
+    else:
+        logged_in, readable, rejected = _graphql_checks(client, repos, orgs, ignored=ignored)
+    if unprobed:
+        notifications = unprobed
+    elif rejected:
+        notifications = skipped
+    else:
+        notifications = _notifications_check(client)
     return [cli, logged_in, readable, notifications]
