@@ -407,8 +407,14 @@ def _scope_terms(repos: set[str], orgs: set[str]) -> list[str]:
     return [f"repo:{repo}" for repo in sorted(repos)] + [f"org:{org}" for org in sorted(orgs)]
 
 
-def _exclusion_terms(ignored: set[str]) -> tuple[str, ...]:
-    return tuple(f"-repo:{entry}" if "/" in entry else f"-org:{entry}" for entry in sorted(ignored))
+def _exclusion_terms(ignored: set[str], accounts: OwnerAccounts = ()) -> tuple[str, ...]:
+    # A wholly ignored mapped owner has no required route or known user/org qualifier.
+    # Do not guess its type. Local ownership and ignore filters still apply before follow-up.
+    return tuple(
+        f"-repo:{entry}" if "/" in entry else f"-org:{entry}"
+        for entry in sorted(ignored)
+        if "/" in entry or account_for("github.com", entry, accounts) is None
+    )
 
 
 def _queries(base: str, terms: list[str], excludes: tuple[str, ...] = ()) -> list[str]:
@@ -602,10 +608,10 @@ def routes(  # noqa: PLR0913, C901 - keep the two independent allowlists togethe
     if enabled - {"new_issues"}:
         if not (repos or orgs):
             route("")
-            for owner, _ in accounts:
-                if not ORG_RE.fullmatch(owner.lower()):
+            for owner in sorted({owner.lower() for owner, _ in accounts} - ignored):
+                if not ORG_RE.fullmatch(owner):
                     raise ValueError("Invalid owner in GitHub account mapping")
-                route(owner).orgs.add(owner.lower())
+                route(owner).orgs.add(owner)
                 route(owner).broad = True
             route("").broad = True
         for repo in eligible_project_repos(repos, ignored):
@@ -631,7 +637,7 @@ _active_route: contextvars.ContextVar[Route | None] = contextvars.ContextVar("ro
 
 def _allowed(repo: str) -> bool:
     route = _active_route.get()
-    return route is None or route.owns(repo)
+    return route is None or (route.owns(repo) and _in_scope(repo, set(), set(), route.ignored))
 
 
 def _search_scoped(
@@ -1553,14 +1559,14 @@ def _discover(  # noqa: PLR0913 - keyword-only scope plumbing
     # discovery query @me per identity, then filter before any follow-up reads.
     route = _active_route.get()
     terms = _scope_terms(repos, orgs)
-    new_issue_excludes = _exclusion_terms(ignored or set())
+    new_issue_excludes = _exclusion_terms(ignored or set(), route.accounts if route and route.broad else ())
     excludes = new_issue_excludes
     if route and route.broad and enabled - {"mentioned", "new_issues"}:
         # Owner type is authoritative; never infer organization vs user from its name.
         if route.login is not None:
             terms = [route.owner_terms[owner] for owner in sorted(route.orgs)]
         else:
-            mandatory = tuple(f"-{route.owner_terms[owner.lower()]}" for owner, _ in route.accounts)
+            mandatory = tuple(f"-{term}" for term in route.owner_terms.values())
             excludes = mandatory + excludes
     items = _authored(client, enabled, terms, excludes)
     items += _review_side(
@@ -2827,7 +2833,9 @@ def _classify_mapped_owners(
         name = owner.lower()
         if name in terms:
             continue
-        session = by_login[account_for("github.com", owner, accounts)]
+        session = by_login.get(account_for("github.com", owner, accounts))
+        if session is None or not session.part.broad or name not in session.part.orgs:
+            continue
         with session.active(clients):
             terms[name] = _owner_term(session.client, name)
     for session in sessions:
