@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from dataclasses import field as group_field
+from dataclasses import dataclass
 from urllib.parse import urlparse
 from collections.abc import Callable
 
@@ -841,17 +843,93 @@ def _stack_prompt(
     return _fitted(head + url_text + ".", reads, deliverable, boundary)
 
 
+MAX_WIRE_MEMBERS = 500
+
+
+@dataclass
+class MemberGrouping:
+    """Snapshot-local output; neither the group nor a sibling is an item identity."""
+
+    groups: list[dict[str, list[str]]] = group_field(default_factory=list)
+    omitted: list[tuple[str, int]] = group_field(default_factory=list)
+
+    def capacity_detail(self) -> str:
+        """Bounded, human-readable overflow information for the provider check."""
+        if not self.omitted:
+            return ""
+        count = len(self.omitted)
+        total = sum(size for _, size in self.omitted)
+        summary = f"{count} card(s) ({total} members) deferred by the 500-member limit."
+        examples = ", ".join(
+            f"{ref} ({size})" for ref, size in sorted(self.omitted, key=lambda row: row[1] <= MAX_WIRE_MEMBERS)[:5]
+        )
+        more = f", and {count - 5} more" if count > 5 else ""
+        return f"{summary} {examples}{more}."
+
+
+def _anchor_order(items: list[dict[str, Any]], indices: list[int]) -> list[int]:
+    """The historical anchor tiers, keeping rank within each tier."""
+
+    def tier(index: int) -> int:
+        criterion = items[index]["criterion"]
+        return 0 if criterion in AUTHORED_CRITERIA else 1 if criterion == "assigned_issues" else 2
+
+    return sorted(indices, key=lambda index: (tier(index), index))
+
+
+def _pack_member_groups(
+    items: list[dict[str, Any]],
+    limit: int,
+    limits: dict[str, int | None],
+    viewer_login: str | None,
+    grouping: MemberGrouping,
+) -> list[dict[str, Any]]:
+    """Admit whole ranked cards; return their real, individually actionable members in rank order."""
+    groups = _stack_groups(items)
+    covered = {index for group in groups for index in group}
+    cards = sorted([*groups, *([i] for i in range(len(items)) if i not in covered)], key=min)
+    counts: dict[tuple[str, str], int] = {}
+    kept: set[int] = set()
+    accepted_cards = 0
+    grouping.groups.clear()
+    grouping.omitted.clear()
+    for indices in cards:
+        if accepted_cards >= limit:
+            break
+        if len(kept) + len(indices) > MAX_WIRE_MEMBERS:
+            grouping.omitted.append((items[min(indices)]["source_ref"], len(indices)))
+            continue
+        needs: dict[tuple[str, str], int] = {}
+        if viewer_login is not None:
+            for index in indices:
+                item = items[index]
+                cat = _categorize_item(item, viewer_login)
+                if (limits.get(cat) or 0) > 0:
+                    key = (item["variables"]["repo"], cat)
+                    needs[key] = needs.get(key, 0) + 1
+        if any(counts.get(key, 0) + amount > (limits.get(key[1]) or 0) for key, amount in needs.items()):
+            continue
+        for key, amount in needs.items():
+            counts[key] = counts.get(key, 0) + amount
+        kept.update(indices)
+        accepted_cards += 1
+        if len(indices) > 1:
+            grouping.groups.append(
+                {
+                    "member_ids": [items[i]["id"] for i in _group_order(items, indices)],
+                    "anchor_order": [items[i]["id"] for i in _anchor_order(items, indices)],
+                }
+            )
+    return [item for index, item in enumerate(items) if index in kept]
+
+
 def _anchor_index(items: list[dict[str, Any]], indices: list[int]) -> int:
     """The member whose identity the card shows.
 
     The best-ranked own PR first (a session binds to a pull request URL), then the best-ranked
     assigned issue, else the best-ranked member.
     """
-    for tier in (AUTHORED_CRITERIA, ("assigned_issues",)):
-        own = [index for index in indices if items[index]["criterion"] in tier]
-        if own:
-            return min(own)
-    return min(indices)
+    return _anchor_order(items, indices)[0]
 
 
 def _merge_stacks(items: list[dict[str, Any]], viewer_login: str | None = None) -> list[dict[str, Any]]:
