@@ -982,6 +982,7 @@ def test_the_declared_api_version_matches_the_manifest():
     # The manifest has to declare the level that accepts `author`, or the field never ships.
     assert _manifest_api_version() >= suggestions.AUTHOR_API_VERSION
     assert _manifest_api_version() >= suggestions.PREVIOUS_IDS_API_VERSION
+    assert _manifest_api_version() >= suggestions.MEMBER_GROUPS_API_VERSION
 
 
 def _authored_items():
@@ -5038,3 +5039,370 @@ def test_broad_default_uses_owner_type_from_authorized_mapped_client(monkeypatch
     assert public.owner_calls == []
     assert "is:open is:issue assignee:@me -user:acme" in public.queries
     assert "is:open is:issue assignee:@me user:acme" in team.queries
+
+
+def test_member_groups_keep_rank_order_and_payloads_when_anchor_swaps(monkeypatch):
+    base, top = _stacked_pair()
+    snapshots = []
+    for order in ([base, top], [top, base], [base, top]):
+        grouped = suggestions.MemberGrouping()
+        items = _fetch_items(
+            monkeypatch,
+            FakeClient({" review-requested:@me": order}),
+            enabled={"review_requested"},
+            repos_raw="",
+            orgs_raw="",
+            member_grouping=grouped,
+        )
+        assert [item["source_url"] for item in items] == [row["url"] for row in order]
+        ids = [_rr_id(row["url"]) for row in order]
+        assert [item["id"] for item in items] == ids
+        assert grouped.groups == [
+            {"member_ids": [_rr_id(base["url"]), _rr_id(top["url"])], "anchor_order": ids},
+        ]
+        for item, peer in zip(items, reversed(items), strict=True):
+            assert item["source_url"] in item["draft"]["prompt"]
+            assert peer["source_url"] not in item["draft"]["prompt"]
+            assert "previous_ids" not in item
+            assert not ({"stack", "_scope", "_viewer", "_member_categories"} & item.keys())
+        snapshots.append({item["id"]: item for item in items})
+    # The host trigger matches the member payload, not the snapshot order.
+    assert snapshots[0] == snapshots[1] == snapshots[2]
+
+
+def test_member_groups_split_and_new_review_phase_without_aliasing(monkeypatch):
+    base, top = _stacked_pair()
+    grouped = suggestions.MemberGrouping()
+    kwargs = {"enabled": {"review_requested", "re_review"}, "repos_raw": "", "orgs_raw": "", "member_grouping": grouped}
+    items = _fetch_items(monkeypatch, FakeClient({" review-requested:@me": [base, top]}), **kwargs)
+    assert len(grouped.groups) == 1
+    old = {item["source_url"]: item["id"] for item in items}
+    split = {**top, "baseRefName": "main"}
+    items = _fetch_items(monkeypatch, FakeClient({" review-requested:@me": [base, split]}), **kwargs)
+    assert not grouped.groups
+    assert {item["source_url"]: item["id"] for item in items} == old
+    again = {
+        **top,
+        "reviewRequests": {"nodes": []},
+        "reviews": {"nodes": [_review("me", "APPROVED", "old")], "pageInfo": PAGE_DONE},
+    }
+    items = _fetch_items(
+        monkeypatch,
+        FakeClient({" review-requested:@me": [base], "reviewed-by:@me": [again]}),
+        **kwargs,
+    )
+    by_url = {item["source_url"]: item for item in items}
+    assert by_url[base["url"]]["id"] == old[base["url"]]
+    assert by_url[top["url"]]["id"] != old[top["url"]]
+    assert by_url[top["url"]]["criterion"] == "re_review"
+    assert grouped.groups[0]["anchor_order"][0] == by_url[top["url"]]["id"]
+    assert all("previous_ids" not in item for item in items)
+
+
+def _member_pr(number, *, head=None, base="main"):
+    return _pr(
+        number=number,
+        url=f"https://github.com/acme/widgets/pull/{number}",
+        headRefName=head or f"feature-{number}",
+        baseRefName=base,
+    )
+
+
+def test_member_groups_pack_whole_cards_and_continue_at_capacity(monkeypatch):
+    rows = [_member_pr(number) for number in range(1, 500)]
+    rows += [_member_pr(500), _member_pr(501, base="feature-500"), _member_pr(502)]
+    grouped = suggestions.MemberGrouping()
+    items = _fetch_items(
+        monkeypatch,
+        FakeClient({" review-requested:@me": rows}),
+        enabled={"review_requested"},
+        repos_raw="",
+        orgs_raw="",
+        limit_raw=500,
+        member_grouping=grouped,
+    )
+    assert [int(item["variables"]["pr_number"]) for item in items] == [*range(1, 500), 502]
+    assert not grouped.groups
+    assert grouped.omitted == [("acme/widgets#500", 2)]
+    assert "500-member limit" in grouped.capacity_detail()
+
+
+def test_member_groups_defer_oversized_stack_without_truncating(monkeypatch):
+    rows = [_member_pr(number, base=f"feature-{number - 1}" if number > 1 else "main") for number in range(1, 502)]
+    rows.append(_member_pr(502))
+    grouped = suggestions.MemberGrouping()
+    items = _fetch_items(
+        monkeypatch,
+        FakeClient({" review-requested:@me": rows}),
+        enabled={"review_requested"},
+        repos_raw="",
+        orgs_raw="",
+        limit_raw=1,
+        member_grouping=grouped,
+    )
+    assert [item["variables"]["pr_number"] for item in items] == ["502"]
+    assert not grouped.groups
+    assert grouped.omitted == [("acme/widgets#1", 501)]
+    assert "501 members" in grouped.capacity_detail()
+
+
+def test_member_groups_charge_category_caps_per_member(monkeypatch):
+    base, top = _stacked_pair()
+    singleton = _member_pr(50)
+    grouped = suggestions.MemberGrouping()
+    items = _fetch_items(
+        monkeypatch,
+        FakeClient({" review-requested:@me": [base, top, singleton]}),
+        enabled={"review_requested"},
+        repos_raw="",
+        orgs_raw="",
+        limit_raw=1,
+        limit_others=1,
+        viewer_login="me",
+        member_grouping=grouped,
+    )
+    assert [item["variables"]["pr_number"] for item in items] == ["50"]
+    assert not grouped.groups
+    assert not grouped.omitted
+
+
+def test_member_grouping_uses_no_cross_account_reference(monkeypatch):
+    rows = _stacked_pair()
+    items = _discover(FakeClient({" review-requested:@me": list(rows)}), {"review_requested"})
+    items[0]["_scope"] = "account-A"
+    items[1]["_scope"] = "account-B"
+    grouped = suggestions.MemberGrouping()
+    assert grouping._pack_member_groups(items, 2, {}, None, grouped) == items
+    assert not grouped.groups
+
+
+def test_member_grouping_rpc_warns_and_clears_capacity_without_rechecking(monkeypatch):
+    state = {"member_grouping": True}
+    calls = []
+    runtime = main.Runtime(send=lambda _m: None)
+    runtime.call_host = _host(
+        sources={"sources": [{"criterion": "review_requested", "enabled": True}]},
+        projects={"projects": []},
+        settings=state,
+        calls=calls,
+    )
+    monkeypatch.setattr(main.checks, "run_checks", lambda **_kw: [{"id": "setup", "label": "Setup", "status": "ok"}])
+    runtime._publish_checks()
+    base, top = _stacked_pair()
+    monkeypatch.setattr(
+        suggestions, "GitHubClient", lambda _token: _Ctx(FakeClient({" review-requested:@me": [base, top]}))
+    )
+    monkeypatch.setattr(suggestions, "resolve_token", lambda _env: ("t", "env"))
+    monkeypatch.setattr(grouping, "MAX_WIRE_MEMBERS", 1)
+    runtime._refresh_suggestions()
+    wire = [params for method, params in calls if method == main.SUGGESTIONS_SET][-1]
+    assert wire == {"items": [], "groups": []}
+    report = [params["checks"] for method, params in calls if method == main.SUGGESTIONS_CHECKS_SET][-1]
+    assert [check["id"] for check in report] == ["setup", "suggestions_capacity"]
+    assert "acme/widgets#42 (2)" in report[-1]["detail"]
+    monkeypatch.setattr(grouping, "MAX_WIRE_MEMBERS", 500)
+    runtime._refresh_suggestions()
+    wire = [params for method, params in calls if method == main.SUGGESTIONS_SET][-1]
+    assert len(wire["items"]) == 2
+    assert len(wire["groups"]) == 1
+    assert calls[-1] == (main.SUGGESTIONS_CHECKS_SET, {"checks": [{"id": "setup", "label": "Setup", "status": "ok"}]})
+    state["member_grouping"] = False
+    runtime._refresh_suggestions()
+    wire = [params for method, params in calls if method == main.SUGGESTIONS_SET][-1]
+    assert set(wire) == {"items"}
+    assert len(wire["items"]) == 1
+    assert all(row["url"] in wire["items"][0]["draft"]["prompt"] for row in [base, top])
+
+
+def test_member_grouping_requested_below_api_is_rejected(monkeypatch):
+    calls, sent = [], []
+    runtime = main.Runtime(send=sent.append)
+    runtime.call_host = _host(
+        sources={"sources": [{"criterion": "review_requested", "enabled": True}]},
+        settings={"member_grouping": True},
+        calls=calls,
+    )
+    monkeypatch.setattr(suggestions, "DECLARED_API_VERSION", 75)
+    monkeypatch.setattr(suggestions, "fetch_suggestions", lambda **_kw: pytest.fail("fetched unsupported groups"))
+    runtime._refresh_suggestions()
+    assert main.SUGGESTIONS_SET not in [method for method, _params in calls]
+    assert sent[-1]["method"] == main.SUGGESTIONS_ERROR
+    assert "API 76" in sent[-1]["params"]["message"]
+
+
+def test_member_grouping_upgrade_changes_old_group_draft_not_member_identity(monkeypatch):
+    reviews = {"nodes": [_review("rev", "CHANGES_REQUESTED")], "pageInfo": PAGE_DONE}
+    rows = [
+        _authored_pr(number=42, url="https://github.com/acme/widgets/pull/42", headRefName="part-1", reviews=reviews),
+        _authored_pr(
+            number=43,
+            url="https://github.com/acme/widgets/pull/43",
+            headRefName="part-2",
+            baseRefName="part-1",
+            reviews=reviews,
+        ),
+    ]
+    kwargs = {"enabled": {"changes_requested"}, "repos_raw": "", "orgs_raw": ""}
+    [old_anchor] = _fetch_items(monkeypatch, FakeClient({" author:@me": rows}), **kwargs)
+    grouped = suggestions.MemberGrouping()
+    members = _fetch_items(
+        monkeypatch,
+        FakeClient({" author:@me": rows}),
+        member_grouping=grouped,
+        **kwargs,
+    )
+    by_id = {item["id"]: item for item in members}
+    anchor = by_id[old_anchor["id"]]
+    assert anchor["source_url"] == old_anchor["source_url"]
+    assert anchor["previous_ids"] == old_anchor["previous_ids"]
+    assert anchor["draft"] != old_anchor["draft"]
+    for item in members:
+        assert item["previous_ids"] == [
+            hashlib.sha256(f"{criterion}:{item['source_url']}".encode()).hexdigest()[:24]
+            for criterion in (*suggestions.AUTHORED_CRITERIA, "mentioned")
+        ]
+    aliases = [alias for item in members for alias in item["previous_ids"]]
+    assert len(aliases) == len(set(aliases)) == 10
+    assert set(aliases).isdisjoint(by_id)
+
+
+def test_member_grouping_routes_do_not_merge_cross_account_references(monkeypatch):
+    target = _issue(number=7, body="Independent mapped report")
+    other = _issue(
+        number=8,
+        url="https://github.com/other/demo/issues/8",
+        repository={"nameWithOwner": "other/demo"},
+        body="See acme/widgets#7",
+    )
+    sibling = _issue(number=9, url="https://github.com/acme/widgets/issues/9", body="See #7")
+    team = _RoutedClient({"assignee:@me": [target, sibling, other]})
+    default = _RoutedClient({"assignee:@me": [other, target, sibling]})
+    monkeypatch.setattr(suggestions, "GitHubClient", {"mapped-fixture": team, "public-fixture": default}.__getitem__)
+    grouped = suggestions.MemberGrouping()
+    items = suggestions.fetch_suggestions(
+        enabled={"assigned_issues"},
+        accounts=(("ACME", "Team"),),
+        repos_raw="",
+        orgs_raw="",
+        env=_SuggestionEnv(),
+        member_grouping=grouped,
+    )
+    assert {item["source_url"] for item in items} == {target["url"], sibling["url"], other["url"]}
+    assert len(grouped.groups) == 1
+    assert set(grouped.groups[0]["member_ids"]) == {
+        suggestions._item_id("assigned_issues", target["url"]),
+        suggestions._item_id("assigned_issues", sibling["url"]),
+    }
+    assert all("_scope" not in item and "_viewer" not in item for item in items)
+
+
+def test_capacity_warning_retries_after_host_rejects_check_without_refetching_checks(monkeypatch):
+    state = {"member_grouping": True}
+    calls = []
+    runtime = main.Runtime(send=lambda _m: None)
+    host = _host(
+        sources={"sources": [{"criterion": "review_requested", "enabled": True}]},
+        settings=state,
+        calls=calls,
+    )
+    accepted = []
+
+    def call(method, params, timeout=None):
+        answer = host(method, params, timeout)
+        if method == main.SUGGESTIONS_CHECKS_SET and any(c["id"] == "suggestions_capacity" for c in params["checks"]):
+            accepted.append(params)
+            return {"ok": len(accepted) > 1}
+        return answer
+
+    runtime.call_host = call
+    probes = []
+    monkeypatch.setattr(main.checks, "run_checks", lambda **_kw: probes.append(True) or [])
+    runtime._publish_checks()
+
+    def fetch(**kwargs):
+        kwargs["member_grouping"].omitted.append(("acme/widgets#42", 501))
+        return []
+
+    monkeypatch.setattr(suggestions, "fetch_suggestions", fetch)
+    runtime._refresh_suggestions()
+    runtime._refresh_suggestions()
+    runtime._refresh_suggestions()
+    assert len(accepted) == 2
+    assert accepted[0] == accepted[1]
+    assert probes == [True]
+
+
+def test_grouped_caps_require_the_viewer_and_keep_last_snapshot_on_failure(monkeypatch):
+    state = {"member_grouping": True, "suggestion_limit_others": 1}
+    calls, sent = [], []
+    runtime = main.Runtime(send=sent.append)
+    runtime.call_host = _host(
+        sources={"sources": [{"criterion": "review_requested", "enabled": True}]},
+        settings=state,
+        calls=calls,
+    )
+    base, top = _stacked_pair()
+    rows = [base, top, _member_pr(50)]
+    login = {"value": "me"}
+    monkeypatch.setattr(
+        suggestions,
+        "GitHubClient",
+        lambda _token: _Ctx(FakeClient({" review-requested:@me": rows}, login=login["value"])),
+    )
+    monkeypatch.setattr(suggestions, "resolve_token", lambda _env: ("t", "env"))
+    runtime._refresh_suggestions()
+    [accepted] = [params for method, params in calls if method == main.SUGGESTIONS_SET]
+    assert [item["variables"]["pr_number"] for item in accepted["items"]] == ["50"]
+    login["value"] = ""
+    runtime._refresh_suggestions()
+    assert [params for method, params in calls if method == main.SUGGESTIONS_SET] == [accepted]
+    assert sent[-1]["method"] == main.SUGGESTIONS_ERROR
+    assert "invalid viewer" in sent[-1]["params"]["message"]
+    # The legacy best-effort category lookup remains unchanged.
+    state["member_grouping"] = False
+    runtime._refresh_suggestions()
+    legacy = [params for method, params in calls if method == main.SUGGESTIONS_SET][-1]
+    assert set(legacy) == {"items"}
+    assert len(legacy["items"]) == 2
+
+
+def test_startup_sends_combined_capacity_checks_and_retries_rejection_without_probes(monkeypatch):
+    state = {"member_grouping": True}
+    runtime = main.Runtime(send=lambda _m: None, stdin=iter(()))
+    host = _host(
+        sources={"sources": [{"criterion": "review_requested", "enabled": True}]},
+        settings=state,
+    )
+    reports = []
+
+    def call(method, params, timeout=None):
+        if method == main.SUGGESTIONS_CHECKS_SET:
+            reports.append(params["checks"])
+            return {"ok": len(reports) > 1}
+        return host(method, params, timeout)
+
+    runtime.call_host = call
+    monkeypatch.setattr(runtime, "list_sessions", lambda *_a, **_kw: None)
+    monkeypatch.setattr(runtime, "run_refresh", lambda *_a, **_kw: None)
+    monkeypatch.setattr(runtime, "resolve_chip_flags", frozenset)
+    monkeypatch.setattr(runtime, "resolve_ignore_submodules", lambda: True)
+    monkeypatch.setattr(runtime, "resolve_required_checks_only", lambda: False)
+    monkeypatch.setattr(runtime, "_setting_bool", lambda *_a, **_kw: True)
+    monkeypatch.setattr(runtime, "resolve_interval", lambda: 0)
+    probes = []
+    setup = {"id": "setup", "label": "Setup", "status": "ok"}
+    monkeypatch.setattr(main.checks, "run_checks", lambda **_kw: probes.append(True) or [setup])
+
+    def fetch(**kwargs):
+        kwargs["member_grouping"].omitted.append(("acme/widgets#42", 501))
+        return []
+
+    monkeypatch.setattr(suggestions, "fetch_suggestions", fetch)
+    runtime.run()
+    assert len(reports) == 1
+    assert [check["id"] for check in reports[0]] == ["setup", "suggestions_capacity"]
+    assert probes == [True]
+    runtime._refresh_suggestions()
+    runtime._refresh_suggestions()
+    assert reports == [reports[0], reports[0]]
+    assert probes == [True]

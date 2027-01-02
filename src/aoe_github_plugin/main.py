@@ -75,6 +75,7 @@ SUGGESTION_SETTING_KEYS = (
     "suggestion_ignore",
     "suggestion_suppress_decided_reviews",
     "suggestion_limit",
+    "member_grouping",
     "suggestion_limit_mine",
     "suggestion_limit_others",
     "suggestion_limit_issue",
@@ -330,6 +331,9 @@ class Runtime:
         self._starting_up = False
         self._suggestions_refresh_due = False
         self._checks_due = False
+        self._suggestion_setup_checks: list[dict[str, Any]] = []
+        self._suggestion_capacity_detail = ""
+        self._suggestion_capacity_pending = False
         # Explicit pane actions are deferred to the main loop, not run while a
         # blocking call_host() is waiting for its own reply. Never retry a send
         # without an explicit new click; an ambiguous timeout may have delivered.
@@ -1073,6 +1077,7 @@ class Runtime:
         report ``suggestions.error`` and let the host keep its last good snapshot."""
         if self.stopped:
             return
+        member_grouping: suggestions.MemberGrouping | None = None
         try:
             enabled = self._enabled_criteria()
             if enabled is None:
@@ -1088,7 +1093,9 @@ class Runtime:
                 limit_mine = settings.get("suggestion_limit_mine", suggestions.DEFAULT_CATEGORY_LIMIT)
                 limit_others = settings.get("suggestion_limit_others", suggestions.DEFAULT_CATEGORY_LIMIT)
                 limit_issue = settings.get("suggestion_limit_issue", suggestions.DEFAULT_CATEGORY_LIMIT)
+                member_grouping = suggestions.requested_member_grouping(settings.get("member_grouping"))
                 items = suggestions.fetch_suggestions(
+                    member_grouping=member_grouping,
                     accounts=accounts,
                     enabled=enabled,
                     repos_raw=settings["suggestion_repositories"],
@@ -1115,11 +1122,23 @@ class Runtime:
                 {"message": suggestions.clamp(str(exc) or type(exc).__name__, suggestions.ERROR_BYTES)},
             )
             return
-        result = self.call_host(SUGGESTIONS_SET, {"items": items})
+        params: dict[str, Any] = {"items": items}
+        if member_grouping is not None:
+            params["groups"] = member_grouping.groups
+        result = self.call_host(SUGGESTIONS_SET, params)
         if not isinstance(result, dict) or result.get("ok") is not True:
             # The host validates the whole snapshot and drops it on one bad item; surface that.
             logging.getLogger(__name__).warning("host did not accept the suggestions snapshot: %r", result)
             self._send_suggestions(SUGGESTIONS_ERROR, {"message": "The host rejected the suggestions snapshot"})
+            return
+        detail = member_grouping.capacity_detail() if member_grouping is not None else ""
+        if detail != self._suggestion_capacity_detail:
+            self._suggestion_capacity_detail = detail
+            self._suggestion_capacity_pending = True
+        # Startup computes the other checks just after discovery. Do not replace
+        # them with a capacity-only report before that combined publication.
+        if self._suggestion_capacity_pending and not self._starting_up:
+            self._send_setup_checks()
 
     def _publish_checks(self) -> None:
         """Evaluate the setup checks and replace the host's list; if the
@@ -1156,9 +1175,26 @@ class Runtime:
             logging.getLogger(__name__).warning("setup checks failed", exc_info=True)
             detail = str(exc) or type(exc).__name__
             report = [checks.check("checks_error", "Setup checks could not run", "fail", detail, "See the worker log.")]
+        self._suggestion_setup_checks = report
+        self._send_setup_checks()
+
+    def _send_setup_checks(self) -> None:
+        report = list(self._suggestion_setup_checks)
+        if self._suggestion_capacity_detail:
+            report.append(
+                checks.check(
+                    "suggestions_capacity",
+                    "Grouped suggestion capacity",
+                    "warn",
+                    self._suggestion_capacity_detail,
+                    "Reduce the repository scope or wait for members to leave the stack.",
+                )
+            )
         result = self.call_host(SUGGESTIONS_CHECKS_SET, {"checks": report})
         if not isinstance(result, dict) or result.get("ok") is not True:
             logging.getLogger(__name__).warning("host did not accept the setup checks: %r", result)
+        else:
+            self._suggestion_capacity_pending = False
 
     def _service_ticks(self) -> None:
         """Run a pending explicit pane action and whichever refresh is due: an

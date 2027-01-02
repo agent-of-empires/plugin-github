@@ -43,6 +43,7 @@ from aoe_github_plugin.errors import RateLimitedError
 from aoe_github_plugin.errors import InsufficientScopeError
 from aoe_github_plugin.grouping import STACK_KEY
 from aoe_github_plugin.grouping import _MEMBER_CATEGORIES_KEY
+from aoe_github_plugin.grouping import MemberGrouping
 from aoe_github_plugin.grouping import _body_links
 from aoe_github_plugin.grouping import _stack_info
 from aoe_github_plugin.grouping import _merge_stacks
@@ -54,6 +55,7 @@ from aoe_github_plugin.grouping import _canonical_sources
 from aoe_github_plugin.grouping import _node_link_sources
 from aoe_github_plugin.grouping import _canonical_identity
 from aoe_github_plugin.grouping import _links_from_sources
+from aoe_github_plugin.grouping import _pack_member_groups
 from aoe_github_plugin.suggestion_common import _PROMPTS
 from aoe_github_plugin.suggestion_common import UNTRUSTED
 from aoe_github_plugin.suggestion_common import PROMPT_BYTES
@@ -88,7 +90,8 @@ AUTHOR_API_VERSION = 33
 PREVIOUS_IDS_API_VERSION = 75
 # Mirrors `api_version` in aoe-plugin.toml (a test keeps the two in step). Keep
 # the payload gates so a lower declared level omits unsupported fields.
-DECLARED_API_VERSION = 75
+MEMBER_GROUPS_API_VERSION = 76
+DECLARED_API_VERSION = 76
 # Default per-category cap used when the setting is missing or invalid.
 DEFAULT_CATEGORY_LIMIT = 500
 # Allowlist grammar, so a setting can never smuggle extra search qualifiers.
@@ -1891,6 +1894,34 @@ def _validate(
     return [item for item in items if id(item) in retained]
 
 
+def requested_member_grouping(value: Any) -> MemberGrouping | None:
+    if value is not True:
+        return None
+    if DECLARED_API_VERSION < MEMBER_GROUPS_API_VERSION:
+        raise RuntimeError("Member grouping requires host API 76")
+    return MemberGrouping()
+
+
+def _finalize_suggestions(  # noqa: PLR0913 - share discovery; the legacy output stays unchanged
+    *,
+    sessions: list[_Session],
+    ranked: list[dict[str, Any]],
+    clients: dict[str, GitHubClient],
+    limit: int,
+    category_limits: dict[str, int | None],
+    member_grouping: MemberGrouping | None,
+) -> list[dict[str, Any]]:
+    resolved_viewer = next((s.login for s in sessions if s.login is not None), None)
+    if member_grouping is not None:
+        # Packing can skip a large card and admit a later singleton; the legacy
+        # early cut would hide such candidates. Revalidate each before packaging.
+        revalidated = _validate(sessions, ranked, mentions=False, clients=clients)
+        return _pack_member_groups(revalidated, limit, category_limits, resolved_viewer, member_grouping)
+    revalidated = _validate(sessions, _cut_slots(ranked, limit), mentions=False, clients=clients)
+    kept = _merge_stacks(revalidated, resolved_viewer)[:limit]
+    return _apply_category_limits(kept, category_limits, resolved_viewer) if resolved_viewer is not None else kept
+
+
 def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings plumbing
     *,
     enabled: set[str],
@@ -1909,6 +1940,7 @@ def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings p
     new_orgs_raw: Any = None,
     suppress_decided_reviews_raw: Any = None,
     accounts: OwnerAccounts = (),
+    member_grouping: MemberGrouping | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch the enabled criteria only, ranked in provider order, deduplicated by source.
 
@@ -1926,6 +1958,9 @@ def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings p
     """
     enabled = set(enabled) & set(CRITERIA)
     if not enabled:
+        if member_grouping is not None:
+            member_grouping.groups.clear()
+            member_grouping.omitted.clear()
         return []
     repos = parse_csv(repos_raw, REPO_RE)
     orgs = parse_csv(orgs_raw, ORG_RE)
@@ -1963,7 +1998,11 @@ def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings p
                 route_viewer = _ViewerLogin(session.client)
                 session.login = viewer_login if part.login is None else None
                 if session.login is None and needs_viewer:
-                    session.login = route_viewer() if accounts else _try_viewer(route_viewer)
+                    # Grouped mode admits whole cards against per-member caps. Do not
+                    # silently drop those caps when the viewer's identity is unknown.
+                    session.login = (
+                        route_viewer() if accounts or member_grouping is not None else _try_viewer(route_viewer)
+                    )
                 discovered = _discover(
                     session.client,
                     enabled=part.enabled,
@@ -1985,11 +2024,14 @@ def fetch_suggestions(  # noqa: PLR0913, C901, PLR0915 - keyword-only settings p
                     items.append(item)
         ranked = _rank(items, repos=repos, orgs=orgs, issue_repos=issue_repos, issue_orgs=issue_orgs, ignored=ignored)
         ranked = _validate(sessions, ranked, mentions=True, clients=clients)
-        revalidated = _validate(sessions, _cut_slots(ranked, limit), mentions=False, clients=clients)
-        resolved_viewer = next((s.login for s in sessions if s.login is not None), None)
-        kept = _merge_stacks(revalidated, resolved_viewer)[:limit]
-        if resolved_viewer is not None:
-            kept = _apply_category_limits(kept, category_limits, resolved_viewer)
+        kept = _finalize_suggestions(
+            sessions=sessions,
+            ranked=ranked,
+            clients=clients,
+            limit=limit,
+            category_limits=category_limits,
+            member_grouping=member_grouping,
+        )
     for item in kept:
         # Grouping data has done its job; the host rejects a key it does not know.
         item.pop(STACK_KEY, None)

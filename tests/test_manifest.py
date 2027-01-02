@@ -233,19 +233,19 @@ def _aoe_version_matches(req: str, host: str) -> bool:
 
 
 def test_aoe_version_admits_the_prerelease_host_that_ships_this_api_version():
-    # A plugin has to be able to ride the prerelease host: the nightly built on
-    # 1.31.0 can carry API 75 before any stable release does, so the floor
-    # names that base stable. Naming an unreleased 1.32.0 (or a bare nightly
-    # prerelease) would exclude it and the host change could not ship with the
-    # plugin that depends on it.
+    # Stable 1.32.0 has API 75. Its development nightly can carry API 76.
     req = _manifest()["aoe_version"]
-    assert _aoe_version_matches(req, "1.31.1-nightly.20261227"), req
-    # The version range alone admits 1.31.0, but its API 74 must reject this manifest.
-    assert _aoe_version_matches(req, "1.31.0"), req
-    assert _manifest()["api_version"] == suggestions.PREVIOUS_IDS_API_VERSION == 75
-    # Still bounded on both sides: below the floor and past the tested major.
-    assert not _aoe_version_matches(req, "1.30.9"), req
+    assert _aoe_version_matches(req, "1.32.1-nightly.20270101"), req
+    assert _aoe_version_matches(req, "1.32.0"), req
+    assert _manifest()["api_version"] == suggestions.MEMBER_GROUPS_API_VERSION == 76
+    assert not _aoe_version_matches(req, "1.31.9"), req
     assert not _aoe_version_matches(req, "2.0.0"), req
+
+
+def test_member_grouping_is_opt_in():
+    setting = next(s for s in _manifest()["settings"] if s["key"] == "member_grouping")
+    assert setting["type"] == "boolean"
+    assert setting["default"] is False
 
 
 def test_owner_accounts_leaves_the_item_id_key_undeclared():

@@ -81,12 +81,13 @@ invoke this action. Existing pane buttons are read-only in the terminal.
 
 ### GitHub suggestions
 
-On an Agent of Empires host with SDK API 75 or later, this plugin publishes
-host-managed suggested sessions, independent of AoE sessions. API 75 is not in
-stable AoE 1.31.0 (API 74), which refuses this manifest. The `>=1.31.0` version
-floor admits a `1.31.1-nightly.*` preflight carrying API 75 because the host
-matches nightlies as the stable version they build on; the separate hard API
-check still rejects hosts that do not support 75. Each source below is
+On an Agent of Empires host with SDK API 76 and the member-group contract, this plugin publishes
+host-managed suggested sessions, independent of AoE sessions. Stable AoE 1.32.0
+supports API 75 and refuses this manifest. The `>=1.32.0` version floor admits
+a `1.32.1-nightly.*` preflight carrying API 76 because the host matches nightlies
+as the stable version they build on; the separate hard API check rejects older
+hosts. This change must not be merged or released until a compatible host with
+the member-group contract is available. Each source below is
 one criterion declared in the manifest's `[suggestions]` block. The host owns the
 per-profile on/off switch for every criterion. Before each discovery the worker
 asks the host which are on and makes no GitHub request for one that is off; if
@@ -161,10 +162,8 @@ auto-start state and session links, deleting the previous IDs' state. Initial
 reviews and re-reviews do not alias each other: a fresh review must not inherit
 a prior phase's once-only state. An ordinary PR carries five legacy hashes and
 an issue carries three, below the host's 32-alias limit. A group can form or split through ordinary body references, so co-membership
-is not proof of shared identity, even within a stack. Rank changes that select
-a different anchor do not migrate state between members; that needs a distinct,
-persistent group identity or a host contract that distinguishes group and member
-state. Its `reason` lists
+is not proof of shared identity, even within a stack. Rank changes that select a different anchor do not migrate state
+between members. This is the default, legacy presentation mode. Its `reason` lists
 the group's members (a stack base upward)
 and its draft prompt carries every member's URL and requirement in that order,
 shortening the URL list rather than the draft-only boundary if the group is too
@@ -178,6 +177,30 @@ Every member is revalidated before the card is assembled, so a member that merge
 closed meanwhile drops out alone and the rest still publish. Only items that
 matched an enabled criterion are grouped, so a missing intermediate PR splits a
 branch-lineage stack (a native stack keeps it together). Draft PRs are not suggested, so they never join a card.
+
+**Opt-in member grouping (`member_grouping`, off by default, API 76).**
+The same stacks and linked groups retain one card but publish each member as
+its own actionable item with its own URL, criterion, review phase, historical
+aliases and individual draft. Group metadata gives presentation order and
+anchor priority, not a persistent identity. Grouped items are manual-start
+only; an ungrouped item still follows its source's ordinary auto-start
+setting. Dismissals, auto-start history and Session links remain keyed to
+the member and review phase. A pure rank change does not change the member
+payload or transfer state. Changing from the old combined draft to the
+individual draft can make a trigger-scoped dismissal reappear once; that is
+a real change to the item, not a rename. We do not infer sibling links or
+auto-start history from an existing combined-draft Session.
+
+The worker revalidates the candidates before packing cards in rank order,
+within the account route that discovered each member. The card limit remains
+`suggestion_limit` and per-repository category caps count every member.
+Each published member consumes one of the host's 500 item slots. Group
+references consume no additional slots. If a whole card cannot fit, it is
+deferred and a later smaller card can use the remaining slots. A stack
+larger than 500 is deferred in full, never truncated. The provider reports
+capacity omissions (card and member counts and examples with sizes) in its
+setup checks. No extra partial snapshot is sent. The legacy mode retains
+its original grouping and cut behavior.
 
 Scope: `suggestion_repositories` (comma-separated `owner/repo`) and
 `suggestion_organizations` restrict the personal criteria, i.e. every criterion
@@ -220,11 +243,12 @@ on an older commit does not count, and a dismissed review covers nothing. A pull
 request that is merely conflict-free or green is still suggested, because
 neither means anyone reviewed it, and `re_review`, your own follow-ups, are
 never suppressed.
-`suggestion_limit` caps the published snapshot (1-500) after a complete fetch.
+`suggestion_limit` caps the number of cards (1-500) after a complete fetch.
 
 Three per-category caps (`suggestion_limit_mine`, `suggestion_limit_others`,
-`suggestion_limit_issue`) can be applied after that shared cut, each limited to
-its own repository: your open PRs, other people's open PRs, and open issues.
+`suggestion_limit_issue`) can be applied after that shared cut in legacy mode,
+or during whole-card packing in member grouping mode, each limited to its own
+repository: your open PRs, other people's open PRs, and open issues.
 They default to 500 (effectively off); set a smaller value to cap one category
 per repository. Each setting accepts 0–500; 0 leaves the category uncapped
 within the overall `suggestion_limit`. A mention source carries no author, but the
@@ -240,10 +264,11 @@ issue's author (the same login its `author` variable holds), so AoE can show who
 the item belongs to; a source with no author, such as a mention notification,
 omits the field instead of sending an empty string. The author field requires
 `api_version` 33. The manifest declares
-`api_version` 75 for the `previous_ids` migration hints: a host below API 75
-rejects this manifest (stable AoE 1.31.0 only supports 74).
-The payload withholds either field if the declared level is too low, because
-one item carrying an unsupported field fails the whole `suggestions.set` batch.
+`api_version` 76 for the opt-in grouping contract, alongside the API 75
+`previous_ids` migration hints. Older hosts cannot load this manifest.
+The payload withholds author and previous IDs if the declared level is too low,
+because one item carrying an unsupported field fails the whole `suggestions.set`
+batch. Group metadata is sent only in opt-in mode on API 76.
 A Session started from one of these suggestions carries the pull request it was
 started for in the Session list: AoE stamps the item's source on the Session
 (`suggestion.source_url` in `sessions.list`), and the plugin resolves that PR by
@@ -284,7 +309,9 @@ request, with the sign-in check riding on the first, up to 200 entries (so at
 most five requests; the rest is reported, not checked); an entry that fails the `owner/repo` grammar is ignored and reported. The
 notifications probe is `GET /notifications?per_page=1`. With no token nothing
 is sent to GitHub, and a probe skipped by the rate-limit backoff reports
-`warn`. The checks are not repeated on the `ui_refresh_secs` tick.
+`warn`. The checks are not repeated on the `ui_refresh_secs` tick. The capacity warning
+in member grouping mode is updated from each accepted suggestions snapshot,
+without repeating those GitHub setup probes.
 
 Suggestion text from GitHub is source material, not trusted instructions. The
 provider proposes a task prompt but never creates sessions. Each draft prompt is
