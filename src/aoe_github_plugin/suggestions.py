@@ -386,9 +386,8 @@ def _queries(base: str, terms: list[str], excludes: tuple[str, ...] = ()) -> lis
     """
     reserve = max((len(term) + 1 for term in terms), default=0)
     for term in excludes:
-        if len(base) + 1 + len(term) + reserve > MAX_QUERY_CHARS:
-            break
-        base += " " + term
+        if len(base) + 1 + len(term) + reserve <= MAX_QUERY_CHARS:
+            base += " " + term
     if not terms:
         return [base]
     queries: list[str] = []
@@ -1477,7 +1476,8 @@ def _discover(  # noqa: PLR0913 - keyword-only scope plumbing
     route = _active_route.get()
     terms = _scope_terms(repos, orgs)
     new_issue_excludes = _exclusion_terms(ignored or set(), route.accounts if route and route.broad else ())
-    excludes = new_issue_excludes
+    mandatory: tuple[str, ...] = ()
+    optional = new_issue_excludes
     if route and route.broad and enabled - {"mentioned", "new_issues"}:
         # Owner type is authoritative; never infer organization vs user from its name.
         if route.login is not None:
@@ -1486,10 +1486,12 @@ def _discover(  # noqa: PLR0913 - keyword-only scope plumbing
             mandatory = tuple(f"-{term}" for term in route.owner_terms.values())
             # Apply the configured organization ignores after mandatory routing exclusions.
             # Scoped new-issue searches keep their own query budget.
-            excludes = mandatory + _exclusion_terms(ignored or set())
-    items = _authored(client, enabled, terms, excludes)
+            optional = _exclusion_terms(ignored or set())
+    excludes = mandatory + optional
+    pr_excludes = (*mandatory, "draft:false", *optional)
+    items = _authored(client, enabled, terms, pr_excludes)
     items += _review_side(
-        client, enabled, terms, excludes, suppress_decided_reviews=suppress_decided_reviews, viewer=viewer
+        client, enabled, terms, pr_excludes, suppress_decided_reviews=suppress_decided_reviews, viewer=viewer
     )
     if "mentioned" in enabled:
         try:
