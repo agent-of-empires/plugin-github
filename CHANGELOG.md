@@ -4,6 +4,31 @@ All notable changes to the Agent of Empires GitHub plugin will be documented in 
 
 The format follows [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [2.8.0](https://github.com/agent-of-empires/plugin-github/compare/v2.7.0...v2.8.0) (2027-01-02)
+
+
+### Features
+
+* **github:** offer a checkout-bound fix CI action ([#202](https://github.com/agent-of-empires/plugin-github/issues/202)) ([d197b1f](https://github.com/agent-of-empires/plugin-github/commit/d197b1f236c74092a67e1b2c944720aec2ddc3bc))
+* **suggestion_limit:** add broader in‑flight categories ([#193](https://github.com/agent-of-empires/plugin-github/issues/193)) ([1be82ed](https://github.com/agent-of-empires/plugin-github/commit/1be82ed63ec955f556b53f23c2e6b9f1a126fd24))
+
+
+### Bug Fixes
+
+* **auth:** load owner account mapping before private lookups ([#204](https://github.com/agent-of-empires/plugin-github/issues/204)) ([093e551](https://github.com/agent-of-empires/plugin-github/commit/093e55162ed31fdda84c994da90c4228c0f88649))
+* **github:** route suggestions and checks by owner account ([#220](https://github.com/agent-of-empires/plugin-github/issues/220)) ([9a31c1f](https://github.com/agent-of-empires/plugin-github/commit/9a31c1f7aecb0365dbf40caaa068cfe3dc397e59))
+* **hooks:** allow Git merge and autosquash messages ([#210](https://github.com/agent-of-empires/plugin-github/issues/210)) ([3adca8e](https://github.com/agent-of-empires/plugin-github/commit/3adca8e1a93ce1add371feeabaa1f4cad6de3d23))
+* **refresh:** stop re-reading a PR with over 500 review threads every 5 minutes ([#199](https://github.com/agent-of-empires/plugin-github/issues/199)) ([d34a5fe](https://github.com/agent-of-empires/plugin-github/commit/d34a5fe323859f8c9288e5ea7a427622529a746f))
+* **suggestions:** keep groups within the size cap and ignore issue numbers in code ([#211](https://github.com/agent-of-empires/plugin-github/issues/211)) ([d72d96d](https://github.com/agent-of-empires/plugin-github/commit/d72d96d3133f23fe15c56299cfcdd93e624c598c))
+* **suggestions:** reconcile previous suggestion IDs ([#200](https://github.com/agent-of-empires/plugin-github/issues/200)) ([2bddcec](https://github.com/agent-of-empires/plugin-github/commit/2bddcec7a37a6c326ac151cbca17842602df168a))
+
+
+### Performance
+
+* **suggestions:** defer timeline pagination until candidate cut ([#203](https://github.com/agent-of-empires/plugin-github/issues/203)) ([7a98008](https://github.com/agent-of-empires/plugin-github/commit/7a98008cdd7df41c024b58ed0700f63a9eab199a))
+* **suggestions:** leave drafts out of the PR searches ([#222](https://github.com/agent-of-empires/plugin-github/issues/222)) ([f0ce292](https://github.com/agent-of-empires/plugin-github/commit/f0ce2922a47ba3b529b3476fa80c6b4b313c10da))
+* **worker:** reconcile sessions from lifecycle notifications ([#201](https://github.com/agent-of-empires/plugin-github/issues/201)) ([01f3f21](https://github.com/agent-of-empires/plugin-github/commit/01f3f2112126ac9835e9fd188d518fd0f5a4a116))
+
 ## [2.7.0](https://github.com/agent-of-empires/plugin-github/releases/tag/v2.7.0) - 2026-12-20
 
 
