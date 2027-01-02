@@ -4713,17 +4713,24 @@ def test_broad_default_requires_only_mapped_exclusions_to_fit(monkeypatch, count
         assert not default.queries
 
 
-@pytest.mark.parametrize(("count", "sent"), [(11, True), (12, False)])
-def test_draft_qualifier_gives_way_to_mapped_exclusions(monkeypatch, count, sent):
-    accounts = tuple((f"owner-{i:02}xx", "Team") for i in range(count))
+@pytest.mark.parametrize(
+    ("owner", "count", "ignored", "sent"),
+    [
+        ("owner-{:02}xx", 11, "", {"draft:false"}),
+        ("owner-{:02}xx", 12, "", set()),
+        ("owner-{:02}-" + "x" * 22, 5, "xy", {"-org:xy"}),
+    ],
+)
+def test_draft_qualifier_gives_way_to_mapped_exclusions(monkeypatch, owner, count, ignored, sent):
+    accounts = tuple((owner.format(i), "Team") for i in range(count))
     team, default = _RoutedClient(), _RoutedClient()
     monkeypatch.setattr(suggestions, "GitHubClient", {"mapped-fixture": team, "public-fixture": default}.__getitem__)
     suggestions.fetch_suggestions(
-        enabled={"re_review"}, accounts=accounts, repos_raw="", orgs_raw="", env=_SuggestionEnv()
+        enabled={"re_review"}, accounts=accounts, repos_raw="", orgs_raw="", ignore_raw=ignored, env=_SuggestionEnv()
     )
     query = next(q for q in default.queries if "reviewed-by:@me" in q)
     assert {f"-org:{owner}" for owner, _ in accounts} <= set(query.split())
-    assert ("draft:false" in query.split()) is sent
+    assert {"draft:false", "-org:xy"} & set(query.split()) == sent
 
 
 def test_broad_personal_exclusions_do_not_consume_new_issue_query_budget(monkeypatch):

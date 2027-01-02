@@ -386,9 +386,8 @@ def _queries(base: str, terms: list[str], excludes: tuple[str, ...] = ()) -> lis
     """
     reserve = max((len(term) + 1 for term in terms), default=0)
     for term in excludes:
-        if len(base) + 1 + len(term) + reserve > MAX_QUERY_CHARS:
-            break
-        base += " " + term
+        if len(base) + 1 + len(term) + reserve <= MAX_QUERY_CHARS:
+            base += " " + term
     if not terms:
         return [base]
     queries: list[str] = []
